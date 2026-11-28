@@ -1,8 +1,20 @@
 #!/usr/bin/python3
 import argparse
+from datetime import datetime
 import os
+import socket
 import sys
 from junitparser import JUnitXml, TestSuite, TestCase, Result, Error
+
+
+def ensure_suite_metadata(ts):
+    if not ts.name:
+        ts.name = 'xfstests'
+    if not ts.hostname:
+        ts.hostname = socket.gethostname()
+    if not ts.timestamp:
+        ts.timestamp = datetime.now().astimezone().strftime('%Y-%m-%dT%H:%M:%S%z')
+
 
 def get_test_suite(filename):
     if not os.path.exists(filename):
@@ -10,11 +22,12 @@ def get_test_suite(filename):
     else:
         try:
             ts = JUnitXml.fromfile(filename)
-        except IOError as e:
-            sys.exit("Couldn't open %s: %s" % (filename, e[1]))
+        except OSError as e:
+            sys.exit("Couldn't open %s: %s" % (filename, e.strerror or e))
 
     if type(ts) != TestSuite:
         sys.exit('%s is not a xUnit report file' % filename)
+    ensure_suite_metadata(ts)
     return ts
 
 
