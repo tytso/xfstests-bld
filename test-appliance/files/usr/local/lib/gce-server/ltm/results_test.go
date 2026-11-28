@@ -1,11 +1,73 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"thunk.org/gce-server/util/git"
+	"thunk.org/gce-server/util/logging"
 	"thunk.org/gce-server/util/server"
+
+	"google.golang.org/api/compute/v1"
 )
+
+func setupRealSummaryTool(t *testing.T) {
+	t.Helper()
+	// Locate test-appliance/files relative to test-appliance/files/usr/local/lib/gce-server/ltm
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	filesRoot := filepath.Clean(filepath.Join(wd, "..", "..", "..", "..", ".."))
+	pyPkg := filepath.Join(filesRoot, "usr", "lib", "python3", "dist-packages")
+	pyPath := pyPkg + ":" + filepath.Join(pyPkg, "junitparser")
+
+	origGen := genResultsSummaryPath
+	origGenEnv := genResultsSummaryEnv
+	origWorkDir := execWorkDir
+	origReboots := resultsNoRebootsPath
+	origRebootsEnv := resultsNoRebootsEnv
+
+	genResultsSummaryPath = filepath.Join(filesRoot, "usr", "local", "bin", "gen_results_summary")
+	genResultsSummaryEnv = map[string]string{"PYTHONPATH": pyPath}
+	execWorkDir = wd
+	resultsNoRebootsPath = filepath.Join(filesRoot, "usr", "local", "bin", "results_no_reboots")
+	resultsNoRebootsEnv = map[string]string{"PYTHONPATH": pyPath}
+
+	t.Cleanup(func() {
+		genResultsSummaryPath = origGen
+		genResultsSummaryEnv = origGenEnv
+		execWorkDir = origWorkDir
+		resultsNoRebootsPath = origReboots
+		resultsNoRebootsEnv = origRebootsEnv
+	})
+}
+
+func writeTestResultsXML(t *testing.T, path string, hostname string, cfg string, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	content := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="xfstests" hostname="%s" timestamp="2026-11-27T20:00:00+0000" time="10">
+  <properties>
+    <property name="TESTRUNID" value="ltm-test-aa"/>
+    <property name="KERNEL" value="6.14.0"/>
+    <property name="CMDLINE" value="-c %s -g quick"/>
+    <property name="TESTCFG" value="%s"/>
+  </properties>
+%s
+</testsuite>
+`, hostname, cfg, cfg, body)
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestIsTestRunningStatus(t *testing.T) {
 	preTest := []string{
@@ -42,6 +104,642 @@ func TestIsTestRunningStatus(t *testing.T) {
 			t.Errorf("isTestRunningStatus(%q) = false, want true", s)
 		}
 	}
+}
+
+func TestMissingConfigOldApplianceKeepsSerialAndReportsError(t *testing.T) {
+	setupRealSummaryTool(t)
+
+	dir := t.TempDir()
+	log := logging.InitLogger(filepath.Join(dir, "run.log"))
+	defer logging.CloseLog(log)
+
+	unpackedAA := filepath.Join(dir, "results-ltm-t1-aa")
+	writeTestResultsXML(t, filepath.Join(unpackedAA, "ext4", "results-4k", "results.xml"),
+		"xfstests-ltm-t1-aa", "ext4/4k",
+		`  <testcase classname="xfstests.global" name="generic/001" time="2"/>`)
+	if err := os.WriteFile(filepath.Join(unpackedAA, "fstest-completed"), []byte("ext4/4k\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	serialAA := filepath.Join(dir, "aa.serial")
+	if err := os.WriteFile(serialAA, []byte("serial console dump\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shard ab has an unpacked directory with NO results.xml at all (old appliance).
+	unpackedAB := filepath.Join(dir, "results-ltm-t1-ab")
+	if err := os.MkdirAll(unpackedAB, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unpackedAB, "runtests.log"), []byte("Failed to run ./check -n -g bogus\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	serialAB := filepath.Join(dir, "ab.serial")
+	if err := os.WriteFile(serialAB, []byte("ab serial dump\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sharder := &ShardScheduler{
+		testID:        "t1",
+		origCmd:       "gce-xfstests ltm -c ext4/4k,xfs/4k,btrfs/4k -g quick",
+		kernelVersion: "6.14.0",
+		testResult:    server.DefaultResult,
+		log:           log,
+		logDir:        dir + "/",
+		aggDir:        filepath.Join(dir, "agg") + "/",
+		aggFile:       filepath.Join(dir, "results.ltm-t1"),
+	}
+	shardAA := &ShardWorker{
+		sharder:            sharder,
+		shardID:            "aa",
+		name:               "xfstests-ltm-t1-aa",
+		config:             "ext4/4k,xfs/4k",
+		zone:               "us-central1-f",
+		vmStatus:           "14:22 ext4/4k 100% generic/001",
+		vmtestStart:        time.Now(),
+		unpackedResultsDir: unpackedAA,
+		serialOutputPath:   serialAA,
+		log:                log.WithField("shardID", "aa"),
+	}
+	shardAB := &ShardWorker{
+		sharder:            sharder,
+		shardID:            "ab",
+		name:               "xfstests-ltm-t1-ab",
+		config:             "btrfs/4k",
+		zone:               "us-central1-f",
+		vmStatus:           "14:22 disk setup",
+		vmtestStart:        time.Now(),
+		unpackedResultsDir: unpackedAB,
+		serialOutputPath:   serialAB,
+		log:                log.WithField("shardID", "ab"),
+	}
+	sharder.shards = []*ShardWorker{shardAA, shardAB}
+
+	// Simulate shard.finish() evaluation before serial removal.
+	if keep := shardAA.evaluateUnpackedResults(unpackedAA, true); !keep {
+		t.Fatal("expected shard aa serial log to be kept when xfs/4k is missing")
+	}
+	if keep := shardAB.evaluateUnpackedResults(unpackedAB, true); !keep {
+		t.Fatal("expected shard ab serial log to be kept when no results.xml exists")
+	}
+	if shardAA.getResult() != server.Error || shardAB.getResult() != server.Error {
+		t.Fatalf("expected server.Error for both shards, got aa=%v ab=%v", shardAA.getResult(), shardAB.getResult())
+	}
+
+	sharder.aggResults()
+	sharder.createInfo()
+	sharder.createRunStats()
+	sharder.genResultsSummary()
+
+	if sharder.getResult() != server.Error {
+		t.Fatalf("expected sharder result Error, got %v", sharder.getResult())
+	}
+	if !sharder.failed {
+		t.Fatal("expected sharder.failed == true")
+	}
+	if _, err := os.Stat(filepath.Join(sharder.aggDir, "aa.serial")); err != nil {
+		t.Fatalf("expected aa.serial in aggDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sharder.aggDir, "ab.serial")); err != nil {
+		t.Fatalf("expected ab.serial in aggDir: %v", err)
+	}
+
+	reportBytes, err := os.ReadFile(filepath.Join(sharder.aggDir, "report"))
+	if err != nil {
+		t.Fatalf("failed to read report: %v", err)
+	}
+	report := string(reportBytes)
+	if !strings.Contains(report, "missing results: shard aa, config xfs/4k") {
+		t.Errorf("expected missing xfs/4k line in report, got:\n%s", report)
+	}
+	if strings.Contains(report, "missing results: shard aa, config ext4/4k") {
+		t.Errorf("unexpected missing ext4/4k line in report:\n%s", report)
+	}
+	if !strings.Contains(report, "missing results: shard ab, config btrfs/4k") {
+		t.Errorf("expected missing btrfs/4k line in report, got:\n%s", report)
+	}
+}
+
+func TestSetupErrorVsRequireFeatureSkip(t *testing.T) {
+	setupRealSummaryTool(t)
+
+	// Case 1: New appliance setup <error> -> keep serial, server.Error (NOT Pass!)
+	dir1 := t.TempDir()
+	log1 := logging.InitLogger(filepath.Join(dir1, "run.log"))
+	defer logging.CloseLog(log1)
+
+	unpacked1 := filepath.Join(dir1, "results-ltm-setup-err-aa")
+	writeTestResultsXML(t, filepath.Join(unpacked1, "xfs", "results-4k", "results.xml"),
+		"xfstests-ltm-setup-err-aa", "xfs/4k",
+		`  <testcase classname="xfstests.global" name="setup" time="0"><error message="Failed to format /dev/vdd (exit status 1)" type="ConfigError"/></testcase>`)
+	if err := os.WriteFile(filepath.Join(unpacked1, "fstest-completed"), []byte("xfs/4k\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sharder1 := &ShardScheduler{
+		testID:        "setup-err",
+		origCmd:       "gce-xfstests ltm -c xfs/4k -g quick",
+		kernelVersion: "6.14.0",
+		log:           log1,
+		logDir:        dir1 + "/",
+		aggDir:        filepath.Join(dir1, "agg") + "/",
+	}
+	shard1 := &ShardWorker{
+		sharder:            sharder1,
+		shardID:            "aa",
+		config:             "xfs/4k",
+		vmStatus:           "14:22 disk setup",
+		vmtestStart:        time.Now(),
+		unpackedResultsDir: unpacked1,
+		serialOutputPath:   filepath.Join(dir1, "aa.serial"),
+		log:                log1.WithField("shardID", "aa"),
+	}
+	sharder1.shards = []*ShardWorker{shard1}
+
+	if keep := shard1.evaluateUnpackedResults(unpacked1, true); !keep {
+		t.Fatal("expected setup error to keep serial log")
+	}
+	sharder1.aggResults()
+	sharder1.createInfo()
+	sharder1.createRunStats()
+	sharder1.genResultsSummary()
+
+	if sharder1.getResult() != server.Error {
+		t.Fatalf("expected setup error run to classify as server.Error (not Pass), got %v", sharder1.getResult())
+	}
+	if !sharder1.failed {
+		t.Fatal("expected sharder1.failed == true for setup error")
+	}
+	rep1, err := os.ReadFile(filepath.Join(sharder1.aggDir, "report"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rep1), "xfs/4k: config did not run: Failed to format /dev/vdd (exit status 1)") {
+		t.Errorf("expected config did not run line in report, got:\n%s", string(rep1))
+	}
+
+	// Case 2: Policy #2 REQUIRE_FEATURE <skipped> -> serial NOT kept, server.Pass, not failed
+	dir2 := t.TempDir()
+	log2 := logging.InitLogger(filepath.Join(dir2, "run.log"))
+	defer logging.CloseLog(log2)
+
+	unpacked2 := filepath.Join(dir2, "results-ltm-req-skip-aa")
+	writeTestResultsXML(t, filepath.Join(unpacked2, "ext4", "results-4k", "results.xml"),
+		"xfstests-ltm-req-skip-aa", "ext4/4k",
+		`  <testcase classname="xfstests.global" name="generic/001" time="3"/>`)
+	writeTestResultsXML(t, filepath.Join(unpacked2, "ext4", "results-encrypt", "results.xml"),
+		"xfstests-ltm-req-skip-aa", "ext4/encrypt",
+		`  <testcase classname="xfstests.global" name="setup" time="0"><skipped message="Kernel does not support encryption"/></testcase>`)
+	if err := os.WriteFile(filepath.Join(unpacked2, "fstest-completed"), []byte("ext4/4k\next4/encrypt\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sharder2 := &ShardScheduler{
+		testID:        "req-skip",
+		origCmd:       "gce-xfstests ltm -c ext4/4k,ext4/encrypt generic/001",
+		kernelVersion: "6.14.0",
+		log:           log2,
+		logDir:        dir2 + "/",
+		aggDir:        filepath.Join(dir2, "agg") + "/",
+	}
+	shard2 := &ShardWorker{
+		sharder:            sharder2,
+		shardID:            "aa",
+		config:             "ext4/4k,ext4/encrypt",
+		vmStatus:           "14:22 ext4/4k 100% generic/001",
+		vmtestStart:        time.Now(),
+		unpackedResultsDir: unpacked2,
+		serialOutputPath:   filepath.Join(dir2, "aa.serial"),
+		log:                log2.WithField("shardID", "aa"),
+	}
+	sharder2.shards = []*ShardWorker{shard2}
+
+	if keep := shard2.evaluateUnpackedResults(unpacked2, true); keep {
+		t.Fatal("expected clean REQUIRE_FEATURE skip NOT to require keeping serial log")
+	}
+	sharder2.aggResults()
+	sharder2.createInfo()
+	sharder2.createRunStats()
+	sharder2.genResultsSummary()
+
+	if sharder2.getResult() != server.Pass {
+		t.Fatalf("expected REQUIRE_FEATURE skip run to classify as server.Pass, got %v", sharder2.getResult())
+	}
+	if sharder2.failed {
+		t.Fatal("expected sharder2.failed == false for REQUIRE_FEATURE skip")
+	}
+	rep2, err := os.ReadFile(filepath.Join(sharder2.aggDir, "report"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rep2), "ext4/encrypt: skipped (Kernel does not support encryption)") {
+		t.Errorf("expected skipped config line in report, got:\n%s", string(rep2))
+	}
+	if !strings.Contains(string(rep2), "Totals: 1 tests, 0 skipped, 0 failures, 0 errors") {
+		t.Errorf("expected setup skip excluded from Totals test/skipped counts, got:\n%s", string(rep2))
+	}
+}
+
+func TestHungShardManuallyAbortedPreAndPostTestStart(t *testing.T) {
+	setupRealSummaryTool(t)
+
+	// Subtest 1: Aborted AFTER tests started (single shard, .serial present, no tarball)
+	t.Run("SingleShardAbortedMidTest", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		serialPath := filepath.Join(dir, "aa.serial")
+		if err := os.WriteFile(serialPath, []byte("hung stack trace\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		sharder := &ShardScheduler{
+			testID:        "abort-mid",
+			origCmd:       "gce-xfstests ltm -c ext4/4k -g quick",
+			kernelVersion: "6.14.0-rc1",
+			bucketSubdir:  "results",
+			log:           log,
+			logDir:        dir + "/",
+			logFile:       filepath.Join(dir, "run.log"),
+			aggDir:        filepath.Join(dir, "agg") + "/",
+			aggFile:       filepath.Join(dir, "results.ltm-abort-mid"),
+		}
+		shard := &ShardWorker{
+			sharder:          sharder,
+			shardID:          "aa",
+			name:             "xfstests-ltm-abort-mid-aa",
+			config:           "ext4/4k",
+			vmStatus:         "launching",
+			vmtestStart:      time.Now(),
+			serialOutputPath: serialPath,
+			log:              log.WithField("shardID", "aa"),
+		}
+		sharder.shards = []*ShardWorker{shard}
+
+		runningStatus := "14:22 ext4/4k 42% generic/475"
+		abortReason := "abort"
+		shard.applyInstanceMetadata(&compute.Metadata{
+			Items: []*compute.MetadataItems{
+				{Key: "status", Value: &runningStatus},
+				{Key: "shutdown_reason", Value: &abortReason},
+			},
+		}, shard.log)
+
+		shard.handleMissingTarball()
+		if shard.getResult() != server.Crash {
+			t.Fatalf("expected mid-test abort -> server.Crash, got %v", shard.getResult())
+		}
+
+		sharder.aggResults()
+		sharder.createInfo()
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+
+		if sharder.getResult() != server.Fail {
+			t.Fatalf("expected sharder result server.Fail, got %v", sharder.getResult())
+		}
+		if !sharder.failed {
+			t.Fatal("expected sharder.failed == true")
+		}
+		repBytes, err := os.ReadFile(filepath.Join(sharder.aggDir, "report"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep := string(repBytes)
+		for _, want := range []string{
+			"TESTRUNID: ltm-abort-mid",
+			"KERNEL:    6.14.0-rc1",
+			"No test results were generated by any shard.",
+			"missing results: shard aa, config ext4/4k (aborted (abort) at: 14:22 ext4/4k 42% generic/475)",
+		} {
+			if !strings.Contains(rep, want) {
+				t.Errorf("report missing %q:\n%s", want, rep)
+			}
+		}
+
+		// Verify packResults() does NOT panic when aggDir/results.xml does not exist.
+		var uploaded []string
+		origUpload := uploadFileOverride
+		uploadFileOverride = func(localPath string, gsPath string) error {
+			uploaded = append(uploaded, gsPath)
+			return nil
+		}
+		defer func() { uploadFileOverride = origUpload }()
+
+		sharder.packResults()
+		if len(uploaded) != 1 || !strings.HasSuffix(uploaded[0], ".tar.xz") {
+			t.Fatalf("expected only .tar.xz upload when results.xml absent, got %v", uploaded)
+		}
+		if _, err := os.Stat(sharder.aggFile + ".tar.xz"); !os.IsNotExist(err) {
+			t.Fatalf("expected temporary .tar.xz to be removed, stat err=%v", err)
+		}
+	})
+
+	// Subtest 2: Aborted BEFORE tests started (during disk setup, <60s so no .serial)
+	t.Run("SingleShardAbortedBeforeTestsNoSerial", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		cmdLogPath := filepath.Join(dir, "aa.cmdlog")
+		if err := os.WriteFile(cmdLogPath, []byte("Launching instance...\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		sharder := &ShardScheduler{
+			testID:        "abort-pre",
+			origCmd:       "gce-xfstests ltm -c ext4/4k -g quick",
+			kernelVersion: "6.14.0-rc1",
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        filepath.Join(dir, "agg") + "/",
+		}
+		shard := &ShardWorker{
+			sharder:          sharder,
+			shardID:          "aa",
+			name:             "xfstests-ltm-abort-pre-aa",
+			config:           "ext4/4k",
+			vmStatus:         "launching",
+			vmtestStart:      time.Now(),
+			cmdLogPath:       cmdLogPath,
+			serialOutputPath: filepath.Join(dir, "aa.serial"),
+			log:              log.WithField("shardID", "aa"),
+		}
+		sharder.shards = []*ShardWorker{shard}
+
+		preStatus := "14:22 disk setup"
+		abortReason := "abort"
+		shard.applyInstanceMetadata(&compute.Metadata{
+			Items: []*compute.MetadataItems{
+				{Key: "status", Value: &preStatus},
+				{Key: "shutdown_reason", Value: &abortReason},
+			},
+		}, shard.log)
+
+		shard.handleMissingTarball()
+		if shard.getResult() != server.Error {
+			t.Fatalf("expected pre-test abort -> server.Error, got %v", shard.getResult())
+		}
+
+		// Must NOT panic even when neither unpackedResultsDir nor .serial exists.
+		sharder.aggResults()
+		sharder.createInfo()
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+
+		if sharder.getResult() != server.Error {
+			t.Fatalf("expected sharder result server.Error, got %v", sharder.getResult())
+		}
+		if _, err := os.Stat(filepath.Join(sharder.aggDir, "ltm_logs", "aa.cmdlog")); err != nil {
+			t.Fatalf("expected aa.cmdlog copied into ltm_logs: %v", err)
+		}
+	})
+}
+
+func TestSoftHungShardManualStopPartialXML(t *testing.T) {
+	setupRealSummaryTool(t)
+
+	// Old appliance image uploaded a partial clean results.xml for ext4/1k (after ext4/4k completed),
+	// without ext4/1k in fstest-completed and with shutdown_reason="manual stop".
+	dir := t.TempDir()
+	log := logging.InitLogger(filepath.Join(dir, "run.log"))
+	defer logging.CloseLog(log)
+
+	unpacked := filepath.Join(dir, "results-ltm-rm-old-aa")
+	writeTestResultsXML(t, filepath.Join(unpacked, "ext4", "results-4k", "results.xml"),
+		"xfstests-ltm-rm-old-aa", "ext4/4k",
+		`  <testcase classname="xfstests.global" name="generic/001" time="2"/>`)
+	writeTestResultsXML(t, filepath.Join(unpacked, "ext4", "results-1k", "results.xml"),
+		"xfstests-ltm-rm-old-aa", "ext4/1k",
+		`  <testcase classname="xfstests.global" name="generic/001" time="2"/>`)
+	if err := os.WriteFile(filepath.Join(unpacked, "fstest-completed"), []byte("ext4/4k\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unpacked, "shutdown_reason"), []byte("manual stop\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sharder := &ShardScheduler{
+		testID:        "rm-old",
+		origCmd:       "gce-xfstests ltm -c ext4/4k,ext4/1k -g quick",
+		kernelVersion: "6.14.0",
+		log:           log,
+		logDir:        dir + "/",
+		aggDir:        filepath.Join(dir, "agg") + "/",
+	}
+	shard := &ShardWorker{
+		sharder:            sharder,
+		shardID:            "aa",
+		config:             "ext4/4k,ext4/1k",
+		vmStatus:           "14:22 ext4/1k 50% generic/475",
+		testsStarted:       true,
+		vmtestStart:        time.Now(),
+		unpackedResultsDir: unpacked,
+		serialOutputPath:   filepath.Join(dir, "aa.serial"),
+		log:                log.WithField("shardID", "aa"),
+	}
+	sharder.shards = []*ShardWorker{shard}
+
+	if keep := shard.evaluateUnpackedResults(unpacked, true); !keep {
+		t.Fatal("expected incomplete/manual-stop shard to keep serial log")
+	}
+	if shard.getResult() != server.Crash {
+		t.Fatalf("expected mid-test manual stop -> server.Crash, got %v", shard.getResult())
+	}
+
+	sharder.aggResults()
+	sharder.createInfo()
+	sharder.createRunStats()
+	sharder.genResultsSummary()
+
+	if sharder.getResult() != server.Fail {
+		t.Fatalf("expected sharder result server.Fail (not Pass!), got %v", sharder.getResult())
+	}
+	if !sharder.failed {
+		t.Fatal("expected sharder.failed == true")
+	}
+	rep, err := os.ReadFile(filepath.Join(sharder.aggDir, "report"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rep), "incomplete results: shard aa, config ext4/1k (shutdown_reason: manual stop)") {
+		t.Errorf("expected incomplete ext4/1k line in report, got:\n%s", string(rep))
+	}
+	if strings.Contains(string(rep), "incomplete results: shard aa, config ext4/4k") {
+		t.Errorf("ext4/4k completed cleanly and must not be marked incomplete:\n%s", string(rep))
+	}
+
+	// New appliance: soft-hung VM stopped BEFORE tests started (tarball with shutdown_reason, no XML) -> server.Error
+	dir2 := t.TempDir()
+	unpacked2 := filepath.Join(dir2, "results-ltm-rm-pre-aa")
+	if err := os.MkdirAll(unpacked2, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unpacked2, "shutdown_reason"), []byte("manual stop\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	shard2 := &ShardWorker{
+		sharder:            sharder,
+		shardID:            "ab",
+		config:             "ext4/4k",
+		vmStatus:           "14:22 disk setup",
+		testsStarted:       false,
+		vmtestStart:        time.Now(),
+		unpackedResultsDir: unpacked2,
+		log:                log.WithField("shardID", "ab"),
+	}
+	if keep := shard2.evaluateUnpackedResults(unpacked2, true); !keep {
+		t.Fatal("expected pre-test manual stop to keep serial log")
+	}
+	if shard2.getResult() != server.Error {
+		t.Fatalf("expected pre-test manual stop -> server.Error, got %v", shard2.getResult())
+	}
+}
+
+func TestFlakesTenFailuresAndRuntimeErrorClassification(t *testing.T) {
+	setupRealSummaryTool(t)
+
+	// 1. Flaky-only run (1/4 failures): Policy #3 -> sharder.testResult == server.Fail, report.failed NOT set
+	t.Run("FlakyOnlyIsFailForBisect", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		unpacked := filepath.Join(dir, "results-ltm-flake-aa")
+		body := `
+  <testcase classname="xfstests.global" name="generic/001" time="1"><failure message="bad" type="TestFail"/></testcase>
+  <testcase classname="xfstests.global" name="generic/001" time="1"/>
+  <testcase classname="xfstests.global" name="generic/001" time="1"/>
+  <testcase classname="xfstests.global" name="generic/001" time="1"/>`
+		writeTestResultsXML(t, filepath.Join(unpacked, "ext4", "results-4k", "results.xml"),
+			"xfstests-ltm-flake-aa", "ext4/4k", body)
+		if err := os.WriteFile(filepath.Join(unpacked, "fstest-completed"), []byte("ext4/4k\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		sharder := &ShardScheduler{
+			testID:        "flake",
+			origCmd:       "gce-xfstests ltm -c ext4/4k generic/001",
+			kernelVersion: "6.14.0",
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        filepath.Join(dir, "agg") + "/",
+		}
+		sharder.shards = []*ShardWorker{{
+			sharder:            sharder,
+			shardID:            "aa",
+			config:             "ext4/4k",
+			vmtestStart:        time.Now(),
+			unpackedResultsDir: unpacked,
+			log:                log.WithField("shardID", "aa"),
+		}}
+
+		sharder.aggResults()
+		sharder.createInfo()
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+
+		if sharder.getResult() != server.Fail {
+			t.Fatalf("expected flaky run -> server.Fail for bisect, got %v", sharder.getResult())
+		}
+		if sharder.failed {
+			t.Fatal("expected sharder.failed == false for flake-only run (report.failed uses flake=False)")
+		}
+	})
+
+	// 2. Regression for "10 failures" substring bug (previously matched "0 failures" -> Pass!)
+	t.Run("TenFailuresClassifiedAsFail", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		var cases strings.Builder
+		for i := 1; i <= 10; i++ {
+			fmt.Fprintf(&cases, `  <testcase classname="xfstests.global" name="generic/%03d" time="1"><failure message="failed" type="TestFail"/></testcase>`+"\n", i)
+		}
+		unpacked := filepath.Join(dir, "results-ltm-ten-aa")
+		writeTestResultsXML(t, filepath.Join(unpacked, "ext4", "results-4k", "results.xml"),
+			"xfstests-ltm-ten-aa", "ext4/4k", cases.String())
+		if err := os.WriteFile(filepath.Join(unpacked, "fstest-completed"), []byte("ext4/4k\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		sharder := &ShardScheduler{
+			testID:        "ten",
+			origCmd:       "gce-xfstests ltm -c ext4/4k -g quick",
+			kernelVersion: "6.14.0",
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        filepath.Join(dir, "agg") + "/",
+		}
+		sharder.shards = []*ShardWorker{{
+			sharder:            sharder,
+			shardID:            "aa",
+			config:             "ext4/4k",
+			vmtestStart:        time.Now(),
+			unpackedResultsDir: unpacked,
+			log:                log.WithField("shardID", "aa"),
+		}}
+
+		sharder.aggResults()
+		sharder.createInfo()
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+
+		if sharder.getResult() != server.Fail {
+			t.Fatalf("expected 10 failures -> server.Fail, got %v", sharder.getResult())
+		}
+		if !sharder.failed {
+			t.Fatal("expected sharder.failed == true for 10 failures")
+		}
+	})
+
+	// 3. Timeout/crash runtime <error> with 0 failures -> server.Fail
+	t.Run("TimeoutWithZeroFailuresIsFail", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		unpacked := filepath.Join(dir, "results-ltm-to-aa")
+		body := `
+  <testcase classname="xfstests.global" name="generic/001" time="1"/>
+  <testcase classname="xfstests.global" name="generic/002" time="0"><error message="Test interrupted (Timeout)" type="TestFail"/></testcase>
+  <testcase classname="xfstests.global" name="timeout" time="0"><error message="Test VM timed out (Timeout)" type="TestFail"/></testcase>`
+		writeTestResultsXML(t, filepath.Join(unpacked, "ext4", "results-4k", "results.xml"),
+			"xfstests-ltm-to-aa", "ext4/4k", body)
+		if err := os.WriteFile(filepath.Join(unpacked, "fstest-completed"), []byte(""), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		sharder := &ShardScheduler{
+			testID:        "to",
+			origCmd:       "gce-xfstests ltm -c ext4/4k -g quick",
+			kernelVersion: "6.14.0",
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        filepath.Join(dir, "agg") + "/",
+		}
+		sharder.shards = []*ShardWorker{{
+			sharder:            sharder,
+			shardID:            "aa",
+			config:             "ext4/4k",
+			vmtestStart:        time.Now(),
+			unpackedResultsDir: unpacked,
+			log:                log.WithField("shardID", "aa"),
+		}}
+
+		sharder.aggResults()
+		sharder.createInfo()
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+
+		if sharder.getResult() != server.Fail {
+			t.Fatalf("expected timeout error with 0 failures -> server.Fail, got %v", sharder.getResult())
+		}
+		if !sharder.failed {
+			t.Fatal("expected sharder.failed == true")
+		}
+	})
 }
 
 func TestDefaultResultUpgradedToErrorOnBisectAndWatcher(t *testing.T) {
@@ -85,4 +783,150 @@ func TestDefaultResultUpgradedToErrorOnBisectAndWatcher(t *testing.T) {
 	if got := w.Info().Tests[0].Status; got != "error" {
 		t.Fatalf("expected watcher status 'error' on DefaultResult unwind, got %q", got)
 	}
+}
+
+func TestLaunchFailureAndResetTimeout(t *testing.T) {
+	setupRealSummaryTool(t)
+
+	t.Run("LaunchFailureSetsErrorCopiesCmdlogAndReportsMissing", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		sharder := &ShardScheduler{
+			testID:        "launch-fail",
+			origCmd:       "gce-xfstests ltm -c ext4/4k,xfs/4k -g quick",
+			kernelVersion: "6.14.0",
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        filepath.Join(dir, "agg") + "/",
+		}
+		shard := &ShardWorker{
+			sharder:          sharder,
+			shardID:          "aa",
+			name:             "xfstests-ltm-launch-fail-aa",
+			config:           "ext4/4k,xfs/4k",
+			zone:             "us-central1-f",
+			args:             []string{"/bin/sh", "-c", "echo 'ERROR: quota exceeded' >&2; exit 1"},
+			cmdLogPath:       filepath.Join(dir, "aa.cmdlog"),
+			serialOutputPath: filepath.Join(dir, "aa.serial"),
+			vmtestStart:      time.Now(),
+			log:              log.WithField("shardID", "aa"),
+		}
+		sharder.shards = []*ShardWorker{shard}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		shard.Run(&wg)
+		wg.Wait()
+
+		if shard.getResult() != server.Error {
+			t.Fatalf("expected launch failure -> server.Error, got %v", shard.getResult())
+		}
+		if shard.getStatus() != "failed to launch" {
+			t.Fatalf("expected status 'failed to launch', got %q", shard.getStatus())
+		}
+
+		sharder.aggResults()
+		sharder.createInfo()
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+
+		if sharder.getResult() != server.Error {
+			t.Fatalf("expected sharder result server.Error, got %v", sharder.getResult())
+		}
+		if !sharder.failed {
+			t.Fatal("expected sharder.failed == true")
+		}
+		cmdlog, err := os.ReadFile(filepath.Join(sharder.aggDir, "ltm_logs", "aa.cmdlog"))
+		if err != nil {
+			t.Fatalf("expected ltm_logs/aa.cmdlog: %v", err)
+		}
+		if !strings.Contains(string(cmdlog), "quota exceeded") {
+			t.Errorf("expected quota error in aa.cmdlog, got: %q", string(cmdlog))
+		}
+		rep, err := os.ReadFile(filepath.Join(sharder.aggDir, "report"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"missing results: shard aa, config ext4/4k (failed to launch)",
+			"missing results: shard aa, config xfs/4k (failed to launch)",
+		} {
+			if !strings.Contains(string(rep), want) {
+				t.Errorf("report missing %q:\n%s", want, string(rep))
+			}
+		}
+	})
+
+	t.Run("ResetTimeoutShutsDownUnlessKeepDeadVMAndSetsHang", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		var shutdownCalls []string
+		origShutdown := shutdownOnTimeoutOverride
+		shutdownOnTimeoutOverride = func(s *ShardWorker, metadata *compute.Metadata, reason string) {
+			shutdownCalls = append(shutdownCalls, s.shardID+":"+reason)
+		}
+		defer func() { shutdownOnTimeoutOverride = origShutdown }()
+
+		sharder := &ShardScheduler{
+			testID:        "reset-hang",
+			origCmd:       "gce-xfstests ltm -c ext4/4k -g quick",
+			kernelVersion: "6.14.0",
+			keepDeadVM:    false,
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        filepath.Join(dir, "agg") + "/",
+		}
+		shard := &ShardWorker{
+			sharder:          sharder,
+			shardID:          "aa",
+			config:           "ext4/4k",
+			vmStatus:         "14:22 ext4/4k 50% generic/475",
+			vmtestStart:      time.Now(),
+			serialOutputPath: filepath.Join(dir, "aa.serial"),
+			log:              log.WithField("shardID", "aa"),
+		}
+		sharder.shards = []*ShardWorker{shard}
+
+		shard.handleResetTimeout(&compute.Metadata{})
+		if len(shutdownCalls) != 1 || shutdownCalls[0] != "aa:LTM detected test hang after reset" {
+			t.Fatalf("expected shutdown call on reset timeout, got %v", shutdownCalls)
+		}
+		if shard.getResult() != server.Hang {
+			t.Fatalf("expected server.Hang, got %v", shard.getResult())
+		}
+		shard.handleMissingTarball()
+		if shard.getResult() != server.Hang {
+			t.Fatalf("handleMissingTarball must not clobber server.Hang, got %v", shard.getResult())
+		}
+
+		sharder.aggResults()
+		sharder.createInfo()
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+		if sharder.getResult() != server.Fail {
+			t.Fatalf("expected server.Hang -> sharder server.Fail, got %v", sharder.getResult())
+		}
+
+		// With keepDeadVM=true, shutdownOnTimeout must NOT be invoked, but Hang is still recorded.
+		shutdownCalls = nil
+		sharder.keepDeadVM = true
+		shard2 := &ShardWorker{
+			sharder:     sharder,
+			shardID:     "ab",
+			config:      "xfs/4k",
+			vmtestStart: time.Now(),
+			log:         log.WithField("shardID", "ab"),
+		}
+		shard2.handleResetTimeout(&compute.Metadata{})
+		if len(shutdownCalls) != 0 {
+			t.Fatalf("expected no shutdown when keepDeadVM=true, got %v", shutdownCalls)
+		}
+		if shard2.getResult() != server.Hang {
+			t.Fatalf("expected server.Hang with keepDeadVM=true, got %v", shard2.getResult())
+		}
+	})
 }

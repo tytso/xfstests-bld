@@ -721,40 +721,68 @@ func (sharder *ShardScheduler) createRunStats() {
 }
 
 /*
-genResultsSummary generate test result summary and determine the test result status.
+genResultsSummary generates the test result summary and determines the test
+result status.
 
-It calls a python script to generate the summary on junit xml test results and parses
-the summary file to check for any test failures.
-It also checks testResult from each shard. The final testResult is:
+It calls gen_results_summary on the aggregated JUnit XML files and inspects
+per-shard completeness, setup errors, and structured XML failure/error counts.
+The final testResult is:
 
-Fail	a crash, hang or failed test happens;
-Error	any shard has error, test result is not found or other unexpected errors;
-Pass	nothing above happens and no test failure found.
+  - Fail:  any test failure (including flakes), runtime test error/timeout/abort,
+    or shard crash/hang occurred;
+  - Error: no Fail above, and any shard failed to launch, was aborted before tests
+    started, had missing configs, or hit a config setup error;
+  - Pass:  all assigned configs completed or cleanly skipped without failures.
 
-If any shard has non-default testResult, append the sharder info to the result file.
+If any shard has problems or missing/incomplete configs, append per-config
+details and sharder info to the report file.
 */
 func (sharder *ShardScheduler) genResultsSummary() {
 	sharder.log.Info("Creating LTM test result summary")
 	cmd := exec.Command(genResultsSummaryPath, sharder.aggDir, "--output_file", sharder.aggDir+"report", "--merge_file", sharder.aggDir+"results.xml", "--check_failure")
 
-
 	cmdLog := sharder.log.WithField("cmd", cmd.String())
 	w := cmdLog.Writer()
 	defer w.Close()
-	err := check.LimitedRun(cmd, execWorkDir, genResultsSummaryEnv, w, w)
-	if !check.NoError(err, cmdLog, "Failed to run python script gen_results_summary") {
+	summaryErr := check.LimitedRun(cmd, execWorkDir, genResultsSummaryEnv, w, w)
+	if !check.NoError(summaryErr, cmdLog, "Failed to run python script gen_results_summary") {
 		sharder.failed = true
 	}
 
-	_, err = os.Stat(sharder.aggDir+"report.failed")
+	reportFailedExists := false
+	_, err := os.Stat(sharder.aggDir + "report.failed")
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		reportFailedExists = true
 		sharder.failed = true
 	}
 
 	var testFailure, testError, reportInfo bool
+	var problemLines []string
 
 	for _, shard := range sharder.shards {
-		switch shard.getResult() {
+		shard.mu.RLock()
+		inspected := shard.resultsInspected
+		shard.mu.RUnlock()
+		if !inspected {
+			shardAggDir := sharder.aggDir + shard.shardID
+			if check.DirExists(shardAggDir) {
+				shard.evaluateUnpackedResults(shardAggDir, false)
+			} else {
+				shard.handleMissingTarball()
+			}
+		}
+
+		shard.mu.RLock()
+		res := shard.testResult
+		vmStatus := shard.vmStatus
+		shutdownReason := shard.shutdownReason
+		missing := append([]string(nil), shard.missingConfigs...)
+		incomplete := append([]string(nil), shard.incompleteConfigs...)
+		setupErrs := len(shard.setupErrors)
+		xmlSum := shard.xmlSummary
+		shard.mu.RUnlock()
+
+		switch res {
 		case server.DefaultResult:
 			// do nothing, won't fallthrough like in C
 		case server.Error:
@@ -770,13 +798,46 @@ func (sharder *ShardScheduler) genResultsSummary() {
 			reportInfo = true
 			sharder.failed = true
 		}
-	}
 
-	content, err := ioutil.ReadFile(sharder.aggDir + "report")
-	if check.NoError(err, sharder.log, "Failed to read the report file") {
-		if !strings.Contains(string(content), "0 failures") {
+		if xmlSum.totalFailures > 0 || xmlSum.hasRuntimeError {
 			testFailure = true
 		}
+		if xmlSum.hasHardFailure || xmlSum.hasRuntimeError {
+			sharder.failed = true
+		}
+		if len(missing) > 0 || len(incomplete) > 0 {
+			reportInfo = true
+			sharder.failed = true
+		}
+		if len(missing) > 0 || setupErrs > 0 || xmlSum.xmlParseErrors > 0 {
+			testError = true
+			sharder.failed = true
+		}
+
+		missingReason := vmStatus
+		if missingReason == "" || missingReason == "finished" || missingReason == "finished with missing configs" {
+			missingReason = "no results.xml produced"
+		}
+		for _, cfg := range missing {
+			problemLines = append(problemLines, fmt.Sprintf("missing results: shard %s, config %s (%s)", shard.shardID, cfg, missingReason))
+		}
+
+		incompleteReason := "config did not complete"
+		if shutdownReason != "" {
+			incompleteReason = "shutdown_reason: " + shutdownReason
+		} else if xmlSum.hasTimeoutOrAbort {
+			incompleteReason = "test VM timed out or aborted"
+		}
+		for _, cfg := range incomplete {
+			problemLines = append(problemLines, fmt.Sprintf("incomplete results: shard %s, config %s (%s)", shard.shardID, cfg, incompleteReason))
+		}
+	}
+
+	if summaryErr != nil && !testFailure {
+		testError = true
+	}
+	if reportFailedExists && !testFailure && !testError {
+		testFailure = true
 	}
 
 	if testFailure {
@@ -801,6 +862,12 @@ func (sharder *ShardScheduler) genResultsSummary() {
 			fmt.Fprintf(file, "KERNEL:    %s\n", sharder.getKernelVersion())
 			fmt.Fprintf(file, "CMDLINE:   %s\n\n", sharder.origCmd)
 			fmt.Fprint(file, "No test results were generated by any shard.\n")
+		}
+		if len(problemLines) > 0 {
+			fmt.Fprint(file, "\n")
+			for _, line := range problemLines {
+				fmt.Fprintln(file, line)
+			}
 		}
 		if reportInfo {
 			fmt.Fprintf(file, "\nSome shard finished with problems:\n%s", sharder.Info().String())
