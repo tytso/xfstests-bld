@@ -349,6 +349,30 @@ function record_config_error()
     logger "CONFIG ERROR ($fsconfig): $reason"
 }
 
+function record_config_skip()
+{
+    local reason="$1"
+    local fsconfig="${2:-$FS_PREFIX$FS/$TC}"
+
+    if test -n "$RUN_ONCE" -a -f "$RESULTS/fstest-completed" && \
+	    grep -Fxq "$fsconfig" "$RESULTS/fstest-completed"
+    then
+	return 0
+    fi
+    _prepare_config_result_base "$fsconfig"
+    if test -f "$RESULT_BASE/results.xml" ; then
+	add_error_xunit --skipped --message "$reason" \
+	    "$RESULT_BASE/results.xml" "setup" "xfstests.global"
+    else
+	add_error_xunit --skipped --message "$reason" \
+	    "$RESULT_BASE/result.xml" "setup" "xfstests.global"
+	copy_xunit_results "$fsconfig"
+    fi
+    _mark_config_completed "$fsconfig"
+    echo "CONFIG SKIPPED ($fsconfig): $reason"
+    logger "CONFIG SKIPPED ($fsconfig): $reason"
+}
+
 # check to see if a device is assigned to be used
 function is_dev_free() {
     local device="$1"

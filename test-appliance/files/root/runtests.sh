@@ -407,6 +407,8 @@ do
 	    logger "BEGIN TEST $TC: $TESTNAME "
 	    echo "END TEST: Kernel does not support $REQUIRE_FEATURE"
 	    logger "END TEST: Kernel does not support $REQUIRE_FEATURE"
+	    clear_pool_devs
+	    record_config_skip "Kernel does not support $REQUIRE_FEATURE"
 	    continue
 	fi
 	if test -n "$FSX_AVOID"
