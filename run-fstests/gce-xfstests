@@ -253,7 +253,7 @@ case "$1" in
 	exit 0
 	;;
     rm|rm-instances|abort|abort-instances)
-	if test "$1" = "abort"
+	if test "$1" = "abort" -o "$1" = "abort-instances"
 	then
 	    deldisks="--delete-disks all"
 	fi
