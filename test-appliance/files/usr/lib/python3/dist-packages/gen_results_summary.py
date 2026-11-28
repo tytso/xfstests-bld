@@ -12,6 +12,7 @@ specific file system config, we'll need to make this module smarter.
 
 """
 import copy
+import html
 import os
 import sys
 import time
@@ -20,6 +21,8 @@ from junitparser import JUnitXml, Property, Properties, Failure, Error, Skipped
 
 PREEMPTED = 'preempted'
 TIMEOUT   = 'timeout'
+SETUP     = 'setup'
+PSEUDO_TESTS = (PREEMPTED, TIMEOUT, SETUP)
 
 class TestStats:
     def __init__(self):
@@ -71,6 +74,17 @@ def parse_timestamp(timestamp):
             pass
     raise ValueError('no valid timestamp format found')
 
+def get_result_message(testsuite, testname, result_type=None):
+    """Return the unescaped message attribute for a testcase's result."""
+    for testcase in testsuite:
+        if testcase.name != testname:
+            continue
+        for entry in testcase.result:
+            if result_type is None or isinstance(entry, result_type):
+                if entry.message:
+                    return html.unescape(entry.message)
+    return None
+
 def failed_tests(testsuite):
     """This iterator the failed tests from the testsuite."""
     for testcase in testsuite:
@@ -106,8 +120,8 @@ def print_tests(out_f, testsuite, result_type, type_label):
     """Print all of the tests which match a particular result_type"""
     wp = wrapped_print(out_f, type_label, ' ')
     for testcase in testsuite:
-        if testcase.name == PREEMPTED or testcase.name == TIMEOUT:
-                continue
+        if testcase.name in PSEUDO_TESTS:
+            continue
         match = False
         for entry in testcase.result:
             if isinstance(entry, result_type):
@@ -134,10 +148,19 @@ def sum_testsuites(testsuites):
     errors = 0
     for testsuite in testsuites:
         runtime += testsuite.time or 0
-        tests += testsuite.tests or 0
-        skipped += testsuite.skipped or 0
-        failures += testsuite.failures or 0
-        errors += testsuite.errors or 0
+        ts_tests = testsuite.tests or 0
+        ts_skipped = testsuite.skipped or 0
+        ts_failures = testsuite.failures or 0
+        ts_errors = testsuite.errors or 0
+        stats = get_testsuite_stats(testsuite)
+        if SETUP in stats:
+            s = stats[SETUP]
+            ts_tests -= s.total
+            ts_skipped -= s.skipped
+        tests += ts_tests
+        skipped += ts_skipped
+        failures += ts_failures
+        errors += ts_errors
     return (tests, skipped, failures, errors, runtime)
 
 def get_testsuite_stats(testsuite):
@@ -195,6 +218,8 @@ def testsuite_failed(testsuite, Stats=None,
         return True
     if timeout is True and TIMEOUT in Stats:
         return True
+    if error and SETUP in Stats and Stats[SETUP].error > 0:
+        return True
 
     if not hard_failure and not flake:
         return False
@@ -203,7 +228,7 @@ def testsuite_failed(testsuite, Stats=None,
         return False
 
     for t in Stats:
-        if t == PREEMPTED or t == TIMEOUT:
+        if t in PSEUDO_TESTS:
             continue
         s = Stats[t]
         if s.failed > 0:
@@ -247,6 +272,21 @@ def print_summary(out_f, testsuite, verbose):
     if TIMEOUT in Stats:
         errors -= 1
         tests -= 1
+    setup_stats = Stats.get(SETUP)
+    if setup_stats is not None:
+        errors -= setup_stats.error
+        tests -= setup_stats.total
+        skipped -= setup_stats.skipped
+        failures -= setup_stats.failed
+        if tests == 0:
+            if setup_stats.error > 0:
+                reason = get_result_message(testsuite, SETUP, Error) or 'unknown error'
+                out_f.write('%s: config did not run: %s\n' % (cfg, reason))
+                return Stats
+            if setup_stats.skipped > 0:
+                reason = get_result_message(testsuite, SETUP, Skipped) or 'unsupported'
+                out_f.write('%s: skipped (%s)\n' % (cfg, reason))
+                return Stats
     out_f.write('%s: %d tests, ' % (cfg, tests))
     if failures > 0:
         out_f.write('%d failures, ' % failures)
@@ -257,6 +297,9 @@ def print_summary(out_f, testsuite, verbose):
     if preempts > 0:
         out_f.write('%d VM preempts, ' % preempts)
     out_f.write('%d seconds\n' % runtime)
+    if setup_stats is not None and setup_stats.error > 0:
+        reason = get_result_message(testsuite, SETUP, Error) or 'unknown error'
+        out_f.write('** Config setup/check error: %s **\n' % reason)
     if TIMEOUT in Stats:
         out_f.write('** Test VM timed out! **\n')
         out_f.write('** This could be from a crash or test infra ' \
@@ -269,6 +312,8 @@ def print_summary(out_f, testsuite, verbose):
                 continue
             if test_case.name == TIMEOUT:
                 out_f.write("    Test VM timed out!\n")
+                continue
+            if test_case.name == SETUP:
                 continue
             for entry in test_case.result:
                 if isinstance(entry, Failure):
@@ -286,7 +331,7 @@ def print_summary(out_f, testsuite, verbose):
     else:
         wp = wrapped_print(out_f, 'Failures', ' ')
         for t in Stats:
-            if t == PREEMPTED or t == TIMEOUT:
+            if t in PSEUDO_TESTS:
                 continue
             s = Stats[t]
             if s.failed == 0 or s.total != s.failed:
@@ -296,7 +341,7 @@ def print_summary(out_f, testsuite, verbose):
 
         wp = wrapped_print(out_f, 'Flaky', '   ')
         for t in Stats:
-            if t == PREEMPTED or t == TIMEOUT:
+            if t in PSEUDO_TESTS:
                 continue
             s = Stats[t]
             if s.failed == 0 or s.total == s.failed:
