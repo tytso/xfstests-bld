@@ -233,38 +233,62 @@ function gce_run_hooks()
 function copy_xunit_results()
 {
     local RESULT="$RESULT_BASE/result.xml"
-    local RESULTS="$RESULT_BASE/results.xml"
+    local RESULTS_XML="$RESULT_BASE/results.xml"
+    local fsconfig="${1:-}"
+    local ret=0
+
+    if test -z "$fsconfig" -a -f "$RUN_DIR/fstest-config" ; then
+	fsconfig="$(cat "$RUN_DIR/fstest-config")"
+    fi
 
     if test -f "$RESULT"
     then
 	sed -i.orig -e 's/xmlns=\".*\"//' "$RESULT"
-	if test -f "$RESULTS"
+	if test -f "$RESULTS_XML"
 	then
-	    merge_xunit "$RESULTS" "$RESULT"
+	    if ! merge_xunit "$RESULTS_XML" "$RESULT" ; then
+		mv "$RESULT" "$RESULT.broken"
+		ret=1
+	    fi
 	else
-	    local fsconfig="$(cat "$RUN_DIR/fstest-config")"
-	    if ! update_properties_xunit --fsconfig "$fsconfig" "$RESULTS" \
+	    if ! update_properties_xunit --fsconfig "$fsconfig" "$RESULTS_XML" \
 		 "$RESULT" "$RUNSTATS"
 	    then
 		mv "$RESULT" "$RESULT.broken"
+		ret=1
 	    fi
 	fi
-	rm "$RESULT"
+	rm -f "$RESULT"
     fi
 
-    test -x "$XFSTESTS_DIR/bin/syncfs" && "$XFSTESTS_DIR/bin/syncfs" "$RESULT_BASE"
+    if test -n "$RESULT_BASE" -a -d "$RESULT_BASE" -a -x "$XFSTESTS_DIR/bin/syncfs" ; then
+	"$XFSTESTS_DIR/bin/syncfs" "$RESULT_BASE"
+    fi
+    return $ret
 }
 
 function record_test_error()
 {
     local failure="$1"
+    local message="$2"
+    local err_type="$3"
+    local extra_args=()
+
+    if test -n "$message" ; then
+	extra_args+=(--message "$message")
+    fi
+    if test -n "$err_type" ; then
+	extra_args+=(--type "$err_type")
+    fi
+
+    mkdir -p "$RESULT_BASE"
     # if results.xml already exists, add to it
     if test -f "$RESULT_BASE/results.xml"
     then
-	add_error_xunit "$RESULT_BASE/results.xml" "$failure" "xfstests.global"
+	add_error_xunit "${extra_args[@]}" "$RESULT_BASE/results.xml" "$failure" "xfstests.global"
     # otherwise, we add directly to result.xml
     else
-	add_error_xunit "$RESULT_BASE/result.xml" "$failure" "xfstests.global"
+	add_error_xunit "${extra_args[@]}" "$RESULT_BASE/result.xml" "$failure" "xfstests.global"
 	# in the case that the first test crashes, make sure results.xml gets
 	# setup correctly via copy_xunit_results
 	copy_xunit_results
