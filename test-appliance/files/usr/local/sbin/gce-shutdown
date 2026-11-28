@@ -83,6 +83,9 @@ then
     if test -n "$reason"
     then
 	echo "$reason" > "$RESULTS/shutdown_reason"
+    elif test -f "$RUN_DIR/powerbtn" -a ! -f "$RESULTS/shutdown_reason"
+    then
+	echo "manual stop" > "$RESULTS/shutdown_reason"
     fi
     if test -f "$RESULTS/shutdown_reason"
     then
@@ -91,25 +94,54 @@ then
 	     >> "$RESULTS/runtests.log"
     fi
 
-    RESULT_BASE="$(cat /run/result-base)"
-    copy_xunit_results
-    if test "$shutdown_reason" == "Timeout"
+    RESULT_BASE=
+    if test -f "$RUN_DIR/result-base" ; then
+	RESULT_BASE="$(cat "$RUN_DIR/result-base")"
+    fi
+    fsconfig=
+    if test -f "$RUN_DIR/fstest-config" ; then
+	fsconfig="$(cat "$RUN_DIR/fstest-config")"
+    fi
+
+    abnormal_shutdown=
+    if test "$shutdown_reason" = "Timeout" -o -f "$RUN_DIR/powerbtn" -o -n "$shutdown_reason" ; then
+	abnormal_shutdown=yes
+    fi
+
+    if test -n "$abnormal_shutdown" -a -n "$RESULT_BASE" -a \
+	    ! -f "$RUN_DIR/do_blktests" && \
+	    ! (test -n "$fsconfig" -a -f "$RESULTS/fstest-completed" && \
+	       grep -Fxq "$fsconfig" "$RESULTS/fstest-completed")
     then
-	last_test="$(tail -n 1 "$RESULT_BASE/completed")"
-	# if we have something written to completed (last started test)
-	# and it does not show up in the result.xml, treat this test
-	# like an error
-	if test -n "$last_test" && ! grep -qs "$last_test" "$RESULT_BASE/result.xml"
-	then
-	    record_test_error "$last_test"
-	    record_test_error "timeout"
+	last_test=
+	if test -f "$RESULT_BASE/completed" ; then
+	    last_test="$(tail -n 1 "$RESULT_BASE/completed")"
 	fi
-	if test -s /tmp/results.xml && test ! -s /results/report
+	# Check before copy_xunit_results deletes result.xml.
+	last_test_in_result=
+	if test -n "$last_test" -a -f "$RESULT_BASE/result.xml" && \
+		grep -qs "name=\"$last_test\"" "$RESULT_BASE/result.xml"
 	then
-	    /usr/local/bin/gen_results_summary /results \
-	        --merge_file /tmp/results.xml --check_failure \
-	        --output_file /results/report
+	    last_test_in_result=yes
 	fi
+	copy_xunit_results "$fsconfig"
+	if test -n "$last_test" -a -z "$last_test_in_result" ; then
+	    record_test_error "$last_test" "Test interrupted ($shutdown_reason)"
+	fi
+	if test "$shutdown_reason" = "Timeout" -o \
+		"$shutdown_reason" = "LTM detected test timeout" ; then
+	    record_test_error "timeout" "Test VM timed out ($shutdown_reason)"
+	else
+	    record_test_error "aborted" "${shutdown_reason:-powerbtn}" "Aborted"
+	fi
+    elif test -n "$RESULT_BASE" ; then
+	copy_xunit_results "$fsconfig"
+    fi
+
+    if test -n "$abnormal_shutdown" -a ! -f "$RUN_DIR/do_blktests" ; then
+	"$BIN_DIR/gen_results_summary" "$RESULTS" \
+	    --merge_file "$MERGED_XML" --check_failure \
+	    --output_file "$RESULTS/report"
     fi
 
     if test -f "$RUN_DIR/do_blktests" ; then
@@ -176,8 +208,10 @@ then
     tar -C "$RESULTS" -cf - . | xz -6e > "$RESULTS_TAR"
     gcs_cp "$RESULTS_TAR" \
 	"gs://$GS_BUCKET/${BUCKET_SUBDIR:-results}/results.$TESTRUNID.$(uname -r).tar.xz"
-    gcs_cp "$MERGED_XML" \
-	"gs://$GS_BUCKET/${BUCKET_SUBDIR:-results}/results.$TESTRUNID.$(uname -r).xml"
+    if test -f "$MERGED_XML" ; then
+	gcs_cp "$MERGED_XML" \
+	    "gs://$GS_BUCKET/${BUCKET_SUBDIR:-results}/results.$TESTRUNID.$(uname -r).xml"
+    fi
 fi
 
 if test -f "$RUN_DIR/filestore-param" ; then
