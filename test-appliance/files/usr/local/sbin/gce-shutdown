@@ -1,19 +1,27 @@
 #!/bin/bash
 
-if test -f /run/gce-xfstests-bld
+RUN_DIR=${RUN_DIR:-/run}
+RESULTS=${RESULTS:-/results}
+BIN_DIR=${BIN_DIR:-/usr/local/bin}
+MERGED_XML=${MERGED_XML:-/tmp/results.xml}
+RESULTS_TAR=${RESULTS_TAR:-/tmp/results.tar.xz}
+GCE_SHUTDOWN_SLEEP=${GCE_SHUTDOWN_SLEEP:-60}
+SHUTDOWN_CMD=${SHUTDOWN_CMD:-/sbin/shutdown}
+
+if test -f "$RUN_DIR/gce-xfstests-bld"
 then
     exit 0
 fi
 
-. /usr/local/lib/gce-funcs
-. /root/runtests_utils
+. "${GCE_FUNCS:-/usr/local/lib/gce-funcs}"
+. "${RUNTESTS_UTILS:-/root/runtests_utils}"
 
-if test -f /run/self-shutdown-requested
+if test -f "$RUN_DIR/self-shutdown-requested"
 then
-    /sbin/shutdown -h -P now "Self shutdown requested"
+    "$SHUTDOWN_CMD" -h -P now "Self shutdown requested"
 fi
 
-if ! mkdir /run/gce-shutdown.singleton
+if ! mkdir "$RUN_DIR/gce-shutdown.singleton"
 then
     exit 0
 fi
@@ -25,13 +33,17 @@ REGEXP_FAILURE="(^CMDLINE)|(^FSTEST)|(^MNTOPTS)|(^CPUS:)|(^MEM:)|(^BEGIN)|(^Fail
 
 function gen_xfstests_summary()
 {
-    grep -E "$REGEXP" < /results/runtests.log > /results/summary
+    grep -E "$REGEXP" < "$RESULTS/runtests.log" > "$RESULTS/summary"
 
-    grep -E "$REGEXP_FAILURE" < /results/runtests.log > /results/failures
-    printf "\n" >> /results/failures
-    sed -n -f /usr/local/lib/get-check-failures.sed < /results/runtests.log >> /results/failures
-    printf "\n" >> /results/failures
-    grep -E "$SYSLOG_RE_FAILURE" < /results/syslog >> /results/failures
+    grep -E "$REGEXP_FAILURE" < "$RESULTS/runtests.log" > "$RESULTS/failures"
+    printf "\n" >> "$RESULTS/failures"
+    if test -f "${GET_CHECK_FAILURES_SED:-/usr/local/lib/get-check-failures.sed}" ; then
+	sed -n -f "${GET_CHECK_FAILURES_SED:-/usr/local/lib/get-check-failures.sed}" < "$RESULTS/runtests.log" >> "$RESULTS/failures"
+    fi
+    printf "\n" >> "$RESULTS/failures"
+    if test -f "$RESULTS/syslog" ; then
+	grep -E "$SYSLOG_RE_FAILURE" < "$RESULTS/syslog" >> "$RESULTS/failures"
+    fi
 }
 
 BLK_REGEXP="( Linux version )|(^CMDLINE)|(^FSTEST)|(^MNTOPTS)|(^CPUS:)|(^MEM:)|(^BEGIN)|(^MOUNT_OPTIONS)|(^MKFS_OPTIONS)|(^EXT4-fs error)|(WARNING)|(^_check_)|(inconsistent)|(^Shutdown reason)"
@@ -39,42 +51,44 @@ BLK_REGEXP_FAILURE="( Linux version )|(^CMDLINE)|(^FSTEST)|(^MNTOPTS)|(^CPUS:)|(
 
 function gen_blktests_summary()
 {
-    run_tests=$(grep -E "(\[failed\])|(\[passed\])" < /results/runtests.log | awk '{print $1}')
-    failed_tests=$(grep -E "\[failed\]" < /results/runtests.log | awk '{print $1}')
+    run_tests=$(grep -E "(\[failed\])|(\[passed\])" < "$RESULTS/runtests.log" | awk '{print $1}')
+    failed_tests=$(grep -E "\[failed\]" < "$RESULTS/runtests.log" | awk '{print $1}')
 
     nr_run="$(echo $run_tests | wc -w)"
     nr_failed="$(echo $failed_tests | wc -w)"
 
-    grep -E "$BLK_REGEXP" < /results/runtests.log > /results/summary
-    echo "Run: $(echo $run_tests)" >> /results/summary
-    echo "Failures: $(echo $failed_tests)" >> /results/summary
-    echo "Failed $nr_failed of $nr_run tests" >> /results/summary
-    grep ^END < /results/runtests.log >> /results/summary
+    grep -E "$BLK_REGEXP" < "$RESULTS/runtests.log" > "$RESULTS/summary"
+    echo "Run: $(echo $run_tests)" >> "$RESULTS/summary"
+    echo "Failures: $(echo $failed_tests)" >> "$RESULTS/summary"
+    echo "Failed $nr_failed of $nr_run tests" >> "$RESULTS/summary"
+    grep ^END < "$RESULTS/runtests.log" >> "$RESULTS/summary"
 
-    grep -E "$BLK_REGEXP_FAILURE" < /results/runtests.log >> /results/failures
-    echo "Run: $(echo $run_tests)" >> /results/failures
-    echo "Failures: $(echo $failed_tests)" >> /results/failures
-    echo "Failed $nr_failed of $nr_run tests" >> /results/failures
-    grep ^END < /results/runtests.log >> /results/failures
-    grep -E "$SYSLOG_RE_FAILURE" < /results/syslog >> /results/failures
+    grep -E "$BLK_REGEXP_FAILURE" < "$RESULTS/runtests.log" >> "$RESULTS/failures"
+    echo "Run: $(echo $run_tests)" >> "$RESULTS/failures"
+    echo "Failures: $(echo $failed_tests)" >> "$RESULTS/failures"
+    echo "Failed $nr_failed of $nr_run tests" >> "$RESULTS/failures"
+    grep ^END < "$RESULTS/runtests.log" >> "$RESULTS/failures"
+    if test -f "$RESULTS/syslog" ; then
+	grep -E "$SYSLOG_RE_FAILURE" < "$RESULTS/syslog" >> "$RESULTS/failures"
+    fi
 }
 
 reason=$(gce_attribute shutdown_reason)
 shutdown_reason=
 
-if test "$reason" != "abort" -a -f /results/runtests.log -a \
-    $(stat -c %s /results/runtests.log) -gt 0
+if test "$reason" != "abort" -a -f "$RESULTS/runtests.log" -a \
+    $(stat -c %s "$RESULTS/runtests.log") -gt 0
 then
     systemctl stop kvm-xfstests
     if test -n "$reason"
     then
-	echo "$reason" > /results/shutdown_reason
+	echo "$reason" > "$RESULTS/shutdown_reason"
     fi
-    if test -f /results/shutdown_reason
+    if test -f "$RESULTS/shutdown_reason"
     then
-	shutdown_reason=$(cat /results/shutdown_reason)
+	shutdown_reason=$(cat "$RESULTS/shutdown_reason")
 	echo "Shutdown reason: $shutdown_reason" \
-	     >> /results/runtests.log
+	     >> "$RESULTS/runtests.log"
     fi
 
     RESULT_BASE="$(cat /run/result-base)"
@@ -98,7 +112,7 @@ then
 	fi
     fi
 
-    if test -f /run/do_blktests ; then
+    if test -f "$RUN_DIR/do_blktests" ; then
 	gen_blktests_summary
 	suite=blktests
     else
@@ -108,7 +122,7 @@ then
 
     if test -n "$GCE_UPLOAD_SUMMARY"
     then
-	gcs_cp /results/summary \
+	gcs_cp "$RESULTS/summary" \
 	    "gs://$GS_BUCKET/${BUCKET_SUBDIR:-results}/summary.$TESTRUNID.$(uname -r).txt"
     fi
 
@@ -124,19 +138,19 @@ then
 
     if [  -n "$REPORT_EMAIL" -o  -n "$REPORT_FAIL_EMAIL" ] && [ -s "$SEND_MAIL_INI" ]
     then
-	if test -s /results/report
+	if test -s "$RESULTS/report"
 	then
-	    RESULTS_REPORT=/results/report
+	    RESULTS_REPORT="$RESULTS/report"
 	    if test -e "${RESULTS_REPORT}.failed"
 	    then
 		REPORT_EMAIL="$REPORT_FAIL_EMAIL"
 	    fi
 	else
-	    RESULTS_REPORT=/results/runtests.log
+	    RESULTS_REPORT="$RESULTS/runtests.log"
 	    REPORT_EMAIL="$REPORT_FAIL_EMAIL"
 	fi
 	subj="$suite results $TESTRUNID - $(uname -r)"
-	if test -f /run/powerbtn
+	if test -f "$RUN_DIR/powerbtn"
 	then
 	    subj="$subj - test run aborted"
 	    REPORT_EMAIL="$REPORT_FAIL_EMAIL"
@@ -149,25 +163,25 @@ then
 		"$REPORT_EMAIL" < "$RESULTS_REPORT"
 	fi
     fi
-    if test -n "$JUNIT_EMAIL" -a -s "$SEND_MAIL_INI" -a -f /tmp/results.xml
+    if test -n "$JUNIT_EMAIL" -a -s "$SEND_MAIL_INI" -a -f "$MERGED_XML"
     then
 	subj="$suite junit results $TESTRUNID - $(uname -r)"
-	if test -f /run/powerbtn
+	if test -f "$RUN_DIR/powerbtn"
 	then
 	    subj="$subj - test run aborted"
 	fi
 	/usr/local/sbin/send_mail.py -s "$subj" \
-		"$JUNIT_EMAIL" < /tmp/results.xml
+		"$JUNIT_EMAIL" < "$MERGED_XML"
     fi
-    tar -C /results -cf - . | xz -6e > /tmp/results.tar.xz
-    gcs_cp /tmp/results.tar.xz \
+    tar -C "$RESULTS" -cf - . | xz -6e > "$RESULTS_TAR"
+    gcs_cp "$RESULTS_TAR" \
 	"gs://$GS_BUCKET/${BUCKET_SUBDIR:-results}/results.$TESTRUNID.$(uname -r).tar.xz"
-    gcs_cp /tmp/results.xml \
+    gcs_cp "$MERGED_XML" \
 	"gs://$GS_BUCKET/${BUCKET_SUBDIR:-results}/results.$TESTRUNID.$(uname -r).xml"
 fi
 
-if test -f /run/filestore-param ; then
-    . /run/filestore-param
+if test -f "$RUN_DIR/filestore-param" ; then
+    . "$RUN_DIR/filestore-param"
     if test -n "$FILESTORE_TOP" ; then
 	mount -t nfs "$FILESTORE_TOP" /mnt
 	rm -rf /mnt/$FILESTORE_SUBDIR /mnt/busy-$FILESTORE_SUBDIR
@@ -184,12 +198,14 @@ if test -f /run/filestore-param ; then
 fi
 
 run_hooks shutdown
-sleep 60
-/usr/local/lib/gce-logger shutting down
-if test -f /run/powerbtn
+if test "$GCE_SHUTDOWN_SLEEP" -gt 0 ; then
+    sleep "$GCE_SHUTDOWN_SLEEP"
+fi
+"$GCE_LOGGER" shutting down
+if test -f "$RUN_DIR/powerbtn"
 then
-    /sbin/shutdown -h -P now "Power button pressed"
+    "$SHUTDOWN_CMD" -h -P now "Power button pressed"
 else
-    touch /run/self-shutdown-requested
+    touch "$RUN_DIR/self-shutdown-requested"
     gcloud compute -q instances delete $instance --zone $ZONE --delete-disks=boot
 fi
