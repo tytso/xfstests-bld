@@ -57,10 +57,13 @@ function clear_fs_config()
 # TEST_LOGDEV SCRATCH_LOGDEV TEST_RTDEV SCRATCH_RTDEV
 # The variables explicitly set by the func are FS, TC, and FSTESTCFG
 
-# If return value is 1, no config was successfully sourced, and
-# this function should be called again if FSTESTCFG is not empty
-# If return value is 2, cfg_dir couldn't be found.
+# If return value is 1, an invalid configuration was encountered and
+# CONFIG_ERR_REASON describes the failure.
+# If return value is 2, FSTESTCFG is empty or cfg_dir couldn't be found.
+# If return value is 3, a .list file was expanded into FSTESTCFG and
+# this function should be called again.
 function get_one_fs_config() {
+    CONFIG_ERR_REASON=
     if test -z "$FSTESTCFG"; then
 	return 2
     fi
@@ -98,24 +101,24 @@ function get_one_fs_config() {
 	    ;;
     esac
     if test ! -d "$cfg_dir/$FS" ; then
-	echo "Unknown file system type $FS"
+	CONFIG_ERR_REASON="Unknown file system type $FS"
+	echo "$CONFIG_ERR_REASON"
 	return 1
     fi
-    if test "$fs" != "$FS_CONFIGURED" ; then
-        clear_fs_config
-    fi
+    clear_fs_config
     get_fs_config "$FS" "$cfg_dir"
     TC=$(test_name_alias $TC)
     if test -f "$cfg_dir/$FS/cfg/$TC.list"; then
-	FSTESTCFG="$(cat $cfg_dir/$FS/cfg/$TC.list | sed -e '/#/d' \
-		    -e '/^$/d' -e s:^:$FS/:) $FSTESTCFG"
+	FSTESTCFG="$(cat "$cfg_dir/$FS/cfg/$TC.list" | sed -e '/#/d' \
+		    -e '/^$/d' -e "s|^|${FS_PREFIX}${FS}/|") $FSTESTCFG"
 	FSTESTCFG="$(echo $FSTESTCFG)"
-	return 1
+	return 3
     fi
     if test -f "$cfg_dir/$FS/cfg/$TC"; then
 	. "$cfg_dir/$FS/cfg/$TC"
     else
-	echo "Unknown configuration $FS/$TC"
+	CONFIG_ERR_REASON="Unknown configuration $FS_PREFIX$FS/$TC"
+	echo "$CONFIG_ERR_REASON"
 	return 1
     fi
     if test -n "$adjust_mkfs_options" ; then
@@ -123,7 +126,8 @@ function get_one_fs_config() {
     fi
     if test -z "$TEST_DEV" ; then
 	if test -z "$SIZE" ; then
-	    echo "No TEST_DEV and no SIZE"
+	    CONFIG_ERR_REASON="No TEST_DEV and no SIZE"
+	    echo "$CONFIG_ERR_REASON"
 	    return 1
 	fi
     fi
