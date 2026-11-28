@@ -216,7 +216,7 @@ do
 
 	if test "$TEST_LOGDEV" = "/dev/XXX" ; then
 		if [ -z "$TINY_TST_DEV" ]; then
-			echo "Error: No TINY_SCR_DEV set, skipping config $FS/$TC"
+			echo "Error: No TINY_TST_DEV set, skipping config $FS/$TC"
 			continue
 		fi
 
@@ -254,7 +254,7 @@ do
 	    elif is_dev_free "$PRI_TST_DEV" ; then
 		export TEST_RTDEV="$PRI_TST_DEV"
 	    else
-		echo "WARNING: no available disk for SCRATCH_RTDEV"
+		echo "WARNING: no available disk for TEST_RTDEV"
 	    fi
 	fi
 
@@ -273,11 +273,11 @@ do
 	    */ovl|9p*|virtiofs-*) ;;
 	    *:/*) ;;
 	    *)
-		if ! [ -b $TEST_DEV -o -c $TEST_DEV ]; then
+		if ! [ -b "$TEST_DEV" -o -c "$TEST_DEV" ]; then
 		    echo "Test device $TEST_DEV does not exist, skipping $TC config"
 		    continue
 		fi
-		if ! [ -b $SCRATCH_DEV -o -c $SCRATCH_DEV ]; then
+		if test -z "$SCRATCH_DEV_POOL" && ! [ -b "$SCRATCH_DEV" -o -c "$SCRATCH_DEV" ]; then
 		    echo "Scratch device $SCRATCH_DEV does not exist, skipping $TC config"
 		    continue
 		fi
@@ -390,9 +390,9 @@ do
 			"/root/fs/exclude.$XFSTESTS_FLAVOR" ; do
 		test -f "$i" && files+=("$i")
 	    done
-	    if [ ${#files[@]} -ge 0 ]; then
+	    if [ ${#files[@]} -gt 0 ]; then
 		sed -e 's;//.*;;' -e 's/[ \t]*$//' -e '/^$/d' \
-		    ${files[@]} > /tmp/exclude.cpp
+		    "${files[@]}" > /tmp/exclude.cpp
 	    else
 		cp /dev/null /tmp/exclude.cpp
 	    fi
@@ -417,7 +417,7 @@ do
 	fi
 	if test -f "/root/fs/$FS/cfg/exclude-opt" ; then
 	    AEX="$AEX $(cat /root/fs/$FS/cfg/exclude-opt)"
-	    cat /root/fs/cfg/$FS/exclude-opt >> "$RESULT_BASE/exclude-opt"
+	    cat /root/fs/$FS/cfg/exclude-opt >> "$RESULT_BASE/exclude-opt"
 	fi
 	if test -f /tmp/exclude-tests ; then
 	    AEX="$AEX -E /tmp/exclude-tests"
