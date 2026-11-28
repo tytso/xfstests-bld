@@ -692,6 +692,15 @@ func (sharder *ShardScheduler) createInfo() {
 		fmt.Fprintf(file, "instance name: %s\n", shard.name)
 		fmt.Fprintf(file, "split config: %s\n", shard.config)
 		fmt.Fprintf(file, "gce command executed: %v\n\n", shard.args)
+		if shard.cmdLogPath != "" && check.FileExists(shard.cmdLogPath) {
+			shard.mu.RLock()
+			needCmdLog := shard.testResult != server.DefaultResult || len(shard.missingConfigs) > 0 || len(shard.incompleteConfigs) > 0
+			shard.mu.RUnlock()
+			if needCmdLog || !check.DirExists(sharder.aggDir+shard.shardID) {
+				err = check.CopyFile(ltmLogDir+shard.shardID+".cmdlog", shard.cmdLogPath)
+				check.NoError(err, sharder.log, "Failed to copy shard cmdlog")
+			}
+		}
 	}
 
 	sharder.log.Info("Finished creating ltm-info")
