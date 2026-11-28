@@ -61,3 +61,9 @@ Offline self-test suite for multi-project shared GCS bucket scoping across clien
 - **Usage**: Can be invoked from any working directory (auto-detects the repo root relative to itself, or accepts `--repo PATH`). Supports `--list`, `-k SUBSTRING`, `-v`, and `--keep`.
 - **Behavior**: Starts an in-process GCE metadata server and local `fake_gcloud.py` modeling both Flat and Hierarchical Namespace (HNS) GCS buckets (including persistent empty HNS folders, `ls` vs. `rsync` empty-folder semantics, and VM service account IAM enforcement). Exercises `origin/master` vs. current client/appliance plain test VM skew in both directions, mixed old/new clients, byte-identical root preservation and mirror creation on in-place upgrade, metadata and root-read failure fallbacks, two-project isolation across Flat and HNS buckets, `roles/storage.objectUser` bucket IAM provisioning, empty-bucket setup races, Step 2/Step 3 appliance fallbacks, domain-scoped and invalid `GCE_PROJECT` values, and `ltm-batch`/`ltm-rc`/`stop-ltm` execution and migration.
 
+### 7. xunit/test_xunit_reporting.py
+Offline self-test suite for xUnit helper scripts, summary generation, `runtests.sh` config error/skip paths, and `gce-shutdown` manual abort/timeout handling.
+- **Prerequisites**: Python 3 (stdlib only) and `bash`. No GCP credentials, VMs, root privileges, or network access required.
+- **Usage**: `python3 selftests/xunit/test_xunit_reporting.py -v`
+- **Behavior**: Exercises `add_error_xunit` (`--message`, `--type`, `--skipped`, `--empty`, default `hostname`/`timestamp` metadata), `gen_results_summary.py` (`setup` error/skip, `aborted`, defensive `None` handling, `Totals:` and `report.failed`), `get_one_fs_config` return-code disambiguation, `runtests.sh` failure/skip paths and exit-code hardening, and `gce-shutdown` behavior on `abort`, `manual stop`/powerbtn with partial `result.xml`, and `Timeout`.
+
