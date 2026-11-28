@@ -628,10 +628,15 @@ runtests_after_tests
 	--merge_file "$MERGED_XML" \
 	--output_file "$RESULTS/report" \
 	--check_failure
+summary_ret=$?
 
 echo "-------------------- Summary report"
 
-cat $RESULTS/report
+if test -f "$RESULTS/report" ; then
+    cat "$RESULTS/report"
+else
+    echo "ERROR: No summary report generated (gen_results_summary exit $summary_ret)"
+fi
 
 if test -z "$NO_TRUNCATE" ; then
     "$BIN_DIR/truncate-test-files" "$RESULTS"
@@ -639,7 +644,13 @@ fi
 
 runtests_save_results_tar
 exit_code=0
-if [ $("$BIN_DIR/get_error_count" "$MERGED_XML") -gt 0 ]; then
+if test "$summary_ret" -ne 0 -o ! -s "$MERGED_XML" -o -e "$RESULTS/report.failed" ; then
     exit_code=1
+else
+    err_count=$("$BIN_DIR/get_error_count" "$MERGED_XML" 2>/dev/null)
+    err_rc=$?
+    if test "$err_rc" -ne 0 || ! [[ "$err_count" =~ ^[0-9]+$ ]] || test "$err_count" -gt 0 ; then
+	exit_code=1
+    fi
 fi
 echo "$exit_code" > "$RETDIR/exit_code"
