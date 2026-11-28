@@ -897,6 +897,7 @@ func (sharder *ShardScheduler) packResults() {
 	if !check.NoError(err, cmdLog, "Failed to create xz compressed tarball") {
 		return
 	}
+	defer os.Remove(sharder.aggFile + ".tar.xz")
 
 	sharder.log.Info("Uploading repacked results tarball")
 	kernelVersion := sharder.getKernelVersion()
@@ -909,11 +910,13 @@ func (sharder *ShardScheduler) packResults() {
 	err = sharder.uploadFile(sharder.aggFile+".tar.xz", gsPath)
 	check.Panic(err, sharder.log, "Failed to upload results tarball")
 
-	gsPath = fmt.Sprintf("%s/results.%s-%s.%s.xml", sharder.bucketSubdir, server.LTMUserName, sharder.testID, kernelVersion)
-	err = sharder.uploadFile(sharder.aggDir+"results.xml", gsPath)
-	check.Panic(err, sharder.log, "Failed to upload junit file")
-
-	os.Remove(sharder.aggFile + ".tar.xz")
+	if check.FileExists(sharder.aggDir + "results.xml") {
+		gsPath = fmt.Sprintf("%s/results.%s-%s.%s.xml", sharder.bucketSubdir, server.LTMUserName, sharder.testID, kernelVersion)
+		err = sharder.uploadFile(sharder.aggDir+"results.xml", gsPath)
+		check.Panic(err, sharder.log, "Failed to upload junit file")
+	} else {
+		sharder.log.Warn("No combined results.xml generated, skipping junit XML upload")
+	}
 
 	if _, err := gcp.GceConfig().Get("GCE_UPLOAD_SUMMARY"); err == nil {
 		gsPath = fmt.Sprintf("%s/summary.%s-%s.%s.txt", sharder.bucketSubdir, server.LTMUserName, sharder.testID, kernelVersion)
