@@ -4,7 +4,22 @@ from datetime import datetime
 import os
 import socket
 import sys
-from junitparser import JUnitXml, TestSuite, TestCase, Result, Error
+from junitparser import JUnitXml, TestSuite, TestCase, Error, Skipped
+
+DEFAULT_ERROR_MESSAGE = 'Machine rebooted (crash or test timeout)'
+
+
+def sanitize_xml_text(text):
+    if text is None:
+        return ''
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in ('\r', '\n'):
+            out.append(' ')
+        elif ch == '\t' or code >= 0x20:
+            out.append(ch)
+    return ''.join(out).strip()
 
 
 def ensure_suite_metadata(ts):
@@ -33,29 +48,42 @@ def get_test_suite(filename):
 
 parser = argparse.ArgumentParser()
 parser.add_argument('input_file', help='input xUnit result file')
-parser.add_argument('testname', help='name of test causing error')
-parser.add_argument('classname', help='classname for test case')
+parser.add_argument('testname', nargs='?', help='name of test causing error')
+parser.add_argument('classname', nargs='?', help='classname for test case')
+parser.add_argument('--message', help='custom message for error or skipped element')
+parser.add_argument('--type', dest='err_type', default='TestFail',
+                    help='type attribute for error element (default: TestFail)')
+parser.add_argument('--skipped', action='store_true',
+                    help='record a skipped testcase instead of an error testcase')
+parser.add_argument('--empty', action='store_true',
+                    help='create a valid empty testsuite without adding a testcase')
 args = parser.parse_args()
+
+if not args.empty and (not args.testname or not args.classname):
+    parser.error('testname and classname are required unless --empty is specified')
 
 ts = get_test_suite(args.input_file)
 
-result = Result()
+if args.empty:
+    ts.update_statistics()
+else:
+    tc = TestCase()
+    tc.classname = args.classname
+    tc.name = args.testname
+    tc.time = 0
+    if args.skipped:
+        msg = sanitize_xml_text(args.message) if args.message is not None else ''
+        entry = Skipped(msg or None)
+    else:
+        msg = sanitize_xml_text(args.message) if args.message is not None else DEFAULT_ERROR_MESSAGE
+        entry = Error(msg or DEFAULT_ERROR_MESSAGE, args.err_type)
+    tc.result = [entry]
 
-error = Error(result)
-error.message='Machine rebooted (crash or test timeout)'
-error.type='TestFail'
-
-tc = TestCase()
-tc.classname=args.classname
-tc.name=args.testname
-tc.time = 0
-tc.result = [error]
-
-# this also updates the statistics
-ts.add_testcase(tc)
+    # this also updates the statistics
+    ts.add_testcase(tc)
 
 ts.write(args.input_file + '.new', pretty=True)
 if os.path.exists(args.input_file):
     os.rename(args.input_file, args.input_file + '.error.bak')
-os.rename(args.input_file + '.new' , args.input_file)
+os.rename(args.input_file + '.new', args.input_file)
 
