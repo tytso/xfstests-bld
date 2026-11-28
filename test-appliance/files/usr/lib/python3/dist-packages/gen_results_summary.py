@@ -22,7 +22,8 @@ from junitparser import JUnitXml, Property, Properties, Failure, Error, Skipped
 PREEMPTED = 'preempted'
 TIMEOUT   = 'timeout'
 SETUP     = 'setup'
-PSEUDO_TESTS = (PREEMPTED, TIMEOUT, SETUP)
+ABORTED   = 'aborted'
+PSEUDO_TESTS = (PREEMPTED, TIMEOUT, SETUP, ABORTED)
 
 class TestStats:
     def __init__(self):
@@ -218,6 +219,8 @@ def testsuite_failed(testsuite, Stats=None,
         return True
     if timeout is True and TIMEOUT in Stats:
         return True
+    if error and ABORTED in Stats and Stats[ABORTED].error > 0:
+        return True
     if error and SETUP in Stats and Stats[SETUP].error > 0:
         return True
 
@@ -270,8 +273,13 @@ def print_summary(out_f, testsuite, verbose):
     # we mark timeout with a single entry as "error" testcase
     # timeout causes shutdown, so will not occur more than once
     if TIMEOUT in Stats:
-        errors -= 1
-        tests -= 1
+        s = Stats[TIMEOUT]
+        errors -= s.error
+        tests -= s.total
+    if ABORTED in Stats:
+        s = Stats[ABORTED]
+        errors -= s.error
+        tests -= s.total
     setup_stats = Stats.get(SETUP)
     if setup_stats is not None:
         errors -= setup_stats.error
@@ -304,6 +312,14 @@ def print_summary(out_f, testsuite, verbose):
         out_f.write('** Test VM timed out! **\n')
         out_f.write('** This could be from a crash or test infra ' \
                     'issue and should be treated as failure**\n')
+    if ABORTED in Stats:
+        reason = get_result_message(testsuite, ABORTED, Error)
+        if reason:
+            out_f.write('** Test VM aborted (%s)! **\n' % reason)
+        else:
+            out_f.write('** Test VM aborted! **\n')
+        out_f.write('** Results for this config are incomplete and ' \
+                    'should be treated as failure **\n')
     if verbose:
         for test_case in testsuite:
             status = ''
@@ -313,7 +329,7 @@ def print_summary(out_f, testsuite, verbose):
             if test_case.name == TIMEOUT:
                 out_f.write("    Test VM timed out!\n")
                 continue
-            if test_case.name == SETUP:
+            if test_case.name in (ABORTED, SETUP):
                 continue
             for entry in test_case.result:
                 if isinstance(entry, Failure):
