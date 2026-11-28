@@ -571,6 +571,7 @@ do
 		fi
 	    else
 		echo "No tests to run"
+		record_empty_config "$FS_PREFIX$FS/$TC"
 	    fi
 	    gce_run_hooks post-xfstests $TC $j
 	    rm -f "$RESULT_BASE/completed"

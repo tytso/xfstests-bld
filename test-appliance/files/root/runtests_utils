@@ -373,6 +373,17 @@ function record_config_skip()
     logger "CONFIG SKIPPED ($fsconfig): $reason"
 }
 
+function record_empty_config()
+{
+    local fsconfig="${1:-$FS_PREFIX$FS/$TC}"
+
+    _prepare_config_result_base "$fsconfig"
+    if test ! -f "$RESULT_BASE/results.xml" ; then
+	add_error_xunit --empty "$RESULT_BASE/result.xml"
+	copy_xunit_results "$fsconfig"
+    fi
+}
+
 # check to see if a device is assigned to be used
 function is_dev_free() {
     local device="$1"
