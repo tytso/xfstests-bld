@@ -95,25 +95,39 @@ else
 fi
 umount "$PRI_TST_DEV" >& /dev/null
 umount "$SM_TST_DEV" >& /dev/null
+PRIMARY_FS_ERR=
+PRI_TST_DEV_ERR=
 if ! get_fs_config "$FSTESTTYP" "$FS_CFG_ROOT" ; then
-    echo "Unsupported primary file system type $FSTESTTYP"
-    exit 1
+    PRIMARY_FS_ERR="Unsupported primary file system type $FSTESTTYP"
+    echo "$PRIMARY_FS_ERR"
 fi
 
-if test -b "$PRI_TST_DEV" -a -z "$MKFS_CONFIG" ; then
+if test -z "$PRIMARY_FS_ERR" -a -b "$PRI_TST_DEV" -a -z "$MKFS_CONFIG" ; then
     if test "$(blkid -s TYPE -o value ""$PRI_TST_DEV"")" != "$FSTESTTYP"; then
 	format_filesystem "$PRI_TST_DEV" "$DEFAULT_MKFS_OPTIONS"
+	ret="$?"
+	if test "$ret" -gt 0 ; then
+	    PRI_TST_DEV_ERR="Failed to format primary test device $PRI_TST_DEV (exit status $ret)"
+	    echo "$PRI_TST_DEV_ERR"
+	fi
     fi
-    check_filesystem "$PRI_TST_DEV" >& "/tmp/fsck.$$"
-    FSCKCODE=$?
-    if test $FSCKCODE -gt 1
-    then
-	cat /tmp/fsck.$$
-    fi
+    if test -z "$PRI_TST_DEV_ERR" ; then
+	check_filesystem "$PRI_TST_DEV" >& "/tmp/fsck.$$"
+	FSCKCODE=$?
+	if test $FSCKCODE -gt 1
+	then
+	    cat /tmp/fsck.$$
+	fi
 
-    if test $FSCKCODE -ge 8
-    then
-	format_filesystem "$PRI_TST_DEV" "$DEFAULT_MKFS_OPTIONS"
+	if test $FSCKCODE -ge 8
+	then
+	    format_filesystem "$PRI_TST_DEV" "$DEFAULT_MKFS_OPTIONS"
+	    ret="$?"
+	    if test "$ret" -gt 0 ; then
+		PRI_TST_DEV_ERR="Failed to format primary test device $PRI_TST_DEV (exit status $ret)"
+		echo "$PRI_TST_DEV_ERR"
+	    fi
+	fi
     fi
 fi
 if test ! -f /.dockerenv -a -w /dev/kmsg ; then
@@ -157,22 +171,50 @@ fi
 
 runtests_before_tests
 
+if test -n "$PRIMARY_FS_ERR" ; then
+    FS="$FSTESTTYP"
+    TC="setup"
+    FS_PREFIX=
+    RESULT_BASE=
+    record_config_error "$PRIMARY_FS_ERR" "$FSTESTTYP/setup"
+    FSTESTCFG=
+fi
+
 while test -n "$FSTESTCFG"
 do
 	clear_pool_devs
-	if ! get_one_fs_config "$FS_CFG_ROOT"; then
-          continue
-        fi
+	RESULT_BASE=
+	get_one_fs_config "$FS_CFG_ROOT"
+	cfg_rc=$?
+	if test "$cfg_rc" -eq 3 ; then
+	    continue
+	elif test "$cfg_rc" -ne 0 ; then
+	    record_config_error "${CONFIG_ERR_REASON:-Failed to load config}" "$FS_PREFIX$FS/$TC"
+	    continue
+	fi
+	mkdir -p "$RUN_DIR"
+	echo "$FS_PREFIX$FS/$TC" > "$RUN_DIR/fstest-config"
+	if test -n "$RUN_ONCE" && \
+		grep -Fxq "$FS_PREFIX$FS/$TC" "$RESULTS/fstest-completed"
+	then
+	    echo "$FS_PREFIX$FS/$TC: already run"
+	    "$GCE_LOGGER" already run
+	    continue
+	fi
+	export RESULT_BASE="$RESULTS/${FS_PREFIX//:/-}$FS/results-$TC"
+	echo "$RESULT_BASE" > "$RUN_DIR/result-base"
 	if test -z "$RUN_ON_GCE" -a -n "$USE_FILESTORE" ; then
 	    echo -n "BEGIN TEST $TC: $TESTNAME " ; date
 	    logger "BEGIN TEST $TC: $TESTNAME "
 	    echo "END TEST: $FS/$TC only supported on gce-xfstests"
 	    logger "END TEST: $FS/$TC only supported on gce-xfstests"
+	    record_config_error "$FS/$TC only supported on gce-xfstests"
 	    continue
 	fi
 	if test -z "$TEST_DEV" ; then
 	    if test -z "$SIZE" ; then
 		echo "No TEST_DEV and no SIZE"
+		record_config_error "No TEST_DEV and no SIZE"
 		continue
 	    fi
 	    if test "$SIZE" = "large" ; then
@@ -192,6 +234,10 @@ do
 		fi
 	    fi
 	fi
+	if test "$TEST_DEV" = "$PRI_TST_DEV" -a -n "$PRI_TST_DEV_ERR" ; then
+	    record_config_error "$PRI_TST_DEV_ERR"
+	    continue
+	fi
 	if test -z "$SCRATCH_DEV" ; then
 	    if test "$SIZE" = "large" ; then
 		export SCRATCH_DEV=$LG_SCR_DEV
@@ -207,6 +253,7 @@ do
 	if test "$SCRATCH_LOGDEV" = "/dev/XXX" ; then
 		if [ -z "$TINY_SCR_DEV" ]; then
 			echo "Error: No TINY_SCR_DEV set, skipping config $FS/$TC"
+			record_config_error "No TINY_SCR_DEV set for SCRATCH_LOGDEV"
 			continue
 		fi
 
@@ -217,6 +264,7 @@ do
 	if test "$TEST_LOGDEV" = "/dev/XXX" ; then
 		if [ -z "$TINY_TST_DEV" ]; then
 			echo "Error: No TINY_TST_DEV set, skipping config $FS/$TC"
+			record_config_error "No TINY_TST_DEV set for TEST_LOGDEV"
 			continue
 		fi
 
@@ -238,6 +286,8 @@ do
 		export SCRATCH_RTDEV="$PRI_TST_DEV"
 	    else
 		echo "WARNING: no available disk for SCRATCH_RTDEV"
+		record_config_error "No available disk for SCRATCH_RTDEV"
+		continue
 	    fi
 	fi
 
@@ -255,6 +305,8 @@ do
 		export TEST_RTDEV="$PRI_TST_DEV"
 	    else
 		echo "WARNING: no available disk for TEST_RTDEV"
+		record_config_error "No available disk for TEST_RTDEV"
+		continue
 	    fi
 	fi
 
@@ -265,6 +317,11 @@ do
 	    POOL1_DEV=$(losetup $lopt -o  5GiB "$LG_SCR_DEV")
 	    POOL2_DEV=$(losetup $lopt -o 10GiB "$LG_SCR_DEV")
 	    POOL3_DEV=$(losetup $lopt -o 15GiB "$LG_SCR_DEV")
+	    if test -z "$POOL0_DEV" -o -z "$POOL1_DEV" -o -z "$POOL2_DEV" -o -z "$POOL3_DEV" ; then
+		clear_pool_devs
+		record_config_error "Failed to set up loop devices for SCRATCH_DEV_POOL"
+		continue
+	    fi
 	    SCRATCH_DEV_POOL="$SCRATCH_DEV $POOL0_DEV $POOL1_DEV $POOL2_DEV $POOL3_DEV"
 	    unset SCRATCH_DEV
 	fi
@@ -275,10 +332,14 @@ do
 	    *)
 		if ! [ -b "$TEST_DEV" -o -c "$TEST_DEV" ]; then
 		    echo "Test device $TEST_DEV does not exist, skipping $TC config"
+		    clear_pool_devs
+		    record_config_error "Test device $TEST_DEV does not exist"
 		    continue
 		fi
 		if test -z "$SCRATCH_DEV_POOL" && ! [ -b "$SCRATCH_DEV" -o -c "$SCRATCH_DEV" ]; then
 		    echo "Scratch device $SCRATCH_DEV does not exist, skipping $TC config"
+		    clear_pool_devs
+		    record_config_error "Scratch device $SCRATCH_DEV does not exist"
 		    continue
 		fi
 		;;
@@ -298,18 +359,8 @@ do
 	    XFS_IO_AVOID="$ALL_XFS_IO_AVOID $XFS_IO_AVOID"
 	    XFS_IO_AVOID="${XFS_IO_AVOID/# /}"
 	fi
-	echo $FS_PREFIX$FS/$TC > "$RUN_DIR/fstest-config"
-	if test -n "$RUN_ONCE" && \
-		grep -q "^$FS_PREFIX$FS/$TC\$" "$RESULTS/fstest-completed"
-	then
-	    echo "$FS_PREFIX$FS/$TC: already run"
-	    "$GCE_LOGGER" already run
-	    continue
-	fi
 	setup_mount_opts
 	gen_version_files
-	export RESULT_BASE="$RESULTS/${FS_PREFIX//:/-}$FS/results-$TC"
-	echo "$RESULT_BASE" > "$RUN_DIR/result-base"
 	if test ! -d "$RESULT_BASE" -a -d "$RESULTS/results-$TC" ; then
 	    mkdir -p "$RESULTS/$FS"
 	    mv "$RESULTS/results-$TC" "$RESULT_BASE"
@@ -340,6 +391,8 @@ do
 	    ret="$?"
 	    if test "$ret" -gt 0 ; then
 		echo "Failed to format file system: exit status $ret"
+		clear_pool_devs
+		record_config_error "Failed to format $TEST_DEV (exit status $ret)"
 		continue
 	    fi
 	fi
@@ -437,7 +490,10 @@ do
 	    if test "$ret" -gt 0 ; then
 		echo "Failed to run ./check -n $FSTESTSET"
 		cat /tmp/tests-to-run /tmp/tests-to-run.stderr > /tmp/tests-to-run.debug
+		cp /tmp/tests-to-run.debug "$RESULT_BASE/tests-to-run.debug"
 		cat /tmp/tests-to-run.debug
+		clear_pool_devs
+		record_config_error "./check -n $FSTESTSET failed (exit status $ret)"
 		continue
 	    fi
 	    sed -e '1,/^$/d' -e '/^$/d' < /tmp/tests-to-run | \
@@ -503,7 +559,14 @@ do
 		bash ./check -R $report_fmt $fail_test_loop $check_loop_flag \
 		     -T $EXTRA_OPT $AEX $TEST_SET_EXCLUDE \
 		     $(cat /tmp/tests-to-run)
-		copy_xunit_results
+		check_ret=$?
+		had_result_xml=
+		test -f "$RESULT_BASE/result.xml" && had_result_xml=yes
+		copy_xunit_results "$FS_PREFIX$FS/$TC"
+		copy_ret=$?
+		if test -z "$had_result_xml" -o "$copy_ret" -ne 0 -o ! -f "$RESULT_BASE/results.xml" ; then
+		    record_config_error "./check exited (status $check_ret) without producing valid results.xml"
+		fi
 	    else
 		echo "No tests to run"
 	    fi
@@ -551,9 +614,7 @@ END	{ if (NR > 0) {
 	umount "$TEST_DIR" >& /dev/null
 	umount "$SCRATCH_MNT" >& /dev/null
 	clear_pool_devs
-	if test -n "$RUN_ONCE" ; then
-	    cat "$RUN_DIR/fstest-config" >> "$RESULTS/fstest-completed"
-	fi
+	_mark_config_completed "$FS_PREFIX$FS/$TC"
 	echo -n "END TEST: $TESTNAME " ; date
 	logger "END TEST $TC: $TESTNAME "
 done

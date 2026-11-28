@@ -295,6 +295,60 @@ function record_test_error()
     fi
 }
 
+function _mark_config_completed()
+{
+    local fsconfig="$1"
+
+    if test -n "$RUN_ONCE" ; then
+	touch "$RESULTS/fstest-completed"
+	if ! grep -Fxq "$fsconfig" "$RESULTS/fstest-completed" ; then
+	    echo "$fsconfig" >> "$RESULTS/fstest-completed"
+	fi
+    fi
+}
+
+function _prepare_config_result_base()
+{
+    local fsconfig="$1"
+    local safe_fs safe_tc
+
+    if test -z "$RESULT_BASE" ; then
+	safe_fs="${FS_PREFIX//:/-}$FS"
+	safe_fs="${safe_fs//\//_}"
+	safe_fs="${safe_fs//../_}"
+	safe_tc="${TC//\//_}"
+	safe_tc="${safe_tc//../_}"
+	export RESULT_BASE="$RESULTS/${safe_fs:-unknown}/results-${safe_tc:-unknown}"
+    fi
+    mkdir -p "$RESULT_BASE" "$RUN_DIR"
+    echo "$fsconfig" > "$RUN_DIR/fstest-config"
+    echo "$RESULT_BASE" > "$RUN_DIR/result-base"
+}
+
+function record_config_error()
+{
+    local reason="$1"
+    local fsconfig="${2:-$FS_PREFIX$FS/$TC}"
+
+    if test -n "$RUN_ONCE" -a -f "$RESULTS/fstest-completed" && \
+	    grep -Fxq "$fsconfig" "$RESULTS/fstest-completed"
+    then
+	return 0
+    fi
+    _prepare_config_result_base "$fsconfig"
+    if test -f "$RESULT_BASE/results.xml" ; then
+	add_error_xunit --message "$reason" --type "ConfigError" \
+	    "$RESULT_BASE/results.xml" "setup" "xfstests.global"
+    else
+	add_error_xunit --message "$reason" --type "ConfigError" \
+	    "$RESULT_BASE/result.xml" "setup" "xfstests.global"
+	copy_xunit_results "$fsconfig"
+    fi
+    _mark_config_completed "$fsconfig"
+    echo "CONFIG ERROR ($fsconfig): $reason"
+    logger "CONFIG ERROR ($fsconfig): $reason"
+}
+
 # check to see if a device is assigned to be used
 function is_dev_free() {
     local device="$1"
