@@ -54,7 +54,10 @@ type ShardWorker struct {
 	unpackedResultsDir string
 }
 
-var resultsNoRebootsPath = "/usr/local/bin/results_no_reboots"
+var (
+	resultsNoRebootsPath      = "/usr/local/bin/results_no_reboots"
+	shutdownOnTimeoutOverride func(shard *ShardWorker, metadata *compute.Metadata, reason string)
+)
 
 const (
 	noStatusTimeout    = 10 * time.Minute
@@ -274,7 +277,7 @@ func (shard *ShardWorker) monitor() {
 		if shard.getStatus() == "launching" {
 			if time.Since(monitorStart) > noStatusTimeout {
 				if !shard.sharder.keepDeadVM {
-					shard.shutdownOnTimeout(instanceInfo.Metadata)
+					shard.shutdownOnTimeout(instanceInfo.Metadata, "LTM detected test timeout")
 				}
 				shard.setStatusAndResult("timeout without launching tests", server.Error)
 
@@ -285,7 +288,8 @@ func (shard *ShardWorker) monitor() {
 		}
 
 		if shard.vmReset && time.Since(shard.getStart()) > resetTimeout {
-			log.Errorf("VM did not come back online after reset, exiting")
+			log.Errorf("VM did not come back online after reset, shutting down")
+			shard.handleResetTimeout(instanceInfo.Metadata)
 			return
 		}
 
@@ -393,29 +397,47 @@ func (shard *ShardWorker) applyInstanceMetadata(metadata *compute.Metadata, log 
 	}
 }
 
-func (shard *ShardWorker) shutdownOnTimeout(metadata *compute.Metadata) {
-	shard.log.Info("Shutting down")
+func (shard *ShardWorker) handleResetTimeout(metadata *compute.Metadata) {
+	if !shard.sharder.keepDeadVM {
+		if shutdownOnTimeoutOverride != nil {
+			shutdownOnTimeoutOverride(shard, metadata, "LTM detected test hang after reset")
+		} else {
+			shard.shutdownOnTimeout(metadata, "LTM detected test hang after reset")
+		}
+	}
+	shard.setStatusAndResult("hung after reset", server.Hang)
+}
+
+func (shard *ShardWorker) shutdownOnTimeout(metadata *compute.Metadata, reason string) {
+	if reason == "" {
+		reason = "LTM detected test timeout"
+	}
+	shard.log.WithField("reason", reason).Info("Shutting down")
 	shard.mu.Lock()
 	shard.vmTimeout = true
 	shard.mu.Unlock()
 
-	for _, item := range metadata.Items {
-		if item.Key == "shutdown_reason" {
-			return
+	if metadata != nil {
+		hasReason := false
+		for _, item := range metadata.Items {
+			if item != nil && item.Key == "shutdown_reason" {
+				hasReason = true
+				break
+			}
+		}
+		if !hasReason {
+			val := reason
+			metadata.Items = append(metadata.Items, &compute.MetadataItems{
+				Key:   "shutdown_reason",
+				Value: &val,
+			})
+			err := shard.sharder.gce.SetMetadata(shard.sharder.projID, shard.zone, shard.name, metadata)
+			check.NoError(err, shard.log, "Failed to set VM metadata")
+			// allow some time for metadata to be set
+			time.Sleep(1 * time.Second)
 		}
 	}
-
-	val := "LTM detected test timeout"
-	metadata.Items = append(metadata.Items, &compute.MetadataItems{
-		Key:   "shutdown_reason",
-		Value: &val,
-	})
-
-	err := shard.sharder.gce.SetMetadata(shard.sharder.projID, shard.zone, shard.name, metadata)
-	check.NoError(err, shard.log, "Failed to set VM metadata")
-	// allow some time for metadata to be set
-	time.Sleep(1 * time.Second)
-	err = shard.sharder.gce.DeleteInstance(shard.sharder.projID, shard.zone, shard.name)
+	err := shard.sharder.gce.DeleteInstance(shard.sharder.projID, shard.zone, shard.name)
 	check.NoError(err, shard.log, "Failed to delete VM")
 }
 
