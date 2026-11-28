@@ -45,6 +45,9 @@ type ShardWorker struct {
 	vmTerminated   bool
 	vmTermTime     time.Time
 	vmTermInterval time.Duration
+	seenRunning    bool
+	testsStarted   bool
+	shutdownReason string
 
 	log                *logrus.Entry
 	logPath            string
@@ -224,12 +227,24 @@ func (shard *ShardWorker) monitor() {
 
 		if err != nil {
 			if gcp.NotFound(err) {
-				if shard.getStart() == monitorStart {
-					shard.setStatus("failed to launch")
-					log.Error("Test VM failed to launch")
+				shard.mu.Lock()
+				reason := shard.shutdownReason
+				seenRunning := shard.seenRunning
+				start := shard.vmtestStart
+				if reason != "" {
+					log.WithField("shutdownReason", reason).Info("Test VM deleted with shutdown_reason")
+				} else if start == monitorStart {
+					if !seenRunning {
+						shard.vmStatus = "failed to launch"
+						log.Error("Test VM failed to launch")
+					} else {
+						shard.vmStatus = "terminated before starting tests"
+						log.Error("Test VM terminated before reporting test status")
+					}
 				} else {
 					log.Info("Test VM no longer exists")
 				}
+				shard.mu.Unlock()
 			} else {
 				shard.setStatus("unexpected error")
 				log.WithError(err).Panic("Failed to get shard instance info")
@@ -274,6 +289,9 @@ func (shard *ShardWorker) monitor() {
 			continue
 		} else {
 			shard.vmTerminated = false
+			shard.mu.Lock()
+			shard.seenRunning = true
+			shard.mu.Unlock()
 		}
 
 		shard.applyInstanceMetadata(instanceInfo.Metadata, log)
@@ -389,7 +407,16 @@ func (shard *ShardWorker) applyInstanceMetadata(metadata *compute.Metadata, log 
 				shard.vmtestStart = time.Now()
 				shard.vmReset = false
 			}
+			if isTestRunningStatus(*metaData.Value) {
+				shard.testsStarted = true
+			}
 			shard.mu.Unlock()
+		case "shutdown_reason":
+			if val := strings.TrimSpace(*metaData.Value); val != "" {
+				shard.mu.Lock()
+				shard.shutdownReason = val
+				shard.mu.Unlock()
+			}
 		case "kernel_version":
 			if ver, ok := parseMetadataKernelVersion(*metaData.Value); ok {
 				if shard.sharder.setKernelVersionIfUnknown(ver) && log != nil {
@@ -444,6 +471,26 @@ func (shard *ShardWorker) shutdownOnTimeout(metadata *compute.Metadata, reason s
 	check.NoError(err, shard.log, "Failed to delete VM")
 }
 
+// handleMissingTarball classifies a shard whose results tarball was never
+// uploaded to GCS (for example, a hard hang/crash or a manual abort).
+func (shard *ShardWorker) handleMissingTarball() {
+	shard.mu.Lock()
+	if shard.testResult == server.DefaultResult {
+		if shard.testsStarted {
+			shard.testResult = server.Crash
+		} else {
+			shard.testResult = server.Error
+			if shard.vmStatus == "launching" {
+				shard.vmStatus = "finished without launching tests"
+			}
+		}
+	}
+	if shard.shutdownReason != "" && !strings.HasPrefix(shard.vmStatus, "aborted (") {
+		shard.vmStatus = fmt.Sprintf("aborted (%s) at: %s", shard.shutdownReason, shard.vmStatus)
+	}
+	shard.mu.Unlock()
+}
+
 /*
 finish calls gce-xfstests scripts to fetch and unpack test result files.
 It deletes the results in gs bucket and determines testResult:
@@ -460,16 +507,7 @@ func (shard *ShardWorker) finish() {
 
 	url := shard.getResults()
 	if url == "" {
-		shard.mu.Lock()
-		if shard.testResult == server.DefaultResult {
-			if shard.vmStatus == "launching" {
-				shard.testResult = server.Error
-				shard.vmStatus = "finished without launching tests"
-			} else {
-				shard.testResult = server.Crash
-			}
-		}
-		shard.mu.Unlock()
+		shard.handleMissingTarball()
 		shard.log.Error("Failed to find result file")
 		return
 	}
