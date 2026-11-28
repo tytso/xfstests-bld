@@ -49,6 +49,12 @@ type ShardWorker struct {
 	testsStarted   bool
 	shutdownReason string
 
+	resultsInspected  bool
+	missingConfigs    []string
+	incompleteConfigs []string
+	setupErrors       map[string]string
+	xmlSummary        shardResultsInspection
+
 	log                *logrus.Entry
 	logPath            string
 	cmdLogPath         string
@@ -59,6 +65,7 @@ type ShardWorker struct {
 
 var (
 	resultsNoRebootsPath      = "/usr/local/bin/results_no_reboots"
+	resultsNoRebootsEnv       = map[string]string{}
 	shutdownOnTimeoutOverride func(shard *ShardWorker, metadata *compute.Metadata, reason string)
 )
 
@@ -196,6 +203,8 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 		shard.mu.Lock()
 		shard.vmStatus = "failed to launch"
 		shard.testResult = server.Error
+		shard.missingConfigs = assignedConfigs(shard.config)
+		shard.resultsInspected = true
 		shard.mu.Unlock()
 	} else {
 		shard.monitor()
@@ -474,7 +483,10 @@ func (shard *ShardWorker) shutdownOnTimeout(metadata *compute.Metadata, reason s
 // handleMissingTarball classifies a shard whose results tarball was never
 // uploaded to GCS (for example, a hard hang/crash or a manual abort).
 func (shard *ShardWorker) handleMissingTarball() {
+	assigned := assignedConfigs(shard.config)
 	shard.mu.Lock()
+	shard.missingConfigs = assigned
+	shard.resultsInspected = true
 	if shard.testResult == server.DefaultResult {
 		if shard.testsStarted {
 			shard.testResult = server.Crash
@@ -491,16 +503,100 @@ func (shard *ShardWorker) handleMissingTarball() {
 	shard.mu.Unlock()
 }
 
+// evaluateUnpackedResults inspects an unpacked shard result directory, updates
+// shard completeness/classification fields, and reports whether the serial log
+// must be kept.
+func (shard *ShardWorker) evaluateUnpackedResults(resultsDir string, checkReboots bool) bool {
+	assigned := assignedConfigs(shard.config)
+	inspection := inspectShardResults(resultsDir, assigned)
+
+	hasRebootErrors := false
+	if checkReboots {
+		cmd := exec.Command(resultsNoRebootsPath, resultsDir)
+		if len(resultsNoRebootsEnv) > 0 {
+			cmd.Env = os.Environ()
+			for k, v := range resultsNoRebootsEnv {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+		}
+		err := cmd.Run()
+		if err != nil {
+			hasRebootErrors = true
+			if shard.log != nil {
+				check.NoError(err, shard.log, "Failed to check for VM reboots")
+			}
+		}
+	}
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if inspection.shutdownReason != "" && shard.shutdownReason == "" {
+		shard.shutdownReason = inspection.shutdownReason
+	}
+	shard.missingConfigs = inspection.missingConfigs
+	shard.incompleteConfigs = inspection.incompleteConfigs
+	shard.setupErrors = inspection.setupErrors
+	shard.xmlSummary = inspection
+	shard.resultsInspected = true
+
+	abortedOrIncomplete := len(inspection.incompleteConfigs) > 0 ||
+		inspection.hasTimeoutOrAbort ||
+		shard.shutdownReason != ""
+	startedTests := shard.testsStarted ||
+		inspection.hasRealTests ||
+		inspection.hasCompletedMarker ||
+		inspection.hasRuntimeError
+
+	if shard.testResult == server.DefaultResult {
+		if abortedOrIncomplete {
+			if startedTests {
+				shard.testResult = server.Crash
+			} else {
+				shard.testResult = server.Error
+			}
+		} else if len(inspection.missingConfigs) > 0 || len(inspection.setupErrors) > 0 || inspection.xmlParseErrors > 0 {
+			shard.testResult = server.Error
+		}
+	}
+
+	if shard.testResult == server.DefaultResult {
+		shard.vmStatus = "finished"
+	} else if shard.shutdownReason != "" && !strings.HasPrefix(shard.vmStatus, "aborted (") && shard.vmStatus != "hung after reset" && shard.vmStatus != "timeout without launching tests" {
+		shard.vmStatus = fmt.Sprintf("aborted (%s) at: %s", shard.shutdownReason, shard.vmStatus)
+	} else if shard.vmStatus != "hung after reset" && shard.vmStatus != "timeout without launching tests" && shard.vmStatus != "failed to launch" {
+		if len(inspection.incompleteConfigs) > 0 {
+			shard.vmStatus = fmt.Sprintf("incomplete at: %s", shard.vmStatus)
+		} else if len(inspection.missingConfigs) > 0 {
+			shard.vmStatus = "finished with missing configs"
+		} else if len(inspection.setupErrors) > 0 {
+			shard.vmStatus = "finished with setup errors"
+		} else if inspection.xmlParseErrors > 0 {
+			shard.vmStatus = "finished with broken results.xml"
+		}
+	}
+
+	keepSerial := hasRebootErrors ||
+		shard.vmTimeout ||
+		len(inspection.missingConfigs) > 0 ||
+		len(inspection.incompleteConfigs) > 0 ||
+		len(inspection.setupErrors) > 0 ||
+		inspection.xmlParseErrors > 0 ||
+		inspection.hasRuntimeError ||
+		shard.shutdownReason != "" ||
+		shard.testResult != server.DefaultResult
+	return keepSerial
+}
+
 /*
 finish calls gce-xfstests scripts to fetch and unpack test result files.
 It deletes the results in gs bucket and determines testResult:
 
-Default		VM finishes without issues, test result is found;
-Crash		VM started running tests but no test result is found;
-Hang		VM stays on one test for too long;
-Error		VM stops at launch time, doesn't launch any tests at all,
-
-	or other unexpected errors.
+  - Default: VM finishes without issues, all assigned configs completed cleanly;
+  - Crash:   VM crashed or was aborted/stopped after tests started;
+  - Hang:    VM stayed hung after reset;
+  - Error:   VM failed to launch, was aborted before tests started, has missing
+    configs or setup errors, or hit another unexpected error.
 */
 func (shard *ShardWorker) finish() {
 	shard.log.Info("Finishing shard")
@@ -524,16 +620,10 @@ func (shard *ShardWorker) finish() {
 		shard.log.Panic("Failed to find unpacked result files")
 	}
 
-	cmd = exec.Command(resultsNoRebootsPath, shard.unpackedResultsDir)
-	err = cmd.Run()
-	check.NoError(err, shard.log, "Failed to check for VM reboots")
-	shard.mu.RLock()
-	timedOut := shard.vmTimeout
-	shard.mu.RUnlock()
-	if err == nil && !timedOut &&
-		check.FileExists(shard.serialOutputPath) {
+	keepSerial := shard.evaluateUnpackedResults(shard.unpackedResultsDir, true)
+	if !keepSerial && check.FileExists(shard.serialOutputPath) {
 		err = os.Remove(shard.serialOutputPath)
-		check.NoError(err, shard.log, "Failed to remove dir")
+		check.NoError(err, shard.log, "Failed to remove serial output file")
 	}
 
 	prefix := fmt.Sprintf("%s/results.%s", shard.sharder.bucketSubdir, shard.resultsName)
@@ -543,7 +633,6 @@ func (shard *ShardWorker) finish() {
 	prefix = fmt.Sprintf("%s/summary.%s", shard.sharder.bucketSubdir, shard.resultsName)
 	_, err = shard.sharder.gce.DeleteFiles(prefix)
 	check.NoError(err, shard.log, "Failed to delete file")
-	shard.setStatus("finished")
 }
 
 // getResults fetches the test result files.
