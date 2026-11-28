@@ -851,7 +851,11 @@ func (sharder *ShardScheduler) bisectReportRequest() (server.TaskRequest, error)
 		extraCopy = *req.ExtraOptions
 	}
 	extraCopy.TestID = parentID
-	extraCopy.TestResult = sharder.getResult()
+	res := sharder.getResult()
+	if res == server.DefaultResult {
+		res = server.Error
+	}
+	extraCopy.TestResult = res
 	extraCopy.Requester = server.LTMBisectStep
 	req.ExtraOptions = &extraCopy
 	return req, nil
@@ -865,7 +869,11 @@ func (sharder *ShardScheduler) sendKCSReport() {
 }
 
 func (sharder *ShardScheduler) sendWatcherResult() {
-	UpdateWatcherTest(sharder.testID, sharder.getResult())
+	res := sharder.getResult()
+	if res == server.DefaultResult {
+		res = server.Error
+	}
+	UpdateWatcherTest(sharder.testID, res)
 }
 
 // packResults packs the aggregared files after copying the sharder's log file into it.
