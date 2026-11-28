@@ -54,15 +54,16 @@ type ShardWorker struct {
 	unpackedResultsDir string
 }
 
+var resultsNoRebootsPath = "/usr/local/bin/results_no_reboots"
+
 const (
-	resultsNoRebootsPath = "/usr/local/bin/results_no_reboots"
-	noStatusTimeout      = 10 * time.Minute
-	monitorInterval      = 60 * time.Second
-	restartIntervalMin   = 1 * time.Minute
-	restartIntervalMax   = 60 * time.Minute
-	resetTimeout         = 10 * time.Minute
-	gsInterval           = 10 * time.Second
-	maxAttempts          = 5
+	noStatusTimeout    = 10 * time.Minute
+	monitorInterval    = 60 * time.Second
+	restartIntervalMin = 1 * time.Minute
+	restartIntervalMax = 60 * time.Minute
+	resetTimeout       = 10 * time.Minute
+	gsInterval         = 10 * time.Second
+	maxAttempts        = 5
 )
 
 // NewShardWorker constructs a new shard, requested by the sharder
@@ -181,7 +182,7 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 
 	cmd := exec.Command(shard.args[0], shard.args[1:]...)
 	shard.log.WithField("cmd", cmd.String()).Info("Launching test VM")
-	err = check.LimitedRun(cmd, check.RootDir, check.EmptyEnv, file, file)
+	err = check.LimitedRun(cmd, execWorkDir, check.EmptyEnv, file, file)
 	file.Close()
 
 	if err != nil {

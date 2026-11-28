@@ -38,7 +38,12 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const genResultsSummaryPath = "/usr/local/bin/gen_results_summary"
+var (
+	genResultsSummaryPath = "/usr/local/bin/gen_results_summary"
+	genResultsSummaryEnv  = check.EmptyEnv
+	execWorkDir           = check.RootDir
+)
+
 const defaultMonitorTimeout = 1 * time.Hour
 const unknownKernelVersion = "unknown_kernel_version"
 
@@ -723,7 +728,7 @@ func (sharder *ShardScheduler) genResultsSummary() {
 	cmdLog := sharder.log.WithField("cmd", cmd.String())
 	w := cmdLog.Writer()
 	defer w.Close()
-	err := check.LimitedRun(cmd, check.RootDir, check.EmptyEnv, w, w)
+	err := check.LimitedRun(cmd, execWorkDir, genResultsSummaryEnv, w, w)
 	if !check.NoError(err, cmdLog, "Failed to run python script gen_results_summary") {
 		sharder.failed = true
 	}
@@ -879,7 +884,7 @@ func (sharder *ShardScheduler) packResults() {
 	cmdLog := sharder.log.WithField("cmd", cmd.Args)
 	w1 := cmdLog.Writer()
 	defer w1.Close()
-	err = check.Run(cmd, check.RootDir, check.EmptyEnv, w1, w1)
+	err = check.Run(cmd, execWorkDir, check.EmptyEnv, w1, w1)
 	if !check.NoError(err, cmdLog, "Failed to create tarball") {
 		return
 	}
@@ -888,7 +893,7 @@ func (sharder *ShardScheduler) packResults() {
 	cmdLog = sharder.log.WithField("cmd", cmd.Args)
 	w2 := cmdLog.Writer()
 	defer w2.Close()
-	err = check.Run(cmd, check.RootDir, check.EmptyEnv, w2, w2)
+	err = check.Run(cmd, execWorkDir, check.EmptyEnv, w2, w2)
 	if !check.NoError(err, cmdLog, "Failed to create xz compressed tarball") {
 		return
 	}
@@ -901,20 +906,29 @@ func (sharder *ShardScheduler) packResults() {
 	}
 
 	gsPath := fmt.Sprintf("%s/results.%s-%s.%s.tar.xz", sharder.bucketSubdir, server.LTMUserName, sharder.testID, kernelVersion)
-	err = sharder.gce.UploadFile(sharder.aggFile+".tar.xz", gsPath)
+	err = sharder.uploadFile(sharder.aggFile+".tar.xz", gsPath)
 	check.Panic(err, sharder.log, "Failed to upload results tarball")
 
 	gsPath = fmt.Sprintf("%s/results.%s-%s.%s.xml", sharder.bucketSubdir, server.LTMUserName, sharder.testID, kernelVersion)
-	err = sharder.gce.UploadFile(sharder.aggDir+"results.xml", gsPath)
+	err = sharder.uploadFile(sharder.aggDir+"results.xml", gsPath)
 	check.Panic(err, sharder.log, "Failed to upload junit file")
 
 	os.Remove(sharder.aggFile + ".tar.xz")
 
 	if _, err := gcp.GceConfig().Get("GCE_UPLOAD_SUMMARY"); err == nil {
 		gsPath = fmt.Sprintf("%s/summary.%s-%s.%s.txt", sharder.bucketSubdir, server.LTMUserName, sharder.testID, kernelVersion)
-		err = sharder.gce.UploadFile(sharder.aggDir+"summary", gsPath)
+		err = sharder.uploadFile(sharder.aggDir+"summary", gsPath)
 		check.Panic(err, sharder.log, "Failed to upload results summary")
 	}
+}
+
+var uploadFileOverride func(localPath string, gsPath string) error
+
+func (sharder *ShardScheduler) uploadFile(localPath string, gsPath string) error {
+	if uploadFileOverride != nil {
+		return uploadFileOverride(localPath, gsPath)
+	}
+	return sharder.gce.UploadFile(localPath, gsPath)
 }
 
 func onerunObjectName(gsBucket string, gsKernel string) (string, bool) {
