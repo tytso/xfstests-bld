@@ -190,7 +190,10 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 
 	if err != nil {
 		shard.log.WithError(err).WithField("cmd", cmd.String()).Error("Failed to start test VM")
-		shard.setStatus("failed to launch")
+		shard.mu.Lock()
+		shard.vmStatus = "failed to launch"
+		shard.testResult = server.Error
+		shard.mu.Unlock()
 	} else {
 		shard.monitor()
 		shard.finish()
