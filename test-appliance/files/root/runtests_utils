@@ -1,5 +1,13 @@
-RESULTS=/results
+RESULTS=${RESULTS:-/results}
 RUNSTATS="$RESULTS/run-stats"
+RUN_DIR=${RUN_DIR:-/run}
+FS_CFG_ROOT=${FS_CFG_ROOT:-/root/fs}
+XFSTESTS_DIR=${XFSTESTS_DIR:-/root/xfstests}
+SYSFS_ROOT=${SYSFS_ROOT:-/sys}
+BIN_DIR=${BIN_DIR:-/usr/local/bin}
+RETDIR=${RETDIR:-/tmp/retdir}
+MERGED_XML=${MERGED_XML:-/tmp/results.xml}
+GCE_LOGGER=${GCE_LOGGER:-/usr/local/lib/gce-logger}
 
 function get_fs_config()
 {
@@ -56,7 +64,7 @@ function get_one_fs_config() {
     if test -z "$FSTESTCFG"; then
 	return 2
     fi
-    local cfg_dir="${1:-/root/fs}"
+    local cfg_dir="${1:-$FS_CFG_ROOT}"
     if test ! -d "$cfg_dir"; then
 	return 2
     fi
@@ -230,7 +238,7 @@ function copy_xunit_results()
 	then
 	    merge_xunit "$RESULTS" "$RESULT"
 	else
-	    local fsconfig="$(cat /run/fstest-config)"
+	    local fsconfig="$(cat "$RUN_DIR/fstest-config")"
 	    if ! update_properties_xunit --fsconfig "$fsconfig" "$RESULTS" \
 		 "$RESULT" "$RUNSTATS"
 	    then
@@ -240,7 +248,7 @@ function copy_xunit_results()
 	rm "$RESULT"
     fi
 
-    /root/xfstests/bin/syncfs $RESULT_BASE
+    test -x "$XFSTESTS_DIR/bin/syncfs" && "$XFSTESTS_DIR/bin/syncfs" "$RESULT_BASE"
 }
 
 function record_test_error()
@@ -281,8 +289,10 @@ function is_dev_free() {
 function gen_version_files ()
 {
     local version patchlevel sublevel
-    local vi_cpp=/run/version_info.cpp
-    local vi_sh=/run/version_info.sh
+    local vi_cpp="$RUN_DIR/version_info.cpp"
+    local vi_sh="$RUN_DIR/version_info.sh"
+
+    mkdir -p "$RUN_DIR"
 
     read version patchlevel sublevel <<< \
 	 $(uname -r | sed -e 's/[-+/:=a-zA-Z].*$//' | tr . ' ')
@@ -310,7 +320,7 @@ function gen_version_files ()
 
 function set_mkfs_config
 {
-    . /run/version_info.sh
+    . "$RUN_DIR/version_info.sh"
     case "$LINUX_VERSION_MAJOR" in
 	4)
 	    case "$LINUX_VERSION_MINOR" in
@@ -438,12 +448,15 @@ function runtests_setup()
 	RESTARTED=yes
     fi
 
+    mkdir -p "$RESULTS"
     cp /dev/null "$RUNSTATS"
     echo CMDLINE: \"$(echo $ORIG_CMDLINE | base64 -d)\" >> "$RUNSTATS"
     if test -n "$RUN_ON_GCE"
     then
-	cp /usr/local/lib/gce-local.config /root/xfstests/local.config
-	. /usr/local/lib/gce-funcs
+	if test -f "${GCE_LOCAL_CONFIG:-/usr/local/lib/gce-local.config}" ; then
+	    cp "${GCE_LOCAL_CONFIG:-/usr/local/lib/gce-local.config}" "$XFSTESTS_DIR/local.config"
+	fi
+	. "${GCE_FUNCS:-/usr/local/lib/gce-funcs}"
 	if test -n "$(gce_attribute no_vm_timeout)" ; then
 	    systemctl stop gce-finalize.timer
 	    systemctl disable gce-finalize.timer
@@ -457,7 +470,9 @@ function runtests_setup()
 	echo "FSTESTPRJ: $(get_metadata_value_with_retries project-id)" >> "$RUNSTATS"
     fi
     echo -e "KERNEL: kernel\t$(uname -r -v -m)" >> "$RUNSTATS"
-    sed -e 's/^/FSTESTVER: /g' /root/xfstests/git-versions >> "$RUNSTATS"
+    if test -f "$XFSTESTS_DIR/git-versions" ; then
+	sed -e 's/^/FSTESTVER: /g' "$XFSTESTS_DIR/git-versions" >> "$RUNSTATS"
+    fi
     echo FSTESTCFG: \"$FSTESTCFG\" >> "$RUNSTATS"
     echo FSTESTSET: \"$FSTESTSET\" >> "$RUNSTATS"
     echo FSTESTEXC: \"$FSTESTEXC\" >> "$RUNSTATS"
@@ -511,11 +526,11 @@ function runtests_setup()
 
 function runtests_before_tests()
 {
-    if test ! -f /.dockerenv ; then
+    if test ! -f /.dockerenv -a -w /proc/sys/vm/drop_caches ; then
 	echo 3 > /proc/sys/vm/drop_caches
     fi
-    [ -e /proc/slabinfo ] && cp /proc/slabinfo "$RESULTS/slabinfo.before"
-    cp /proc/meminfo "$RESULTS/meminfo.before"
+    [ -r /proc/slabinfo ] && cp /proc/slabinfo "$RESULTS/slabinfo.before"
+    [ -r /proc/meminfo ] && cp /proc/meminfo "$RESULTS/meminfo.before"
 
     if test -n "$FSTESTSTR" ; then
 	systemctl start stress
@@ -530,24 +545,24 @@ function runtests_after_tests()
     fi
 
     if test -n "$FSTESTSTR" ; then
-	[ -e /proc/slabinfo ] && cp /proc/slabinfo "$RESULTS/slabinfo.stress"
-	cp /proc/meminfo "$RESULTS/meminfo.stress"
+	[ -r /proc/slabinfo ] && cp /proc/slabinfo "$RESULTS/slabinfo.stress"
+	[ -r /proc/meminfo ] && cp /proc/meminfo "$RESULTS/meminfo.stress"
 	systemctl status stress
 	systemctl stop stress
     fi
 
-    if test ! -f /.dockerenv ; then
+    if test ! -f /.dockerenv -a -w /proc/sys/vm/drop_caches ; then
 	echo 3 > /proc/sys/vm/drop_caches
     fi
-    [ -e /proc/slabinfo ] && cp /proc/slabinfo "$RESULTS/slabinfo.after"
-    cp /proc/meminfo "$RESULTS/meminfo.after"
+    [ -r /proc/slabinfo ] && cp /proc/slabinfo "$RESULTS/slabinfo.after"
+    [ -r /proc/meminfo ] && cp /proc/meminfo "$RESULTS/meminfo.after"
 }
 
 function runtests_save_results_tar()
 {
-    mkdir -p /tmp/retdir
+    mkdir -p "$RETDIR"
     if test -n "$FSTEST_ARCHIVE" ; then
-	tar -C $RESULTS -cf - . | \
-	    xz -6e > /tmp/retdir/results.tar.xz
+	tar -C "$RESULTS" -cf - . | \
+	    xz -6e > "$RETDIR/results.tar.xz"
     fi
 }

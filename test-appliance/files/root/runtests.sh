@@ -2,11 +2,11 @@
 
 API_MAJOR=1
 API_MINOR=5
-if test -f /usr/local/lib/gce-funcs ; then
-    . /usr/local/lib/gce-funcs
+if test -f "${GCE_FUNCS:-/usr/local/lib/gce-funcs}" ; then
+    . "${GCE_FUNCS:-/usr/local/lib/gce-funcs}"
 fi
-. /root/test-config
-. /root/runtests_utils
+. "${TEST_CONFIG:-/root/test-config}"
+. "${RUNTESTS_UTILS:-/root/runtests_utils}"
 
 runtests_setup "$@"
 
@@ -84,7 +84,7 @@ gen_version_files
 if test -z "$MKFS_CONFIG" ; then
     set_mkfs_config
 else
-    for i in /root/fs/*/mkfs_cfg/$MKFS_CONFIG.conf ; do
+    for i in "$FS_CFG_ROOT"/*/mkfs_cfg/$MKFS_CONFIG.conf ; do
 	if test ! -e "$i" ; then
 	    echo " "
 	    echo "mkfs_config ""$MKFS_CONFIG"" does not exist!"
@@ -95,7 +95,7 @@ else
 fi
 umount "$PRI_TST_DEV" >& /dev/null
 umount "$SM_TST_DEV" >& /dev/null
-if ! get_fs_config $FSTESTTYP ; then
+if ! get_fs_config "$FSTESTTYP" "$FS_CFG_ROOT" ; then
     echo "Unsupported primary file system type $FSTESTTYP"
     exit 1
 fi
@@ -116,10 +116,10 @@ if test -b "$PRI_TST_DEV" -a -z "$MKFS_CONFIG" ; then
 	format_filesystem "$PRI_TST_DEV" "$DEFAULT_MKFS_OPTIONS"
     fi
 fi
-if test ! -f /.dockerenv ; then
+if test ! -f /.dockerenv -a -w /dev/kmsg ; then
     dmesg -n 5
 fi
-cd /root/xfstests
+cd "$XFSTESTS_DIR"
 
 if test -n "$FSTESTEXC" ; then
 	echo $FSTESTEXC | tr , \\n > /tmp/exclude-tests
@@ -127,13 +127,13 @@ else
 	rm -f /tmp/exclude-tests
 fi
 
-if test -n "$RUN_ON_GCE"
+if test -n "$RUN_ON_GCE" -a -f "${GCE_LOCAL_CONFIG:-/usr/local/lib/gce-local.config}"
 then
-    cp /usr/local/lib/gce-local.config /root/xfstests/local.config
+    cp "${GCE_LOCAL_CONFIG:-/usr/local/lib/gce-local.config}" "$XFSTESTS_DIR/local.config"
 fi
 
 touch "$RESULTS/fstest-completed"
-rm -f /run/last_logged
+rm -f "$RUN_DIR/last_logged"
 
 ./check --help > /tmp/check-help
 report_fmt=xunit
@@ -160,7 +160,7 @@ runtests_before_tests
 while test -n "$FSTESTCFG"
 do
 	clear_pool_devs
-	if ! get_one_fs_config "/root/fs"; then
+	if ! get_one_fs_config "$FS_CFG_ROOT"; then
           continue
         fi
 	if test -z "$RUN_ON_GCE" -a -n "$USE_FILESTORE" ; then
@@ -298,18 +298,18 @@ do
 	    XFS_IO_AVOID="$ALL_XFS_IO_AVOID $XFS_IO_AVOID"
 	    XFS_IO_AVOID="${XFS_IO_AVOID/# /}"
 	fi
-	echo $FS_PREFIX$FS/$TC > /run/fstest-config
+	echo $FS_PREFIX$FS/$TC > "$RUN_DIR/fstest-config"
 	if test -n "$RUN_ONCE" && \
 		grep -q "^$FS_PREFIX$FS/$TC\$" "$RESULTS/fstest-completed"
 	then
 	    echo "$FS_PREFIX$FS/$TC: already run"
-	    /usr/local/lib/gce-logger already run
+	    "$GCE_LOGGER" already run
 	    continue
 	fi
 	setup_mount_opts
 	gen_version_files
 	export RESULT_BASE="$RESULTS/${FS_PREFIX//:/-}$FS/results-$TC"
-	echo "$RESULT_BASE" > /run/result-base
+	echo "$RESULT_BASE" > "$RUN_DIR/result-base"
 	if test ! -d "$RESULT_BASE" -a -d "$RESULTS/results-$TC" ; then
 	    mkdir -p "$RESULTS/$FS"
 	    mv "$RESULTS/results-$TC" "$RESULT_BASE"
@@ -343,13 +343,13 @@ do
 		continue
 	    fi
 	fi
-	if test ! -f /.dockerenv ; then
+	if test ! -f /.dockerenv -a -w /proc/sys/vm/drop_caches ; then
 	    echo 3 > /proc/sys/vm/drop_caches
 	fi
-	[ -e /proc/slabinfo ] && cp /proc/slabinfo "$RESULT_BASE/slabinfo.before"
-	cp /proc/meminfo "$RESULT_BASE/meminfo.before"
+	[ -r /proc/slabinfo ] && cp /proc/slabinfo "$RESULT_BASE/slabinfo.before"
+	[ -r /proc/meminfo ] && cp /proc/meminfo "$RESULT_BASE/meminfo.before"
 	if test -n "$REQUIRE_FEATURE" -a \
-		! -f "/sys/fs/$FS/features/$REQUIRE_FEATURE" ; then
+		! -f "$SYSFS_ROOT/fs/$FS/features/$REQUIRE_FEATURE" ; then
 	    echo -n "BEGIN TEST $TC: $TESTNAME " ; date
 	    logger "BEGIN TEST $TC: $TESTNAME "
 	    echo "END TEST: Kernel does not support $REQUIRE_FEATURE"
@@ -383,11 +383,11 @@ do
 	AEX=""
 	if test -n "$DO_AEX" ; then
 	    files=()
-	    for i in "/root/fs/global_exclude" \
-			"/root/fs/$FS/exclude" \
-			"/root/fs/$BASE_FSTYPE/exclude" \
-			"/root/fs/$FS/cfg/$TC.exclude" \
-			"/root/fs/exclude.$XFSTESTS_FLAVOR" ; do
+	    for i in "$FS_CFG_ROOT/global_exclude" \
+			"$FS_CFG_ROOT/$FS/exclude" \
+			"$FS_CFG_ROOT/$BASE_FSTYPE/exclude" \
+			"$FS_CFG_ROOT/$FS/cfg/$TC.exclude" \
+			"$FS_CFG_ROOT/exclude.$XFSTESTS_FLAVOR" ; do
 		test -f "$i" && files+=("$i")
 	    done
 	    if [ ${#files[@]} -gt 0 ]; then
@@ -397,8 +397,8 @@ do
 		cp /dev/null /tmp/exclude.cpp
 	    fi
 	    if test -s "/tmp/exclude.cpp" ; then
-		cat /run/version_info.cpp /tmp/exclude.cpp | \
-		    cpp -I /root/fs/$FS/cfg | \
+		cat "$RUN_DIR/version_info.cpp" /tmp/exclude.cpp | \
+		    cpp -I "$FS_CFG_ROOT/$FS/cfg" | \
 		    sed -e 's/#.*//' -e 's/[ \t]*$//' -e '/^$/d' \
 			> /tmp/exclude
 	    fi
@@ -411,13 +411,13 @@ do
 	    fi
         fi
 	rm -f "$RESULT_BASE/exclude-opt"
-	if test -f "/root/fs/$FS/exclude-opt" ; then
-	    AEX="$AEX $(cat /root/fs/$FS/exclude-opt)"
-	    cat /root/fs/$FS/exclude-opt >> "$RESULT_BASE/exclude-opt"
+	if test -f "$FS_CFG_ROOT/$FS/exclude-opt" ; then
+	    AEX="$AEX $(cat "$FS_CFG_ROOT/$FS/exclude-opt")"
+	    cat "$FS_CFG_ROOT/$FS/exclude-opt" >> "$RESULT_BASE/exclude-opt"
 	fi
-	if test -f "/root/fs/$FS/cfg/exclude-opt" ; then
-	    AEX="$AEX $(cat /root/fs/$FS/cfg/exclude-opt)"
-	    cat /root/fs/$FS/cfg/exclude-opt >> "$RESULT_BASE/exclude-opt"
+	if test -f "$FS_CFG_ROOT/$FS/cfg/exclude-opt" ; then
+	    AEX="$AEX $(cat "$FS_CFG_ROOT/$FS/cfg/exclude-opt")"
+	    cat "$FS_CFG_ROOT/$FS/cfg/exclude-opt" >> "$RESULT_BASE/exclude-opt"
 	fi
 	if test -f /tmp/exclude-tests ; then
 	    AEX="$AEX -E /tmp/exclude-tests"
@@ -463,13 +463,13 @@ do
 	fi
 	for j in $(seq $RPT_START $RPT_COUNT) ; do
 	    echo "$j/$RPT_COUNT" > "$RESULT_BASE/rpt_status"
-	    /root/xfstests/bin/syncfs "$RESULT_BASE"
+	    test -x "$XFSTESTS_DIR/bin/syncfs" && "$XFSTESTS_DIR/bin/syncfs" "$RESULT_BASE"
 	    gce_run_hooks pre-xfstests $TC $j
 	    if test -n "$RUN_ONCE" ; then
 		last_test=
-		if test -f "/results/preempted"
+		if test -f "$RESULTS/preempted"
 		then
-		    rm -f "/results/preempted"
+		    rm -f "$RESULTS/preempted"
 		    if test -f "$RESULT_BASE/completed"
 		    then
 			# Backup and restart the test that was interrupted
@@ -487,7 +487,7 @@ do
 		then
 		    record_test_error "$last_test"
 		fi
-		/root/xfstests/bin/syncfs $RESULT_BASE
+		test -x "$XFSTESTS_DIR/bin/syncfs" && "$XFSTESTS_DIR/bin/syncfs" "$RESULT_BASE"
 		sort "$RESULT_BASE/completed" > /tmp/completed
 		comm -23 "$RESULT_BASE/tests-to-run" /tmp/completed \
 		     > /tmp/tests-to-run
@@ -541,18 +541,18 @@ END	{ if (NR > 0) {
 						     > /tmp/check-time.tar.gz)
 	    gcs_cp /tmp/check-time.tar.gz "gs://$GS_BUCKET" >& /dev/null
 	fi
-	if test ! -f /.dockerenv ; then
+	if test ! -f /.dockerenv -a -w /proc/sys/vm/drop_caches ; then
 	    echo 3 > /proc/sys/vm/drop_caches
 	fi
-	[ -e /proc/slabinfo ] && cp /proc/slabinfo "$RESULT_BASE/slabinfo.after"
-	cp /proc/meminfo "$RESULT_BASE/meminfo.after"
+	[ -r /proc/slabinfo ] && cp /proc/slabinfo "$RESULT_BASE/slabinfo.after"
+	[ -r /proc/meminfo ] && cp /proc/meminfo "$RESULT_BASE/meminfo.after"
 	free -m
 	gce_run_hooks fs-config-end $TC
 	umount "$TEST_DIR" >& /dev/null
 	umount "$SCRATCH_MNT" >& /dev/null
 	clear_pool_devs
 	if test -n "$RUN_ONCE" ; then
-	    cat /run/fstest-config >> "$RESULTS/fstest-completed"
+	    cat "$RUN_DIR/fstest-config" >> "$RESULTS/fstest-completed"
 	fi
 	echo -n "END TEST: $TESTNAME " ; date
 	logger "END TEST $TC: $TESTNAME "
@@ -560,9 +560,9 @@ done
 
 runtests_after_tests
 
-/usr/local/bin/gen_results_summary $RESULTS \
-	--merge_file /tmp/results.xml \
-	--output_file $RESULTS/report \
+"$BIN_DIR/gen_results_summary" "$RESULTS" \
+	--merge_file "$MERGED_XML" \
+	--output_file "$RESULTS/report" \
 	--check_failure
 
 echo "-------------------- Summary report"
@@ -570,12 +570,12 @@ echo "-------------------- Summary report"
 cat $RESULTS/report
 
 if test -z "$NO_TRUNCATE" ; then
-    /usr/local/bin/truncate-test-files "$RESULTS"
+    "$BIN_DIR/truncate-test-files" "$RESULTS"
 fi
 
 runtests_save_results_tar
 exit_code=0
-if [ $(/usr/local/bin/get_error_count /tmp/results.xml) -gt 0 ]; then
+if [ $("$BIN_DIR/get_error_count" "$MERGED_XML") -gt 0 ]; then
     exit_code=1
 fi
-echo "$exit_code" > /tmp/retdir/exit_code
+echo "$exit_code" > "$RETDIR/exit_code"
