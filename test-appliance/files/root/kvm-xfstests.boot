@@ -169,9 +169,10 @@ if test -n "$DO_BLKTESTS"
 then
     if test -n "$RUN_ON_GCE"
     then
-	/usr/local/lib/gce-setup
-	. /run/test-env
-	/root/runblktests.sh --run-once >> /results/runtests.log 2>&1
+	/usr/local/lib/gce-setup || /usr/local/lib/gce-logger "gce-setup failed ($?)"
+	test -f /run/test-env && . /run/test-env
+	/root/runblktests.sh --run-once >> /results/runtests.log 2>&1 || \
+	    echo "runblktests.sh exited with status $?" >> /results/runtests.log
 
 	/usr/local/lib/gce-logger tests complete
 	script -c "/bin/bash -vx /usr/local/sbin/gce-shutdown" /dev/console
@@ -180,7 +181,7 @@ then
 	if test -b /dev/vdh ; then
 	   tar -c -f /dev/vdh -T /dev/null
 	fi
-	/root/runblktests.sh
+	/root/runblktests.sh || true
 	if test -b /dev/vdh -a -d /tmp/retdir
 	then
 	    tar -C /tmp/retdir -cf /dev/vdh .
@@ -192,9 +193,10 @@ elif test -n "$FSTESTCFG" -a -n "$FSTESTSET"
 then
     if test -n "$RUN_ON_GCE"
     then
-	/usr/local/lib/gce-setup
-	. /run/test-env
-	/root/runtests.sh --run-once >> /results/runtests.log 2>&1
+	/usr/local/lib/gce-setup || /usr/local/lib/gce-logger "gce-setup failed ($?)"
+	test -f /run/test-env && . /run/test-env
+	/root/runtests.sh --run-once >> /results/runtests.log 2>&1 || \
+	    echo "runtests.sh exited with status $?" >> /results/runtests.log
 
 	/usr/local/lib/gce-logger tests complete
 	/bin/rm -f /run/gce-finalize-wait
@@ -202,7 +204,10 @@ then
 	if test -b /dev/vdh ; then
 	   tar -c -f /dev/vdh -T /dev/null
 	fi
-	/root/runtests.sh
+	if ! /root/runtests.sh ; then
+	    mkdir -p /tmp/retdir
+	    test -f /tmp/retdir/exit_code || echo 1 > /tmp/retdir/exit_code
+	fi
 	if test -b /dev/vdh -a -d /tmp/retdir
 	then
 	    tar -C /tmp/retdir -cf /dev/vdh .
