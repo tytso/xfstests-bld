@@ -62,7 +62,7 @@ def get_results(dirroot):
 
 def parse_timestamp(timestamp):
     """Parse an ISO-8601-like timestamp as found in an xUnit file."""
-    if timestamp == "":
+    if not timestamp:
         return 0
     for fmt in ('%Y-%m-%dT%H:%M:%S%z', '%Y-%m-%dT%H:%M:%S'):
         try:
@@ -133,11 +133,11 @@ def sum_testsuites(testsuites):
     failures = 0
     errors = 0
     for testsuite in testsuites:
-        runtime += testsuite.time
-        tests += testsuite.tests
-        skipped += testsuite.skipped
-        failures += testsuite.failures
-        errors += testsuite.errors
+        runtime += testsuite.time or 0
+        tests += testsuite.tests or 0
+        skipped += testsuite.skipped or 0
+        failures += testsuite.failures or 0
+        errors += testsuite.errors or 0
     return (tests, skipped, failures, errors, runtime)
 
 def get_testsuite_stats(testsuite):
@@ -181,11 +181,11 @@ def testsuite_failed(testsuite, Stats=None,
     Can pass in Stats struct if you already have it.
     The additional parameters define which events are considered as failure.
     """
-    if error and testsuite.errors > 0:
+    if error and (testsuite.errors or 0) > 0:
         return True
-    if skip and testsuite.skipped > 0:
+    if skip and (testsuite.skipped or 0) > 0:
         return True
-    if flake and hard_failure and testsuite.failures > 0:
+    if flake and hard_failure and (testsuite.failures or 0) > 0:
         return True
 
     if Stats is None:
@@ -199,7 +199,7 @@ def testsuite_failed(testsuite, Stats=None,
     if not hard_failure and not flake:
         return False
 
-    if testsuite.failures == 0:
+    if (testsuite.failures or 0) == 0:
         return False
 
     for t in Stats:
@@ -229,11 +229,11 @@ def print_summary(out_f, testsuite, verbose):
     if cfg is None:
         cfg = get_property(testsuite.properties(), 'FSTESTCFG')
 
-    runtime = testsuite.time
-    tests = testsuite.tests
-    skipped = testsuite.skipped
-    failures = testsuite.failures
-    errors = testsuite.errors
+    runtime = testsuite.time or 0
+    tests = testsuite.tests or 0
+    skipped = testsuite.skipped or 0
+    failures = testsuite.failures or 0
+    errors = testsuite.errors or 0
     Stats = get_testsuite_stats(testsuite)
     preempts = 0
     if PREEMPTED in Stats:
@@ -282,7 +282,7 @@ def print_summary(out_f, testsuite, verbose):
             else:
                 status = status[:-1]
             out_f.write("  %-12s %-8s %ds\n" %
-                        (test_case.name, status, test_case.time))
+                        (test_case.name, status, test_case.time or 0))
     else:
         wp = wrapped_print(out_f, 'Failures', ' ')
         for t in Stats:
@@ -386,9 +386,11 @@ def gen_results_summary(results_dir, output_fn=None, merge_fn=None,
 
     print_header(out_f, props)
 
-    sort_by = lambda ts: parse_timestamp(ts.timestamp)
+    sort_by = lambda ts: (parse_timestamp(ts.timestamp),
+                          get_property(ts.properties(), 'TESTCFG') or '')
     if ltm:
-        sort_by = lambda ts: ts.hostname
+        sort_by = lambda ts: (ts.hostname or '',
+                              get_property(ts.properties(), 'TESTCFG') or '')
 
     if total_tests(reports) < verbosity_threshold:
         verbose = True
@@ -413,6 +415,9 @@ def gen_results_summary(results_dir, output_fn=None, merge_fn=None,
 
     print_trailer(out_f, props)
 
+    if output_fn is not None:
+        out_f.close()
+
     if merge_fn is not None:
         combined.update_statistics()
         combined.write(merge_fn + '.new')
@@ -428,6 +433,6 @@ def tests_have_errors(results_dir):
     for filename in get_results(results_dir):
         ts = JUnitXml.fromfile(filename)
 
-        if ts.errors > 0:
+        if (ts.errors or 0) > 0:
             return True
     return False
