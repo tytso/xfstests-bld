@@ -249,7 +249,10 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 	}
 
 	sharder.validArgs, sharder.configs, err = getConfigs(sharder.origCmd)
-	check.Panic(err, log, "Failed to parse config from origCmd")
+	if err != nil {
+		log.WithError(err).Error("Failed to parse config from origCmd")
+		return nil, fmt.Errorf("invalid test configuration: %w", err)
+	}
 
 	sharder.getKernelInfo()
 

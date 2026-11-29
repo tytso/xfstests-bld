@@ -58,10 +58,15 @@ var tests = []struct {
 		[]string{},
 		map[string][]string{"ext4": ext4cfg},
 	},
-	{
+	{ // a bare file system name selects its default config
 		"ltm -c ext4",
 		[]string{},
-		map[string][]string{},
+		map[string][]string{"ext4": {"4k"}},
+	},
+	{
+		"ltm -c ext4/default",
+		[]string{},
+		map[string][]string{"ext4": {"4k"}},
 	},
 	{
 		"ltm -c xfs/all",
@@ -78,20 +83,15 @@ var tests = []struct {
 		[]string{},
 		map[string][]string{"ext4": {"4k"}},
 	},
-	{ // xfs has no "default" config so shuold be excluded.
+	{ // "default" is an alias for "4k" on xfs
 		"ltm -c ext4/4k,xfs",
 		[]string{},
-		map[string][]string{"ext4": {"4k"}},
+		map[string][]string{"ext4": {"4k"}, "xfs": {"4k"}},
 	},
 	{
 		"ltm -c ext4/4k,xfs/all",
 		[]string{},
 		map[string][]string{"ext4": {"4k"}, "xfs": {"4k", "1k"}},
-	},
-	{
-		"ltm -c ext4/invalid_cfg,invalid_fs",
-		[]string{},
-		map[string][]string{},
 	},
 	{
 		"ltm -c 4k generic/001",
@@ -115,7 +115,10 @@ func TestParse(t *testing.T) {
 	}
 
 	for _, e := range tests {
-		validArgs, configs, _ := Cmd(e.cmdline)
+		validArgs, configs, err := Cmd(e.cmdline)
+		if err != nil {
+			t.Errorf("Cmd(%q) returned unexpected error: %v", e.cmdline, err)
+		}
 		if !reflect.DeepEqual(e.validArgs, validArgs) {
 			t.Errorf("Unmatched validArgs for cmdline %s. Should get %s but get %s instead.",
 				e.cmdline, e.validArgs, validArgs,
@@ -160,6 +163,33 @@ func setupFakeXfsRoot(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(ovlDir, "small"), []byte("# cfg\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// Like the real config files, map "default" to the file system's
+	// default configuration with a test_name_alias shell function.
+	for fs, def := range map[string]string{"ext4": "4k", "xfs": "4k", "overlay": "small"} {
+		script := "echo \"sourcing " + fs + " config\"\n" +
+			"function test_name_alias()\n{\n" +
+			"    case \"$1\" in\n" +
+			"\tdefault)\techo \"" + def + "\" ;;\n" +
+			"\t*)\t\techo \"$1\" ;;\n" +
+			"    esac\n}\n"
+		if err := os.WriteFile(filepath.Join(root, "fs", fs, "config"), []byte(script), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A file system without a config file or an alias function.
+	plainDir := filepath.Join(root, "fs", "plainfs", "cfg")
+	if err := os.MkdirAll(plainDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, "default"), []byte("# cfg\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, "all.list"), []byte("# comment\n\ndefault\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, "empty.list"), []byte("# nothing\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	return root
 }
 
@@ -192,6 +222,45 @@ func TestCmdOfflineValidationAndSanitization(t *testing.T) {
 	}
 	if !reflect.DeepEqual(configs, map[string][]string{"ext4:overlay": {"small"}}) {
 		t.Fatalf("unexpected overlay configs: %v", configs)
+	}
+
+	// Aliases and file systems without an alias function.
+	for cmdline, want := range map[string]map[string][]string{
+		"ltm -c overlay":              {"overlay": {"small"}},
+		"ltm -c ext4:overlay/default": {"ext4:overlay": {"small"}},
+		"ltm -c xfs/default,xfs/4k":   {"xfs": {"4k"}},
+		"ltm -c plainfs":              {"plainfs": {"default"}},
+		"ltm -c plainfs/all":          {"plainfs": {"default"}},
+	} {
+		_, configs, err := Cmd(cmdline)
+		if err != nil {
+			t.Errorf("Cmd(%q) returned unexpected error: %v", cmdline, err)
+		}
+		if !reflect.DeepEqual(configs, want) {
+			t.Errorf("Unmatched configs for %q: want %v, got %v", cmdline, want, configs)
+		}
+	}
+
+	// Well-formed configs which do not exist must be rejected instead of
+	// being silently dropped from the test run.
+	for cmdline, want := range map[string]string{
+		"ltm -c ext4/typo":                   "ext4/typo",
+		"ltm -c ext4/4k,ext4/typo":           "ext4/typo",
+		"ltm -c ext4/invalid_cfg,invalid_fs": "ext4/invalid_cfg",
+		"ltm -c invalid_fs":                  "ext4/invalid_fs",
+		"ltm -c nosuchfs/4k":                 "nosuchfs",
+		"ltm -c nosuchfs:overlay/small":      "nosuchfs",
+		"ltm -c plainfs/empty":               "empty.list",
+	} {
+		_, _, err := Cmd(cmdline)
+		if err == nil {
+			t.Errorf("expected Cmd(%q) to fail, got nil", cmdline)
+		} else if !strings.Contains(err.Error(), want) {
+			t.Errorf("Cmd(%q) error %q does not mention %q", cmdline, err, want)
+		}
+		if err := ValidateCmdLine(cmdline); err != nil {
+			t.Errorf("ValidateCmdLine(%q) is syntactic and should pass, got: %v", cmdline, err)
+		}
 	}
 
 	badCmds := []string{

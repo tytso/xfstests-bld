@@ -7,7 +7,9 @@ package parser
 import (
 	"encoding/base64"
 	"fmt"
+	"os/exec"
 	"strings"
+
 	"thunk.org/gce-server/util/check"
 )
 
@@ -68,6 +70,9 @@ Returns:
 
 	configs - a map from filesystem names to a slice of corresponding
 	configurations.  Duplicates are removed from the original cmd configs.
+
+An error is returned if a requested configuration cannot be resolved, so
+that it is rejected instead of being silently left out of the test run.
 */
 func Cmd(cmdLine string) ([]string, map[string][]string, error) {
 	args := strings.Fields(cmdLine)
@@ -267,6 +272,14 @@ func processConfigs(args []string) ([]string, map[string][]string, error) {
 		}
 	}
 
+	numConfigs := 0
+	for _, cfgs := range configs {
+		numConfigs += len(cfgs)
+	}
+	if numConfigs == 0 {
+		return newArgs, configs, fmt.Errorf("no test configurations selected")
+	}
+
 	return newArgs, configs, nil
 }
 
@@ -283,6 +296,41 @@ func defaultConfigs(configs map[string][]string) error {
 	return nil
 }
 
+// aliasScript sources a file system's config file and prints the canonical
+// name of a configuration, using the test_name_alias shell function if the
+// file system defines one.
+const aliasScript = `. "$1" >/dev/null 2>&1
+if type test_name_alias >/dev/null 2>&1 ; then
+	test_name_alias "$2"
+else
+	echo "$2"
+fi`
+
+/*
+configAlias returns the canonical name of configuration cfg of file system
+fs (for example "default" is "4k" for ext4 and "small" for overlay).
+
+The test appliance applies the file system's test_name_alias shell function
+to every configuration before running it, and records the results under the
+canonical name.  The same function is used here, so that the names assigned
+to shards match the names found in their results.
+*/
+func configAlias(fs string, cfg string) string {
+	configFile := fmt.Sprintf("%s/fs/%s/config", xfsPath, fs)
+	if !check.FileExists(configFile) {
+		return cfg
+	}
+	out, err := exec.Command("bash", "-c", aliasScript, "bash", configFile, cfg).Output()
+	if err != nil {
+		return cfg
+	}
+	alias := strings.TrimSpace(string(out))
+	if check.ValidateTestID(alias) != nil {
+		return cfg
+	}
+	return alias
+}
+
 /*
 singleConfig parses a single configuration and adds it to the map.
 Possible pattern of configs:
@@ -290,12 +338,15 @@ Possible pattern of configs:
 	<fs>/<cfg> (e.g. ext4/4k) - checks /root/fs/<fs>/cfg/<cfg>.list
 	for a list of configurations, and read config lines from each file.
 
-	<fs> (e.g. ext4) - uses default config for <fs> if it exists.
+	<fs> (e.g. ext4) - uses the default config for <fs>.
 
 	<cfg> (e.g. quick) - uses primaryFS and <cfg> as the configuration.
 
 	<primaryFS>:<fs>/<cfg> (e.g. ext4:overlay/small) - runs the <fs>/<cfg>
 	config with <primaryFS> set as primary file system
+
+Configuration names are canonicalized with configAlias.  A file system or
+configuration which does not exist is an error.
 */
 func singleConfig(configs map[string][]string, configArg string) error {
 	localPrimaryFS, fs, cfg, hasSlash, err := parseConfigSpec(configArg)
@@ -303,34 +354,46 @@ func singleConfig(configs map[string][]string, configArg string) error {
 		return err
 	}
 
-	configLines := []string{}
 	if !hasSlash {
-		if check.FileExists(fmt.Sprintf("%s/fs/%s", xfsPath, cfg)) {
+		if check.DirExists(fmt.Sprintf("%s/fs/%s", xfsPath, cfg)) {
 			fs = cfg
-			configLines = []string{"default"}
+			cfg = "default"
 		} else {
 			fs = primaryFS
 		}
 	}
 
-	if len(configLines) == 0 {
-		configFile := fmt.Sprintf("%s/fs/%s/cfg/%s.list", xfsPath, fs, cfg)
+	if !check.DirExists(fmt.Sprintf("%s/fs/%s", xfsPath, fs)) {
+		return fmt.Errorf("invalid config %q: unknown file system type %q", configArg, fs)
+	}
+	if len(localPrimaryFS) > 0 &&
+		!check.DirExists(fmt.Sprintf("%s/fs/%s", xfsPath, localPrimaryFS)) {
+		return fmt.Errorf("invalid config %q: unknown primary file system type %q", configArg, localPrimaryFS)
+	}
 
-		if check.FileExists(configFile) {
-			lines, err := check.ReadLines(configFile)
-			if err != nil {
-				return err
-			}
-			configLines = lines
-		} else {
-			configFile = configFile[:len(configFile)-5]
+	cfg = configAlias(fs, cfg)
+	configLines := []string{}
+	configFile := fmt.Sprintf("%s/fs/%s/cfg/%s", xfsPath, fs, cfg)
 
-			if check.FileExists(configFile) {
-				configLines = []string{cfg}
-			} else {
-				return nil
-			}
+	if check.FileExists(configFile + ".list") {
+		lines, err := check.ReadLines(configFile + ".list")
+		if err != nil {
+			return err
 		}
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.Contains(line, "#") {
+				continue
+			}
+			configLines = append(configLines, configAlias(fs, line))
+		}
+		if len(configLines) == 0 {
+			return fmt.Errorf("invalid config %q: %s/%s.list is empty", configArg, fs, cfg)
+		}
+	} else if check.FileExists(configFile) {
+		configLines = []string{cfg}
+	} else {
+		return fmt.Errorf("invalid config %q: unknown configuration %s/%s", configArg, fs, cfg)
 	}
 
 	if len(localPrimaryFS) > 0 {
