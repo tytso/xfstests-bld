@@ -557,16 +557,18 @@ def wrong_password(env):
     """A failed login looks the same as it does with curl"""
     bad = ('. $DIR/util/gce-ltm-funcs\nGCE_LTM_PWD=wrong\n'
            'LTM_INFO=yes send_to_ltm unused\necho "rc=$?"\n')
+    jar_path = env.rundir + "/.ltm_cookie_test-proj"
     rc, out1, err1 = env.bash(bad, {"PATH": env.curlbin + ":" +
                                     env.env["PATH"]})
-    jar1 = open(env.rundir + "/.ltm_cookie_test-proj").read()
+    jar1 = open(jar_path).read() if os.path.exists(jar_path) else None
     env.reset()
     relay = env.start_relay()
     rc, out2, err2 = env.bash("GCE_CURL=gce-gcs-curl\n" + bad)
-    jar2 = open(env.rundir + "/.ltm_cookie_test-proj").read()
+    jar2 = open(jar_path).read() if os.path.exists(jar_path) else None
     check("Login failed." in out1 and "rc=1" in out1, out1)
     check(out1 == out2, "curl:\n%s\nrelay:\n%s" % (out1, out2))
-    check(HOST not in jar1 and HOST not in jar2, "cookie stored?")
+    check(jar1 is None and jar2 is None,
+          "cookie jar left behind: curl=%r relay=%r" % (jar1, jar2))
     env.stop(relay)
 
 
