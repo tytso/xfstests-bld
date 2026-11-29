@@ -177,7 +177,7 @@ func TestParseTaskRequestGCSFieldsValidation(t *testing.T) {
 }
 
 func TestParseTaskRequestCmdLineValidation(t *testing.T) {
-	validB64 := base64.StdEncoding.EncodeToString([]byte("gce-xfstests ltm -c ext4/4k smoke\n"))
+	validB64 := base64.StdEncoding.EncodeToString([]byte("gce-xfstests ltm -c ext4/4k -n 4 -r 16g --machtype n2-standard-4 smoke\n"))
 	rec, _, err := postTaskRequestForTest(t, TaskRequest{CmdLine: validB64}, false)
 	if err != nil || rec.Code != http.StatusOK {
 		t.Fatalf("expected valid orig_cmdline to succeed, got code=%d err=%v", rec.Code, err)
@@ -187,6 +187,9 @@ func TestParseTaskRequestCmdLineValidation(t *testing.T) {
 		"%%%not-base64%%%",
 		base64.StdEncoding.EncodeToString([]byte("ltm -c ../../etc/passwd")),
 		base64.StdEncoding.EncodeToString([]byte("ltm -c")),
+		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -n 0 smoke")),
+		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -r -8g smoke")),
+		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k --machtype ../evil smoke")),
 		base64.StdEncoding.EncodeToString([]byte("ltm\x00smoke")),
 		base64.StdEncoding.EncodeToString([]byte("ltm smoke\n--evil")),
 	}

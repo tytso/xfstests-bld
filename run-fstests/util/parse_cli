@@ -129,7 +129,6 @@ print_help ()
 	echo "			  yourself, and set GCE_IMAGE_PROJECT to your own project."
 	echo "			  See documentation for details."
 	echo "	ltm		- Send the command to the LTM."
-	echo "			  Note: NR_CPU and MEM must be their default values."
     fi
     exit 1
 }
@@ -723,6 +722,10 @@ while (( $# >= 1 )); do
 	    ;;
 	-r) shift
 	    supported_flavors kvm gce
+	    if [[ ! "$1" =~ ^[1-9][0-9]*[mMgG]?$ ]] ; then
+		echo 1>&2 "Invalid -r argument '$1': expected positive integer with optional m/g suffix"
+		exit 1
+	    fi
 	    case "$1" in
 		*[mM])
 		    MEM=$(echo "$1" | sed -e 's/[mM]$//')
@@ -756,6 +759,10 @@ while (( $# >= 1 )); do
 	    ;;
 	-n) shift
 	    supported_flavors kvm gce
+	    if [[ ! "$1" =~ ^[1-9][0-9]*$ ]] ; then
+		echo 1>&2 "Invalid -n argument '$1': expected positive integer"
+		exit 1
+	    fi
 	    NR_CPU="$1"
 	    EXPLICIT_CPU=yes
 	    ;;
@@ -973,6 +980,10 @@ while (( $# >= 1 )); do
 	--machtype) shift
 	    supported_flavors gce kvm
 	    if flavor_in gce ; then
+		if [[ ! "$1" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]] || [[ "$1" == *--* ]] ; then
+		    echo 1>&2 "Invalid --machtype argument '$1'"
+		    exit 1
+		fi
 		GCE_MACHTYPE="$1"
 	    else
 		KVM_MACHTYPE="$1"
@@ -1024,17 +1035,21 @@ while (( $# >= 1 )); do
 	--gce-network) shift
 	    supported_flavors gce
 	    GCE_NETWORK="$1"
-	    if ! gcloud compute networks describe "$GCE_NETWORK" > /dev/null ; then
-		echo -e "Invalid GCE network: $GCE_NETWORK"
-		echo -e "To see a list of valid zones, run"
-		echo -e "\tgcloud compute networks list\n"
-		exit 1
+	    if test -z "$NO_ACTION" -o -z "$SKIP_GS_CONFIG_UPDATE" ; then
+		if ! gcloud compute networks describe "$GCE_NETWORK" > /dev/null ; then
+		    echo -e "Invalid GCE network: $GCE_NETWORK"
+		    echo -e "To see a list of valid zones, run"
+		    echo -e "\tgcloud compute networks list\n"
+		    exit 1
+		fi
 	    fi
 	    ;;
 	--gce-zone) shift
 	    supported_flavors gce
 	    GCE_ZONE="$1"
-	    if ! gcloud compute zones describe "$GCE_ZONE" > /dev/null ; then
+	    if test -n "$NO_ACTION" -a \( "$GCE_ZONE" = "any" -o -n "$SKIP_GS_CONFIG_UPDATE" \) ; then
+		:
+	    elif ! gcloud compute zones describe "$GCE_ZONE" > /dev/null ; then
 		echo -e "Invalid GCE zone: $GCE_ZONE"
 		echo -e "To see a list of valid zones, run"
 		echo -e "\tgcloud compute zones list\n"
@@ -1044,9 +1059,11 @@ while (( $# >= 1 )); do
 	--gs-bucket) shift
 	    supported_flavors gce
 	    GS_BUCKET="$1"
-	    if ! gcs_exists -b "gs://$GS_BUCKET" ; then
-		echo -e "Invalid Cloud Storage Bucket: $GS_BUCKET\n"
-		exit 1
+	    if test -z "$NO_ACTION" -o -z "$SKIP_GS_CONFIG_UPDATE" ; then
+		if ! gcs_exists -b "gs://$GS_BUCKET" ; then
+		    echo -e "Invalid Cloud Storage Bucket: $GS_BUCKET\n"
+		    exit 1
+		fi
 	    fi
 	    ;;
 	--bucket-subdir) shift

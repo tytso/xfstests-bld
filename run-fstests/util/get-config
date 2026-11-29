@@ -80,7 +80,7 @@ if test "$XFSTESTS_FLAVOR" = "gce" ; then
 
     function run_gcloud_always ()
     {
-	if test -n "$NO_ACTION" ; then
+	if test -n "$NO_ACTION" && test -c /dev/tty && ( : > /dev/tty ) 2>/dev/null ; then
 	    if test -n "$GCE_ACCOUNT" ; then
 		echo gcloud --account "$GCE_ACCOUNT" --project "$GCE_PROJECT" \
 		     "$@" > /dev/tty
@@ -380,7 +380,7 @@ if test "$XFSTESTS_FLAVOR" = "gce" ; then
     SA="$GCE_CACHE_DIR/service-accounts-opts.$GCE_PROJECT"
     if test -r "$SA" ; then
 	. "$SA"
-    else
+    elif test -z "${GCE_NO_NETWORK_PROBES:-}" ; then
 	if run_gcloud_always iam service-accounts describe \
 			     "$SERVICE_ACCOUNT_VM" >& /dev/null ; then
 	    SERVICE_ACCOUNT_OPT_VM="--service-account $SERVICE_ACCOUNT_VM"
@@ -403,7 +403,8 @@ if test "$XFSTESTS_FLAVOR" = "gce" ; then
     unset SA
 
     # check whether this machine runs in the same GCE project
-    if ping -c 1 -q metadata.google.internal >& /dev/null ; then
+    if test -z "${GCE_NO_NETWORK_PROBES:-}" && \
+	    ping -c 1 -q metadata.google.internal >& /dev/null ; then
         # We must be running on an GCE VM since a DNS resolution of
         # metadata.google.internal succeeded.
 	my_project=

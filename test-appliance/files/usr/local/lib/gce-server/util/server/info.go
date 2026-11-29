@@ -42,20 +42,26 @@ func (s SharderInfo) String() string {
 
 // ShardInfo exports shard info.
 type ShardInfo struct {
-	ID     string `json:"id"`
-	Config string `json:"cfg"`
-	Zone   string `json:"zone"`
-	Status string `json:"vm_status"`
-	Time   string `json:"since_update"`
-	Result string `json:"test_result"`
+	ID          string `json:"id"`
+	Config      string `json:"cfg"`
+	Zone        string `json:"zone"`
+	MachineType string `json:"machine_type,omitempty"`
+	Status      string `json:"vm_status"`
+	Time        string `json:"since_update"`
+	Result      string `json:"test_result"`
 }
 
 func (s ShardInfo) String() string {
+	mtLine := ""
+	if s.MachineType != "" {
+		mtLine = fmt.Sprintf("\tMACHINE TYPE:\t%s\n", s.MachineType)
+	}
 	return fmt.Sprintf(
-		"------------SHARD INFO %s------------\n\tCONFIG:\t%s\n\tZONE:\t%s\n\tVM STATUS:\t%s\n\tSINCE LAST UPDATE:\t%s\n\tTEST STATUS:\t%s\n",
+		"------------SHARD INFO %s------------\n\tCONFIG:\t%s\n\tZONE:\t%s\n%s\tVM STATUS:\t%s\n\tSINCE LAST UPDATE:\t%s\n\tTEST STATUS:\t%s\n",
 		s.ID,
 		s.Config,
 		s.Zone,
+		mtLine,
 		s.Status,
 		s.Time,
 		s.Result,

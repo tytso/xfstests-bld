@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"thunk.org/gce-server/util/check"
@@ -40,9 +41,6 @@ var invalidOpts = []string{
 	"--update-xfstests-tar",
 	"--update-xfstests",
 	"--update-files",
-	"-n",
-	"-r",
-	"--machtype",
 	"--kernel",
 	"--modules",
 	"--arch",
@@ -78,11 +76,15 @@ func Cmd(cmdLine string) ([]string, map[string][]string, error) {
 	args := strings.Fields(cmdLine)
 	validArgs, _ := sanitizeCmd(args)
 	validArgs = expandAliases(validArgs)
+	if err := validateResourceArgs(validArgs); err != nil {
+		return []string{}, make(map[string][]string), err
+	}
 	return processConfigs(validArgs)
 }
 
 // ValidateCmdLine validates that a decoded command line contains well-formed
-// "-c" configuration arguments without requiring /root/fs to exist on disk.
+// "-c" configuration arguments and resource sizing flags ("-n", "-r",
+// "--machtype") without requiring /root/fs to exist on disk.
 func ValidateCmdLine(cmdLine string) error {
 	if strings.ContainsAny(cmdLine, "\x00\r\n") {
 		return fmt.Errorf("cmdline must not contain NUL or newline characters")
@@ -90,6 +92,9 @@ func ValidateCmdLine(cmdLine string) error {
 	args := strings.Fields(cmdLine)
 	validArgs, _ := sanitizeCmd(args)
 	validArgs = expandAliases(validArgs)
+	if err := validateResourceArgs(validArgs); err != nil {
+		return err
+	}
 	_, configArgs, err := extractConfigArgs(validArgs)
 	if err != nil {
 		return err
@@ -97,6 +102,158 @@ func ValidateCmdLine(cmdLine string) error {
 	for _, configArg := range configArgs {
 		for _, c := range strings.Split(configArg, ",") {
 			if _, _, _, _, err := parseConfigSpec(c); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+var valueTakingOpts = map[string]bool{
+	"-c":                true,
+	"-C":                true,
+	"-g":                true,
+	"-I":                true,
+	"-m":                true,
+	"-o":                true,
+	"-O":                true,
+	"-x":                true,
+	"-X":                true,
+	"--fail-loop-count": true,
+	"--gce-disk-spec":   true,
+	"--gce-network":     true,
+	"--image-family":    true,
+	"--image-project":   true,
+	"--mkfs-config":     true,
+	"--nfssrv":          true,
+	"--note":            true,
+	"--primary_fstype":  true,
+	"--pts-size":        true,
+	"--soak-duration":   true,
+	"--stress-mem":      true,
+	"--stress-opts":     true,
+}
+
+func validateCPUsArg(val string) error {
+	if val == "" {
+		return fmt.Errorf("invalid -n argument: must not be empty")
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < '0' || val[i] > '9' {
+			return fmt.Errorf("invalid -n argument %q: expected positive integer", val)
+		}
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil || n < 1 || n > 1024 {
+		return fmt.Errorf("invalid -n argument %q: must be between 1 and 1024", val)
+	}
+	return nil
+}
+
+func validateRAMArg(val string) error {
+	if val == "" {
+		return fmt.Errorf("invalid -r argument: must not be empty")
+	}
+	numStr := val
+	mult := 1
+	switch val[len(val)-1] {
+	case 'm', 'M':
+		numStr = val[:len(val)-1]
+	case 'g', 'G':
+		numStr = val[:len(val)-1]
+		mult = 1024
+	}
+	if numStr == "" {
+		return fmt.Errorf("invalid -r argument %q: expected positive integer with optional m/g suffix", val)
+	}
+	for i := 0; i < len(numStr); i++ {
+		if numStr[i] < '0' || numStr[i] > '9' {
+			return fmt.Errorf("invalid -r argument %q: expected positive integer with optional m/g suffix", val)
+		}
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n < 1 || n > (64*1024*1024)/mult {
+		return fmt.Errorf("invalid -r argument %q: out of valid range", val)
+	}
+	return nil
+}
+
+// ValidateMachineType checks that name is a syntactically valid GCE machine
+// type (predefined or custom, such as "e2-standard-2" or "n2-custom-4-8192").
+func ValidateMachineType(name string) error {
+	if len(name) < 2 || len(name) > 63 {
+		return fmt.Errorf("invalid --machtype %q: length must be between 2 and 63", name)
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return fmt.Errorf("invalid --machtype %q: must start with a lowercase letter", name)
+	}
+	last := name[len(name)-1]
+	if !((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')) {
+		return fmt.Errorf("invalid --machtype %q: must end with a lowercase letter or digit", name)
+	}
+	prevDash := false
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if b == '-' {
+			if prevDash {
+				return fmt.Errorf("invalid --machtype %q: must not contain '--'", name)
+			}
+			prevDash = true
+			continue
+		}
+		prevDash = false
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+			return fmt.Errorf("invalid --machtype %q: contains invalid character %q", name, b)
+		}
+	}
+	return nil
+}
+
+func validateResourceArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if valueTakingOpts[arg] {
+			i++
+			continue
+		}
+		switch {
+		case arg == "-n":
+			if i+1 >= len(args) {
+				return fmt.Errorf("missing value after -n")
+			}
+			if err := validateCPUsArg(args[i+1]); err != nil {
+				return err
+			}
+			i++
+		case len(arg) > 2 && arg[0] == '-' && arg[1] == 'n':
+			if err := validateCPUsArg(arg[2:]); err != nil {
+				return err
+			}
+		case arg == "-r":
+			if i+1 >= len(args) {
+				return fmt.Errorf("missing value after -r")
+			}
+			if err := validateRAMArg(args[i+1]); err != nil {
+				return err
+			}
+			i++
+		case len(arg) > 2 && arg[0] == '-' && arg[1] == 'r':
+			if err := validateRAMArg(arg[2:]); err != nil {
+				return err
+			}
+		case arg == "--machtype":
+			if i+1 >= len(args) {
+				return fmt.Errorf("missing value after --machtype")
+			}
+			if err := ValidateMachineType(args[i+1]); err != nil {
+				return err
+			}
+			i++
+		case strings.HasPrefix(arg, "--machtype="):
+			if err := ValidateMachineType(strings.TrimPrefix(arg, "--machtype=")); err != nil {
 				return err
 			}
 		}

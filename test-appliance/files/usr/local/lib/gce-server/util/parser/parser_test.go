@@ -213,15 +213,34 @@ func TestCmdOfflineValidationAndSanitization(t *testing.T) {
 		}
 	}
 
-	validArgs, configs, err := Cmd("ltm --hooks=/evil --kernel=/etc/passwd --modules=/etc/shadow --kbuild-opts=-j8 --watch-skip-initial -n4 -r8g -c ext4:overlay/small generic/001")
+	validArgs, configs, err := Cmd("ltm --hooks=/evil --kernel=/etc/passwd --modules=/etc/shadow --kbuild-opts=-j8 --watch-skip-initial -n4 -r8g --machtype=n2-standard-4 -c ext4:overlay/small generic/001")
 	if err != nil {
-		t.Fatalf("expected primaryFS:fs/cfg and --opt=val sanitization to succeed, got: %v", err)
+		t.Fatalf("expected primaryFS:fs/cfg, resource sizing flags, and --opt=val sanitization to succeed, got: %v", err)
 	}
-	if !reflect.DeepEqual(validArgs, []string{"generic/001"}) {
-		t.Fatalf("unexpected validArgs after stripping --opt=value flags: %v", validArgs)
+	if !reflect.DeepEqual(validArgs, []string{"-n4", "-r8g", "--machtype=n2-standard-4", "generic/001"}) {
+		t.Fatalf("unexpected validArgs after stripping invalid flags and preserving sizing flags: %v", validArgs)
 	}
 	if !reflect.DeepEqual(configs, map[string][]string{"ext4:overlay": {"small"}}) {
 		t.Fatalf("unexpected overlay configs: %v", configs)
+	}
+
+	// Verify separate-argument sizing flags (-n, -r, --machtype) are preserved.
+	for cmdline, wantArgs := range map[string][]string{
+		"ltm -n 4 -r 16G -c ext4/4k generic/001":                          {"-n", "4", "-r", "16G", "generic/001"},
+		"ltm --machtype e2-highmem-4 -c ext4/4k generic/001":              {"--machtype", "e2-highmem-4", "generic/001"},
+		"ltm --machtype custom-4-8192 -r 8192m -n 4 -c ext4/4k smoke":     {"-g", "quick", "--machtype", "custom-4-8192", "-r", "8192m", "-n", "4"},
+		"ltm --note -n --no-vm-timeout --nfssrv filestore -c ext4/4k -g quick": {"--note", "-n", "--no-vm-timeout", "--nfssrv", "filestore", "-g", "quick"},
+	} {
+		gotArgs, _, err := Cmd(cmdline)
+		if err != nil {
+			t.Errorf("Cmd(%q) returned unexpected error: %v", cmdline, err)
+		}
+		if !reflect.DeepEqual(gotArgs, wantArgs) {
+			t.Errorf("Cmd(%q) validArgs = %v, want %v", cmdline, gotArgs, wantArgs)
+		}
+		if err := ValidateCmdLine(cmdline); err != nil {
+			t.Errorf("ValidateCmdLine(%q) returned unexpected error: %v", cmdline, err)
+		}
 	}
 
 	// Aliases and file systems without an alias function.
@@ -276,6 +295,22 @@ func TestCmdOfflineValidationAndSanitization(t *testing.T) {
 		"ltm -c -bad",
 		"ltm -c ext4/-bad",
 		"ltm -c ext4/4k,,xfs/4k",
+		"ltm -c ext4/4k -n",
+		"ltm -c ext4/4k -n 0",
+		"ltm -c ext4/4k -n -2",
+		"ltm -c ext4/4k -n=4",
+		"ltm -c ext4/4k -nabc",
+		"ltm -c ext4/4k -r",
+		"ltm -c ext4/4k -r 0g",
+		"ltm -c ext4/4k -r -8g",
+		"ltm -c ext4/4k -r=8g",
+		"ltm -c ext4/4k -r 8tb",
+		"ltm -c ext4/4k --machtype",
+		"ltm -c ext4/4k --machtype=",
+		"ltm -c ext4/4k --machtype -evil",
+		"ltm -c ext4/4k --machtype E2-STANDARD-2",
+		"ltm -c ext4/4k --machtype e2--standard-2",
+		"ltm -c ext4/4k --machtype ../etc/passwd",
 	}
 	for _, bad := range badCmds {
 		if _, _, err := Cmd(bad); err == nil {

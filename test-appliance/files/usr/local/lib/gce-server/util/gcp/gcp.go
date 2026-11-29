@@ -13,10 +13,8 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strconv"
+	"sort"
 	"strings"
-
-	"thunk.org/gce-server/util/mymath"
 
 	"cloud.google.com/go/storage"
 	"golang.org/x/net/context"
@@ -32,14 +30,6 @@ type Service struct {
 	cancel  context.CancelFunc
 	service *compute.Service
 	bucket  *storage.BucketHandle
-}
-
-// Quota holds the quota limits for a zone.
-type Quota struct {
-	Zone     string
-	cpuLimit int
-	ipLimit  int
-	ssdLimit int
 }
 
 // NewService launches a new GCP service client.
@@ -120,82 +110,273 @@ func (gce *Service) getZoneInfo(projID string, zone string) (*compute.Zone, erro
 	return gce.service.Zones.Get(projID, zone).Context(gce.ctx).Do()
 }
 
-// GetRegionQuota picks the first available zone in a region and returns the
-// quota limits on it.
-// Every shard needs 2 vCPUs and SSD space of GCE_MIN_SCR_SIZE.
-// SSD space is no less than 50 GB.
-func (gce *Service) GetRegionQuota(projID string, region string) (*Quota, error) {
+func (gce *Service) getAllZonesInfo(projID string) ([]*compute.Zone, error) {
+	allZones := []*compute.Zone{}
+	req := gce.service.Zones.List(projID)
+	err := req.Pages(gce.ctx, func(page *compute.ZoneList) error {
+		allZones = append(allZones, page.Items...)
+		return nil
+	})
+	return allZones, err
+}
+
+// GetRegionQuota returns raw remaining regional quotas and all UP zones for a
+// single GCE region.
+func (gce *Service) GetRegionQuota(projID string, region string) (*RegionQuota, error) {
 	regionInfo, err := gce.getRegionInfo(projID, region)
 	if err != nil {
 		return nil, err
 	}
-	var pickedZone string
-	for _, zone := range regionInfo.Zones {
-		slice := strings.Split(zone, "/")
-		zone := slice[len(slice)-1]
-		zoneInfo, err := gce.getZoneInfo(projID, zone)
+	var upZones []string
+	for _, zoneURL := range regionInfo.Zones {
+		zoneName := lastURLSegment(zoneURL)
+		zoneInfo, err := gce.getZoneInfo(projID, zoneName)
 		if err != nil {
 			return nil, err
 		}
 		if zoneInfo.Status == "UP" {
-			pickedZone = zoneInfo.Name
-			break
+			upZones = append(upZones, zoneInfo.Name)
 		}
 	}
-	if pickedZone == "" {
+	if len(upZones) == 0 {
 		return nil, fmt.Errorf("GCE region %s has no available zones", region)
 	}
-	var cpuNum, ipNum, ssdNum int
+	return RegionQuotaFromCompute(regionInfo, upZones), nil
+}
 
-	for _, quota := range regionInfo.Quotas {
-		switch quota.Metric {
-		case "CPUS":
-			cpuNum = int(quota.Limit - quota.Usage)
-		case "IN_USE_ADDRESSES":
-			ipNum = int(quota.Limit - quota.Usage)
-		case "SSD_TOTAL_GB":
-			ssdNum = int(quota.Limit - quota.Usage)
-		}
-	}
-	size, err := GceConfig().Get("GCE_MIN_SCR_SIZE")
+// GetAllRegionsQuota returns raw remaining quotas and UP zones for every
+// available region in the project using two bulk list calls (Regions.List and
+// Zones.List).
+func (gce *Service) GetAllRegionsQuota(projID string) ([]*RegionQuota, error) {
+	allRegions, err := gce.getAllRegionsInfo(projID)
 	if err != nil {
 		return nil, err
 	}
-	ssdMin, err := strconv.Atoi(size)
+	allZones, err := gce.getAllZonesInfo(projID)
 	if err != nil {
-		ssdMin = 0
+		return nil, err
 	}
-	ssdLimit := ssdNum / mymath.MaxInt(50, ssdMin)
 
-	return &Quota{
-		Zone:     pickedZone,
-		cpuLimit: cpuNum / 2,
-		ipLimit:  ipNum,
-		ssdLimit: ssdLimit,
-	}, nil
-}
-
-// GetAllRegionsQuota returns quota limits for every available region.
-func (gce *Service) GetAllRegionsQuota(projID string) ([]*Quota, error) {
-	allRegions, err := gce.getAllRegionsInfo(projID)
-	if err != nil {
-		return []*Quota{}, err
-	}
-	quotas := []*Quota{}
-	for _, region := range allRegions {
-		if region.Status == "UP" {
-			quota, err := gce.GetRegionQuota(projID, region.Name)
-			if quota != nil && err == nil {
-				quotas = append(quotas, quota)
-			}
+	upZonesByRegion := make(map[string][]string)
+	for _, z := range allZones {
+		if z == nil || z.Status != "UP" {
+			continue
 		}
+		reg := lastURLSegment(z.Region)
+		if reg == "" {
+			continue
+		}
+		upZonesByRegion[reg] = append(upZonesByRegion[reg], z.Name)
 	}
+
+	quotas := make([]*RegionQuota, 0, len(allRegions))
+	for _, region := range allRegions {
+		if region == nil || region.Status != "UP" {
+			continue
+		}
+		zones := upZonesByRegion[region.Name]
+		if len(zones) == 0 {
+			continue
+		}
+		quotas = append(quotas, RegionQuotaFromCompute(region, zones))
+	}
+	sort.Slice(quotas, func(i, j int) bool {
+		return quotas[i].Region < quotas[j].Region
+	})
 	return quotas, nil
 }
 
-// GetMaxShard return the max possible number of shards according to the quota limits
-func (quota *Quota) GetMaxShard() (int, error) {
-	return mymath.MinIntSlice([]int{quota.cpuLimit, quota.ipLimit, quota.ssdLimit})
+// GetProjectQuotas returns project-level global quotas (such as
+// CPUS_ALL_REGIONS).
+func (gce *Service) GetProjectQuotas(projID string) (map[string]MetricQuota, error) {
+	proj, err := gce.service.Projects.Get(projID).Context(gce.ctx).Do()
+	if err != nil {
+		return nil, err
+	}
+	return QuotasFromCompute(proj.Quotas), nil
+}
+
+// GetMachineTypes returns CPU, memory, and per-zone availability for each
+// requested GCE machine type (predefined or custom) across the entire project.
+func (gce *Service) GetMachineTypes(projID string, names []string) (map[string]*MachineTypeInfo, error) {
+	result := make(map[string]*MachineTypeInfo)
+	seen := make(map[string]bool)
+	var stdNames []string
+	type customSpec struct {
+		name   string
+		family string
+		cpus   int
+		memMB  int
+	}
+	var customs []customSpec
+
+	for _, name := range names {
+		if name == "" || seen[name] {
+			continue
+		}
+		if !isSafeMachineTypeName(name) {
+			return nil, fmt.Errorf("invalid GCE machine type name %q", name)
+		}
+		seen[name] = true
+		if fam, cpus, memMB, ok := ParseCustomMachineType(name); ok {
+			customs = append(customs, customSpec{name: name, family: fam, cpus: cpus, memMB: memMB})
+		} else {
+			stdNames = append(stdNames, name)
+		}
+	}
+
+	if len(stdNames) > 0 {
+		sort.Strings(stdNames)
+		req := gce.service.MachineTypes.AggregatedList(projID).Filter(buildExactNameFilter(stdNames))
+		err := req.Pages(gce.ctx, func(page *compute.MachineTypeAggregatedList) error {
+			for scope, scoped := range page.Items {
+				scopeZone := strings.TrimPrefix(scope, "zones/")
+				for _, mt := range scoped.MachineTypes {
+					if isMachineTypeUnavailable(mt) {
+						continue
+					}
+					zone := mt.Zone
+					if zone == "" {
+						zone = scopeZone
+					}
+					info, exists := result[mt.Name]
+					if !exists {
+						info = &MachineTypeInfo{
+							Name:     mt.Name,
+							Family:   MachineTypeFamily(mt.Name),
+							CPUs:     int(mt.GuestCpus),
+							MemoryMB: int(mt.MemoryMb),
+							Zones:    make(map[string]bool),
+						}
+						result[mt.Name] = info
+					}
+					if zone != "" {
+						info.Zones[zone] = true
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(customs) > 0 {
+		famZones := make(map[string]map[string]bool)
+		for _, cs := range customs {
+			if _, ok := famZones[cs.family]; ok {
+				continue
+			}
+			zones := make(map[string]bool)
+			filter := fmt.Sprintf(`name eq "%s-standard-.*"`, strings.ToLower(cs.family))
+			req := gce.service.MachineTypes.AggregatedList(projID).Filter(filter)
+			err := req.Pages(gce.ctx, func(page *compute.MachineTypeAggregatedList) error {
+				for scope, scoped := range page.Items {
+					scopeZone := strings.TrimPrefix(scope, "zones/")
+					for _, mt := range scoped.MachineTypes {
+						if isMachineTypeUnavailable(mt) {
+							continue
+						}
+						zone := mt.Zone
+						if zone == "" {
+							zone = scopeZone
+						}
+						if zone != "" {
+							zones[zone] = true
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			famZones[cs.family] = zones
+		}
+		for _, cs := range customs {
+			zonesCopy := make(map[string]bool, len(famZones[cs.family]))
+			for z := range famZones[cs.family] {
+				zonesCopy[z] = true
+			}
+			if len(zonesCopy) > 0 {
+				result[cs.name] = &MachineTypeInfo{
+					Name:     cs.name,
+					Family:   cs.family,
+					CPUs:     cs.cpus,
+					MemoryMB: cs.memMB,
+					Zones:    zonesCopy,
+				}
+			}
+		}
+	}
+
+	return result, nil
+}
+
+// GetMachineTypesInZone returns CPU, memory, and availability information for
+// each requested machine type within a single GCE zone.
+func (gce *Service) GetMachineTypesInZone(projID string, zone string, names []string) (map[string]*MachineTypeInfo, error) {
+	result := make(map[string]*MachineTypeInfo)
+	seen := make(map[string]bool)
+	famAvail := make(map[string]bool)
+
+	for _, name := range names {
+		if name == "" || seen[name] {
+			continue
+		}
+		if !isSafeMachineTypeName(name) {
+			return nil, fmt.Errorf("invalid GCE machine type name %q", name)
+		}
+		seen[name] = true
+		if fam, cpus, memMB, ok := ParseCustomMachineType(name); ok {
+			avail, checked := famAvail[fam]
+			if !checked {
+				filter := fmt.Sprintf(`name eq "%s-standard-.*"`, strings.ToLower(fam))
+				list, err := gce.service.MachineTypes.List(projID, zone).Filter(filter).Context(gce.ctx).Do()
+				if err != nil {
+					return nil, err
+				}
+				for _, mt := range list.Items {
+					if !isMachineTypeUnavailable(mt) {
+						avail = true
+						break
+					}
+				}
+				famAvail[fam] = avail
+			}
+			if avail {
+				result[name] = &MachineTypeInfo{
+					Name:     name,
+					Family:   fam,
+					CPUs:     cpus,
+					MemoryMB: memMB,
+					Zones:    map[string]bool{zone: true},
+				}
+			}
+			continue
+		}
+
+		mt, err := gce.service.MachineTypes.Get(projID, zone, name).Context(gce.ctx).Do()
+		if err != nil {
+			if NotFound(err) {
+				continue
+			}
+			return nil, err
+		}
+		if isMachineTypeUnavailable(mt) {
+			continue
+		}
+		result[name] = &MachineTypeInfo{
+			Name:     mt.Name,
+			Family:   MachineTypeFamily(mt.Name),
+			CPUs:     int(mt.GuestCpus),
+			MemoryMB: int(mt.MemoryMb),
+			Zones:    map[string]bool{zone: true},
+		}
+	}
+
+	return result, nil
 }
 
 // getFiles returns an iterator for all files with a matching path prefix on GS.

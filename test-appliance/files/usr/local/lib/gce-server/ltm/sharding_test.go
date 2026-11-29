@@ -1,0 +1,699 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"thunk.org/gce-server/util/gcp"
+	"thunk.org/gce-server/util/logging"
+)
+
+func TestParseDiskSpec(t *testing.T) {
+	cases := []struct {
+		spec       string
+		defScratch int
+		wantSSD    int
+		wantDisk   int
+	}{
+		{"", 100, 100, 0},
+		{"", 150, 150, 0},
+		{"ssd/200", 100, 200, 0},
+		{"pd-ssd/150GB", 100, 150, 0},
+		{"regional/ssd/200", 100, 400, 0},
+		{"regional/pd-extreme/1TB", 100, 2048, 0},
+		{"zonal/ssd/80", 100, 80, 0},
+		{"pd-standard/200", 100, 0, 200},
+		{"balanced/150", 100, 0, 150},
+		{"regional/balanced/100", 100, 0, 200},
+		{"standard", 100, 0, 100},
+		{"regional/ssd", 100, 200, 0},
+		{"ssd/notanumber", 100, 100, 0},
+	}
+	for _, tc := range cases {
+		gotSSD, gotDisk := parseDiskSpec(tc.spec, tc.defScratch)
+		if gotSSD != tc.wantSSD || gotDisk != tc.wantDisk {
+			t.Errorf("parseDiskSpec(%q, %d) = (%d, %d), want (%d, %d)",
+				tc.spec, tc.defScratch, gotSSD, gotDisk, tc.wantSSD, tc.wantDisk)
+		}
+	}
+}
+
+func TestParseNoActionOutput(t *testing.T) {
+	t.Run("StandardVM", func(t *testing.T) {
+		out := `Using kernel gs://bkt/bzImage
+Launching xfstests-ltm-probe using e2-standard-2...
+Would execute:
+	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-standard-2 --network default --scopes https://www.googleapis.com/auth/cloud-platform --metadata ^ ^fstestcfg=ext4/4k fstestset=-g,quick fstestopt=aex gs_bucket=bkt --tags http-server,https-server --image-project xfstests-cloud --image-family xfstests-amd64
+`
+		req, err := parseNoActionOutput(out, 100)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := ResourceReq{
+			MachineType: "e2-standard-2",
+			CPUFamily:   "E2",
+			SSDGB:       100,
+			DiskGB:      defaultBootDiskGB,
+		}
+		if req != want {
+			t.Fatalf("got %+v, want %+v", req, want)
+		}
+	})
+
+	t.Run("DAXLocalSSDSpotAndRegionalDiskSpec", func(t *testing.T) {
+		out := `Would execute:
+	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type n1-highmem-4 --network default --local-ssd interface=NVME --provisioning-model=SPOT --metadata ^ ^fstestcfg=ext4/dax kopt=memmap=4G!9G:memmap=9G!14G disk_spec=regional/ssd/200 --tags http-server
+`
+		req, err := parseNoActionOutput(out, 100)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := ResourceReq{
+			MachineType: "n1-highmem-4",
+			CPUFamily:   "N1",
+			SSDGB:       0, // local SSD replaces pd-ssd scratch disk
+			DiskGB:      defaultBootDiskGB,
+			LocalSSDGB:  localSSDPartitionGB,
+			Spot:        true,
+			Pmem:        true,
+		}
+		if req != want {
+			t.Fatalf("got %+v, want %+v", req, want)
+		}
+	})
+
+	t.Run("RegionalSSDDiskSpecAndFilestore", func(t *testing.T) {
+		out := `Would execute:
+	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-standard-2 --network default --metadata ^ ^fstestcfg=nfs/filestore nfssrv=filestore disk_spec=regional/ssd/200 --tags http-server
+`
+		req, err := parseNoActionOutput(out, 100)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if req.SSDGB != 400 || req.DiskGB != defaultBootDiskGB || !req.Filestore {
+			t.Fatalf("unexpected req: %+v", req)
+		}
+	})
+
+	t.Run("StandardDiskSpecAndPTS", func(t *testing.T) {
+		outStd := `Would execute:
+	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type n2-standard-4 --network default --metadata ^ ^fstestcfg=ext4/4k disk_spec=pd-standard/250 --tags http-server
+`
+		reqStd, err := parseNoActionOutput(outStd, 100)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if reqStd.SSDGB != 0 || reqStd.DiskGB != defaultBootDiskGB+250 || reqStd.CPUFamily != "N2" {
+			t.Fatalf("unexpected pd-standard req: %+v", reqStd)
+		}
+
+		outPTS := `Would execute:
+	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type n1-standard-16 --network default --metadata ^ ^cmd=pts pts_size=512 --tags http-server
+`
+		reqPTS, err := parseNoActionOutput(outPTS, 100)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if reqPTS.SSDGB != 512 || reqPTS.MachineType != "n1-standard-16" {
+			t.Fatalf("unexpected pts req: %+v", reqPTS)
+		}
+	})
+
+	t.Run("Errors", func(t *testing.T) {
+		if _, err := parseNoActionOutput("Could not find a machine\n", 100); err == nil {
+			t.Fatal("expected error when gcloud instances create line is missing")
+		}
+		if _, err := parseNoActionOutput("gcloud compute instances create foo --zone us-central1-a\n", 100); err == nil {
+			t.Fatal("expected error when --machine-type is missing")
+		}
+	})
+}
+
+func TestRealGceXfstestsNoActionProbe(t *testing.T) {
+	// Locate repo root from test-appliance/files/usr/local/lib/gce-server/ltm
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", "..", "..", "..", "..", "..", ".."))
+	gceScript := filepath.Join(repoRoot, "run-fstests", "gce-xfstests")
+	if _, err := os.Stat(gceScript); err != nil {
+		t.Fatalf("expected run-fstests/gce-xfstests at %s: %v", gceScript, err)
+	}
+
+	fakeHome := t.TempDir()
+	cfgDir := filepath.Join(fakeHome, ".config")
+	cacheDir := filepath.Join(fakeHome, ".cache", "gce-xfstests")
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default GCE_ZONE is us-east1-b, which deliberately has NO t2a machines,
+	// verifying that region-sharding probes ("--gce-zone any") still resolve
+	// arm64 machine types while local-zone probes catch the absence in us-east1-b.
+	gceCfg := strings.Join([]string{
+		"GS_BUCKET=test-bucket",
+		"GCE_PROJECT=test-proj",
+		"GCE_ZONE=us-east1-b",
+		"GCE_MIN_SCR_SIZE=100",
+		"SKIP_GS_CONFIG_UPDATE=yes",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "gce-xfstests"), []byte(gceCfg), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cached machtype_file matching `gcloud compute machine-types list` format:
+	// <name> <zone> <cpus> <memoryMB>
+	machTypes := strings.Join([]string{
+		"e2-standard-2 us-east1-b 2 8192",
+		"e2-standard-4 us-east1-b 4 16384",
+		"e2-highmem-4 us-east1-b 4 32768",
+		"n1-standard-2 us-east1-b 2 7680",
+		"n1-highmem-4 us-east1-b 4 26624",
+		"n2-standard-4 us-east1-b 4 16384",
+		"e2-standard-2 us-central1-a 2 8192",
+		"e2-highmem-4 us-central1-a 4 32768",
+		"t2a-standard-2 us-central1-a 2 8192",
+		"t2a-standard-4 us-central1-a 4 16384",
+		"t2a-standard-8 us-central1-a 8 32768",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(cacheDir, "machtype_file"), []byte(machTypes), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := gceXfstestsPath
+	origEnv := gceXfstestsEnv
+	gceXfstestsPath = gceScript
+	gceXfstestsEnv = map[string]string{
+		"HOME":            fakeHome,
+		"GCE_XFSTESTS_DIR": filepath.Join(repoRoot, "run-fstests"),
+	}
+	t.Cleanup(func() {
+		gceXfstestsPath = origPath
+		gceXfstestsEnv = origEnv
+	})
+
+	probe := func(arch string, validArgs []string, cfg string, zone string) (ResourceReq, error) {
+		s := &ShardScheduler{
+			gsBucket:     "test-bucket",
+			bucketSubdir: "results",
+			gsKernel:     "gs://test-bucket/bzImage",
+			arch:         arch,
+			validArgs:    validArgs,
+		}
+		args := buildProbeArgs(s, cfg, zone)
+		return probeConfigWithNoAction(args, 100)
+	}
+
+	// 1. Default amd64 normal vs DAX.
+	req4k, err := probe("amd64", []string{"-g", "quick"}, "ext4/4k", "any")
+	if err != nil {
+		t.Fatalf("probe ext4/4k failed: %v", err)
+	}
+	if req4k.MachineType != "e2-standard-2" || req4k.Pmem || req4k.SSDGB != 100 {
+		t.Fatalf("ext4/4k req = %+v, want e2-standard-2, Pmem=false, SSDGB=100", req4k)
+	}
+
+	reqDAX, err := probe("amd64", []string{"-g", "quick"}, "ext4/dax", "any")
+	if err != nil {
+		t.Fatalf("probe ext4/dax failed: %v", err)
+	}
+	if reqDAX.MachineType != "e2-highmem-4" || !reqDAX.Pmem || reqDAX.SSDGB != 100 {
+		t.Fatalf("ext4/dax req = %+v, want e2-highmem-4, Pmem=true, SSDGB=100", reqDAX)
+	}
+
+	// 2. arm64 with --gce-zone any succeeds even when default GCE_ZONE (us-east1-b) has no t2a.
+	reqArm, err := probe("arm64", []string{"-g", "quick"}, "ext4/4k", "any")
+	if err != nil {
+		t.Fatalf("probe arm64 ext4/4k with zone=any failed: %v", err)
+	}
+	if reqArm.MachineType != "t2a-standard-2" || reqArm.CPUFamily != "T2A" {
+		t.Fatalf("arm64 ext4/4k req = %+v, want t2a-standard-2", reqArm)
+	}
+
+	reqArmDAX, err := probe("arm64", []string{"-g", "quick"}, "ext4/dax", "any")
+	if err != nil {
+		t.Fatalf("probe arm64 ext4/dax with zone=any failed: %v", err)
+	}
+	if reqArmDAX.MachineType != "t2a-standard-8" || !reqArmDAX.Pmem {
+		t.Fatalf("arm64 ext4/dax req = %+v, want t2a-standard-8, Pmem=true", reqArmDAX)
+	}
+
+	// Local probe on us-east1-b for arm64 must fail cleanly because us-east1-b lacks t2a.
+	if _, err := probe("arm64", []string{"-g", "quick"}, "ext4/4k", "us-east1-b"); err == nil {
+		t.Fatal("expected arm64 local probe in us-east1-b to fail")
+	}
+
+	// 3. --local-ssd excludes e2-* and picks n1-* with 375 GB local SSD and 0 pd-ssd.
+	reqLSSD, err := probe("amd64", []string{"--local-ssd", "-g", "quick"}, "ext4/4k", "any")
+	if err != nil {
+		t.Fatalf("probe --local-ssd ext4/4k failed: %v", err)
+	}
+	if reqLSSD.MachineType != "n1-standard-2" || reqLSSD.LocalSSDGB != 375 || reqLSSD.SSDGB != 0 {
+		t.Fatalf("local-ssd ext4/4k req = %+v, want n1-standard-2, LocalSSDGB=375, SSDGB=0", reqLSSD)
+	}
+
+	reqLSSDDAX, err := probe("amd64", []string{"--local-ssd", "-g", "quick"}, "ext4/dax", "any")
+	if err != nil {
+		t.Fatalf("probe --local-ssd ext4/dax failed: %v", err)
+	}
+	if reqLSSDDAX.MachineType != "n1-highmem-4" || reqLSSDDAX.LocalSSDGB != 375 || !reqLSSDDAX.Pmem {
+		t.Fatalf("local-ssd ext4/dax req = %+v, want n1-highmem-4, LocalSSDGB=375, Pmem=true", reqLSSDDAX)
+	}
+
+	// 4. User sizing flags (-n, -r, --machtype) are honored by gce-xfstests --no-action.
+	reqSized, err := probe("amd64", []string{"-n", "4", "-r", "16g", "-g", "quick"}, "ext4/4k", "any")
+	if err != nil {
+		t.Fatalf("probe -n 4 -r 16g failed: %v", err)
+	}
+	if reqSized.MachineType != "e2-standard-4" {
+		t.Fatalf("-n 4 -r 16g req = %+v, want e2-standard-4", reqSized)
+	}
+
+	reqMT, err := probe("amd64", []string{"--machtype", "n2-standard-4", "-n", "4", "-r", "8g", "-g", "quick"}, "ext4/4k", "any")
+	if err != nil {
+		t.Fatalf("probe --machtype n2-standard-4 failed: %v", err)
+	}
+	if reqMT.MachineType != "n2-standard-4" || reqMT.CPUFamily != "N2" || reqMT.Pmem {
+		t.Fatalf("--machtype n2-standard-4 req = %+v", reqMT)
+	}
+
+	// 5. --gce-disk-spec and --spot.
+	reqSpotDisk, err := probe("amd64", []string{"--spot", "--gce-disk-spec", "regional/ssd/200", "-g", "quick"}, "ext4/4k", "any")
+	if err != nil {
+		t.Fatalf("probe --spot regional/ssd/200 failed: %v", err)
+	}
+	if !reqSpotDisk.Spot || reqSpotDisk.SSDGB != 400 {
+		t.Fatalf("--spot regional/ssd/200 req = %+v, want Spot=true, SSDGB=400", reqSpotDisk)
+	}
+
+	reqStdDisk, err := probe("amd64", []string{"--gce-disk-spec", "pd-standard/200", "-g", "quick"}, "ext4/4k", "any")
+	if err != nil {
+		t.Fatalf("probe pd-standard/200 failed: %v", err)
+	}
+	if reqStdDisk.SSDGB != 0 || reqStdDisk.DiskGB != defaultBootDiskGB+200 {
+		t.Fatalf("pd-standard/200 req = %+v, want SSDGB=0, DiskGB=%d", reqStdDisk, defaultBootDiskGB+200)
+	}
+}
+
+func makeRegionQuota(region string, zones []string, metrics map[string]int) *gcp.RegionQuota {
+	m := make(map[string]gcp.MetricQuota, len(metrics))
+	for k, v := range metrics {
+		m[k] = gcp.MetricQuota{Limit: v, Remaining: v}
+	}
+	return &gcp.RegionQuota{
+		Region:  region,
+		Zones:   zones,
+		Metrics: m,
+	}
+}
+
+func e2Std2Req() ResourceReq {
+	return ResourceReq{
+		MachineType: "e2-standard-2",
+		CPUFamily:   "E2",
+		CPUs:        2,
+		MemoryMB:    8192,
+		SSDGB:       100,
+		DiskGB:      10,
+	}
+}
+
+func e2Highmem4DAXReq() ResourceReq {
+	return ResourceReq{
+		MachineType: "e2-highmem-4",
+		CPUFamily:   "E2",
+		CPUs:        4,
+		MemoryMB:    32768,
+		SSDGB:       100,
+		DiskGB:      10,
+		Pmem:        true,
+	}
+}
+
+func TestPlanShardsHeterogeneousDAXAndFFD(t *testing.T) {
+	// Fragmentation trap: 2 DAX (4 vCPUs each) + 1 normal (2 vCPUs) across
+	// regions [4, 4, 2]. Full FFD places both 4-vCPU DAX shards into the two
+	// 4-vCPU regions and the 2-vCPU normal shard into the 2-vCPU region.
+	regions := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"CPUS": 4, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+		makeRegionQuota("us-east1", []string{"us-east1-b"}, map[string]int{
+			"CPUS": 4, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+		makeRegionQuota("us-west1", []string{"us-west1-a"}, map[string]int{
+			"CPUS": 2, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	allZones := map[string]bool{"us-central1-a": true, "us-east1-b": true, "us-west1-a": true}
+	avail := map[string]map[string]bool{
+		"e2-standard-2": allZones,
+		"e2-highmem-4":  allZones,
+	}
+	specs := []ConfigSpec{
+		{Config: "ext4/4k", Req: e2Std2Req()},
+		{Config: "ext4/dax", Req: e2Highmem4DAXReq()},
+		{Config: "xfs/dax", Req: e2Highmem4DAXReq()},
+	}
+
+	plans, err := planShards(specs, regions, nil, avail, "us", nil, 0, nil)
+	if err != nil {
+		t.Fatalf("planShards failed: %v", err)
+	}
+	if len(plans) != 3 {
+		t.Fatalf("expected 3 separate shards, got %d: %+v", len(plans), plans)
+	}
+	if plans[0].Configs[0] != "ext4/dax" || plans[0].Zone != "us-central1-a" {
+		t.Errorf("plan[0] = %+v, want ext4/dax in us-central1-a", plans[0])
+	}
+	if plans[1].Configs[0] != "xfs/dax" || plans[1].Zone != "us-east1-b" {
+		t.Errorf("plan[1] = %+v, want xfs/dax in us-east1-b", plans[1])
+	}
+	if plans[2].Configs[0] != "ext4/4k" || plans[2].Zone != "us-west1-a" {
+		t.Errorf("plan[2] = %+v, want ext4/4k in us-west1-a", plans[2])
+	}
+
+	// Regression for DAX under-counting: 2 DAX configs (4 vCPUs each) in a
+	// region with only 6 CPUs must merge into 1 shard (4 vCPUs), not launch 2.
+	smallRegion := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"CPUS": 6, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	daxOnly := []ConfigSpec{
+		{Config: "ext4/dax", Req: e2Highmem4DAXReq()},
+		{Config: "xfs/dax", Req: e2Highmem4DAXReq()},
+	}
+	plans2, err := planShards(daxOnly, smallRegion, nil, avail, "us", nil, 0, nil)
+	if err != nil {
+		t.Fatalf("planShards DAX merge failed: %v", err)
+	}
+	if len(plans2) != 1 || !reflect.DeepEqual(plans2[0].Configs, []string{"ext4/dax", "xfs/dax"}) {
+		t.Fatalf("expected 1 merged DAX shard, got %+v", plans2)
+	}
+}
+
+func TestPlanShardsTightQuotaMergesOnlySameRequirement(t *testing.T) {
+	// 8 CPUs total: 2 DAX (4 vCPUs each) + 4 normal (2 vCPUs each).
+	// Naive FFD would spend all 8 CPUs on the 2 DAX shards and starve normal.
+	// Two-phase FFD guarantees 1 DAX shard (4 CPUs, 2 configs) + 2 normal shards
+	// (2+2 CPUs, 2 configs each), never mixing DAX with normal.
+	regions := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a", "us-central1-b"}, map[string]int{
+			"CPUS": 8, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	avail := map[string]map[string]bool{
+		"e2-standard-2": {"us-central1-a": true, "us-central1-b": true},
+		"e2-highmem-4":  {"us-central1-a": true, "us-central1-b": true},
+	}
+	specs := []ConfigSpec{
+		{Config: "ext4/4k", Req: e2Std2Req()},
+		{Config: "ext4/1k", Req: e2Std2Req()},
+		{Config: "ext4/ext3", Req: e2Std2Req()},
+		{Config: "ext4/nojournal", Req: e2Std2Req()},
+		{Config: "ext4/dax", Req: e2Highmem4DAXReq()},
+		{Config: "xfs/dax", Req: e2Highmem4DAXReq()},
+	}
+
+	plans, err := planShards(specs, regions, nil, avail, "us", nil, 0, nil)
+	if err != nil {
+		t.Fatalf("planShards failed: %v", err)
+	}
+	if len(plans) != 3 {
+		t.Fatalf("expected 3 shards (1 DAX + 2 normal), got %d: %+v", len(plans), plans)
+	}
+	if !plans[0].Req.Pmem || !reflect.DeepEqual(plans[0].Configs, []string{"ext4/dax", "xfs/dax"}) {
+		t.Errorf("plan[0] should be merged DAX shard, got %+v", plans[0])
+	}
+	if plans[1].Req.Pmem || plans[2].Req.Pmem {
+		t.Errorf("normal shards must not have Pmem=true: %+v", plans[1:])
+	}
+	gotNormal := append(append([]string(nil), plans[1].Configs...), plans[2].Configs...)
+	if len(plans[1].Configs) != 2 || len(plans[2].Configs) != 2 || len(gotNormal) != 4 {
+		t.Errorf("expected normal configs split 2+2 across 2 shards, got %v and %v", plans[1].Configs, plans[2].Configs)
+	}
+	// Verify multi-zone spreading within us-central1.
+	if plans[1].Zone == plans[2].Zone {
+		t.Errorf("expected normal shards in us-central1 to spread across zones, both got %s", plans[1].Zone)
+	}
+
+	// Same machine type (e2-highmem-4) but Pmem=false vs Pmem=true must NOT merge!
+	nonPmem4 := e2Highmem4DAXReq()
+	nonPmem4.Pmem = false
+	mixedPmem := []ConfigSpec{
+		{Config: "ext4/4k", Req: nonPmem4},
+		{Config: "ext4/dax", Req: e2Highmem4DAXReq()},
+	}
+	only4CPU := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"CPUS": 4, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	if _, err := planShards(mixedPmem, only4CPU, nil, avail, "us", nil, 0, nil); err == nil {
+		t.Fatal("expected error when 4 CPUs cannot host both pmem and non-pmem shards without merging across requirements")
+	}
+}
+
+func TestPlanShardsPerFamilyQuotasArm64ZoneFilterAndGlobalCap(t *testing.T) {
+	t2a2 := ResourceReq{
+		MachineType: "t2a-standard-2",
+		CPUFamily:   "T2A",
+		CPUs:        2,
+		MemoryMB:    8192,
+		SSDGB:       100,
+		DiskGB:      10,
+	}
+	t2a8 := ResourceReq{
+		MachineType: "t2a-standard-8",
+		CPUFamily:   "T2A",
+		CPUs:        8,
+		MemoryMB:    32768,
+		SSDGB:       100,
+		DiskGB:      10,
+		Pmem:        true,
+	}
+
+	regions := []*gcp.RegionQuota{
+		// us-east1 has huge CPUS quota but NO t2a zones.
+		makeRegionQuota("us-east1", []string{"us-east1-b", "us-east1-c"}, map[string]int{
+			"CPUS": 100, "IN_USE_ADDRESSES": 20, "SSD_TOTAL_GB": 2000,
+		}),
+		// us-central1 has T2A_CPUS=10 and t2a only in -a and -b (NOT -c).
+		makeRegionQuota("us-central1", []string{"us-central1-a", "us-central1-b", "us-central1-c"}, map[string]int{
+			"CPUS": 100, "T2A_CPUS": 10, "IN_USE_ADDRESSES": 20, "SSD_TOTAL_GB": 2000,
+		}),
+		// europe-west4 is cross-continent overflow with T2A_CPUS=16.
+		makeRegionQuota("europe-west4", []string{"europe-west4-a", "europe-west4-b"}, map[string]int{
+			"CPUS": 100, "T2A_CPUS": 16, "IN_USE_ADDRESSES": 20, "SSD_TOTAL_GB": 2000,
+		}),
+		// asia-southeast1 has t2a zones, but T2A_CPUS limit is 0.
+		makeRegionQuota("asia-southeast1", []string{"asia-southeast1-b"}, map[string]int{
+			"CPUS": 100, "T2A_CPUS": 0, "IN_USE_ADDRESSES": 20, "SSD_TOTAL_GB": 2000,
+		}),
+	}
+	t2aZones := map[string]bool{
+		"us-central1-a":     true,
+		"us-central1-b":     true,
+		"europe-west4-a":    true,
+		"europe-west4-b":    true,
+		"asia-southeast1-b": true,
+	}
+	avail := map[string]map[string]bool{
+		"t2a-standard-2": t2aZones,
+		"t2a-standard-8": t2aZones,
+	}
+	specs := []ConfigSpec{
+		{Config: "btrfs/4k", Req: t2a2},
+		{Config: "ext4/4k", Req: t2a2},
+		{Config: "ext4/dax", Req: t2a8},
+	}
+
+	plans, err := planShards(specs, regions, nil, avail, "us", nil, 0, nil)
+	if err != nil {
+		t.Fatalf("arm64 planShards failed: %v", err)
+	}
+	if len(plans) != 3 {
+		t.Fatalf("expected 3 arm64 shards, got %d: %+v", len(plans), plans)
+	}
+	// ext4/dax (8 T2A_CPUS) -> us-central1-a; btrfs/4k (2 T2A_CPUS) -> us-central1-a (first t2a-2 in us-central1);
+	// ext4/4k (2 T2A_CPUS) overflows to europe-west4-a because us-central1 T2A_CPUS is exhausted (8+2=10).
+	if plans[0].Configs[0] != "ext4/dax" || plans[0].Region != "us-central1" {
+		t.Errorf("plan[0] = %+v, want ext4/dax in us-central1", plans[0])
+	}
+	if plans[1].Region != "us-central1" {
+		t.Errorf("plan[1] = %+v, want us-central1", plans[1])
+	}
+	if plans[2].Region != "europe-west4" {
+		t.Errorf("plan[2] = %+v, want overflow to europe-west4", plans[2])
+	}
+	for _, p := range plans {
+		if p.Zone == "us-central1-c" || p.Region == "us-east1" || p.Region == "asia-southeast1" {
+			t.Errorf("shard placed in disallowed/zero-quota zone: %+v", p)
+		}
+	}
+
+	// Global CPUS_ALL_REGIONS cap of 10 forces merging btrfs/4k + ext4/4k even
+	// though europe-west4 has regional T2A_CPUS headroom.
+	globalCap := map[string]gcp.MetricQuota{
+		"CPUS_ALL_REGIONS": {Limit: 10, Remaining: 10},
+	}
+	plansGlobal, err := planShards(specs, regions, globalCap, avail, "us", nil, 0, nil)
+	if err != nil {
+		t.Fatalf("arm64 planShards with CPUS_ALL_REGIONS failed: %v", err)
+	}
+	if len(plansGlobal) != 2 {
+		t.Fatalf("expected 2 shards under CPUS_ALL_REGIONS=10 (8+2), got %d: %+v", len(plansGlobal), plansGlobal)
+	}
+
+	// Spot VMs with dedicated PREEMPTIBLE_CPUS are NOT blocked by CPUS_ALL_REGIONS.
+	spotT2A := t2a2
+	spotT2A.Spot = true
+	spotRegions := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"T2A_CPUS": 0, "PREEMPTIBLE_CPUS": 8, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	spotSpecs := []ConfigSpec{
+		{Config: "btrfs/4k", Req: spotT2A},
+		{Config: "ext4/4k", Req: spotT2A},
+	}
+	zeroGlobal := map[string]gcp.MetricQuota{
+		"CPUS_ALL_REGIONS": {Limit: 10, Remaining: 0},
+	}
+	spotPlans, err := planShards(spotSpecs, spotRegions, zeroGlobal, avail, "us", nil, 0, nil)
+	if err != nil {
+		t.Fatalf("spot planShards with dedicated PREEMPTIBLE_CPUS failed: %v", err)
+	}
+	if len(spotPlans) != 2 {
+		t.Fatalf("expected 2 spot shards, got %d", len(spotPlans))
+	}
+}
+
+func TestPlanShardsAvoidZonesDiskQuotasMaxShardsAndErrors(t *testing.T) {
+	avoid := parseAvoidZones("# comment\n\n  us-central1-a \neurope-west4-a\n")
+	if !avoid["us-central1-a"] || !avoid["europe-west4-a"] || len(avoid) != 2 {
+		t.Fatalf("unexpected parseAvoidZones result: %v", avoid)
+	}
+
+	// Avoid list must apply to BOTH same-continent and cross-continent regions,
+	// without disqualifying other non-avoided zones in the same region.
+	regions := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a", "us-central1-b"}, map[string]int{
+			"E2_CPUS": 2, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+		makeRegionQuota("europe-west4", []string{"europe-west4-a", "europe-west4-b"}, map[string]int{
+			"E2_CPUS": 4, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	avail := map[string]map[string]bool{
+		"e2-standard-2": {
+			"us-central1-a":  true,
+			"us-central1-b":  true,
+			"europe-west4-a": true,
+			"europe-west4-b": true,
+		},
+	}
+	specs := []ConfigSpec{
+		{Config: "ext4/4k", Req: e2Std2Req()},
+		{Config: "ext4/1k", Req: e2Std2Req()},
+	}
+	plans, err := planShards(specs, regions, nil, avail, "us", avoid, 0, nil)
+	if err != nil {
+		t.Fatalf("planShards with avoidZones failed: %v", err)
+	}
+	if len(plans) != 2 || plans[0].Zone != "us-central1-b" || plans[1].Zone != "europe-west4-b" {
+		t.Fatalf("expected us-central1-b and europe-west4-b (skipping avoided -a zones), got %+v", plans)
+	}
+
+	// maxShards caps total shards (MinInt, never raising above quota).
+	bigRegion := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"CPUS": 64, "IN_USE_ADDRESSES": 32, "SSD_TOTAL_GB": 5000,
+		}),
+	}
+	availBig := map[string]map[string]bool{
+		"e2-standard-2": {"us-central1-a": true},
+		"e2-highmem-4":  {"us-central1-a": true},
+	}
+	manySpecs := []ConfigSpec{
+		{Config: "ext4/4k", Req: e2Std2Req()},
+		{Config: "ext4/1k", Req: e2Std2Req()},
+		{Config: "ext4/ext3", Req: e2Std2Req()},
+		{Config: "ext4/adv", Req: e2Std2Req()},
+		{Config: "ext4/dax", Req: e2Highmem4DAXReq()},
+	}
+	capped, err := planShards(manySpecs, bigRegion, nil, availBig, "us", nil, 3, nil)
+	if err != nil {
+		t.Fatalf("planShards with maxShards=3 failed: %v", err)
+	}
+	if len(capped) != 3 {
+		t.Fatalf("expected exactly 3 shards with maxShards=3, got %d", len(capped))
+	}
+
+	// maxShards smaller than number of distinct requirement groups fails clearly.
+	if _, err := planShards(manySpecs, bigRegion, nil, availBig, "us", nil, 1, nil); err == nil {
+		t.Fatal("expected error when maxShards=1 < 2 requirement groups")
+	}
+
+	// SSD_TOTAL_GB bottleneck reported clearly.
+	lowSSD := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"CPUS": 24, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 50,
+		}),
+	}
+	_, err = planShards([]ConfigSpec{{Config: "ext4/4k", Req: e2Std2Req()}}, lowSSD, nil, availBig, "us", nil, 0, nil)
+	if err == nil || !strings.Contains(err.Error(), "SSD_TOTAL_GB") {
+		t.Fatalf("expected SSD_TOTAL_GB error, got: %v", err)
+	}
+
+	// Unavailable machine type reported clearly.
+	_, err = planShards([]ConfigSpec{{Config: "ext4/4k", Req: e2Std2Req()}}, bigRegion, nil, map[string]map[string]bool{}, "us", nil, 0, nil)
+	if err == nil || !strings.Contains(err.Error(), "no available GCE zone supports machine type") {
+		t.Fatalf("expected machine type availability error, got: %v", err)
+	}
+}
+
+func TestNewShardWorkerPreservesSizingArgsAndMachineTypeInfo(t *testing.T) {
+	dir := t.TempDir()
+	log := logging.InitLogger(filepath.Join(dir, "run.log"))
+	defer logging.CloseLog(log)
+
+	sharder := &ShardScheduler{
+		testID:       "sizing-test",
+		gsBucket:     "bkt",
+		gsKernel:     "gs://bkt/bzImage",
+		bucketSubdir: "results",
+		arch:         "amd64",
+		validArgs:    []string{"-n", "4", "-r", "16g", "--machtype", "n2-standard-4", "-g", "quick"},
+		log:          log,
+		logDir:       dir + "/",
+	}
+	req := ResourceReq{
+		MachineType: "n2-standard-4",
+		CPUFamily:   "N2",
+		CPUs:        4,
+		MemoryMB:    16384,
+		SSDGB:       100,
+		DiskGB:      10,
+	}
+	shard := NewShardWorker(sharder, "aa", "ext4/4k", "us-central1-a", req)
+
+	joined := strings.Join(shard.args, " ")
+	for _, want := range []string{"-n 4", "-r 16g", "--machtype n2-standard-4", "--gce-zone us-central1-a", "-c ext4/4k"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("shard.args missing %q: %s", want, joined)
+		}
+	}
+	info := shard.Info()
+	if info.MachineType != "n2-standard-4" || info.Zone != "us-central1-a" {
+		t.Errorf("unexpected shard.Info(): %+v", info)
+	}
+}

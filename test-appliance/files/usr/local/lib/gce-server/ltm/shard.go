@@ -35,6 +35,7 @@ type ShardWorker struct {
 	name      string
 	zone      string
 	config    string
+	req       ResourceReq
 	args      []string
 	vmTimeout bool
 
@@ -80,7 +81,7 @@ const (
 )
 
 // NewShardWorker constructs a new shard, requested by the sharder
-func NewShardWorker(sharder *ShardScheduler, shardID string, config string, zone string) *ShardWorker {
+func NewShardWorker(sharder *ShardScheduler, shardID string, config string, zone string, req ResourceReq) *ShardWorker {
 	logPath := sharder.logDir + shardID
 	shard := ShardWorker{
 		sharder:   sharder,
@@ -88,6 +89,7 @@ func NewShardWorker(sharder *ShardScheduler, shardID string, config string, zone
 		name:      fmt.Sprintf("xfstests-ltm-%s-%s", sharder.testID, shardID),
 		zone:      zone,
 		config:    config,
+		req:       req,
 		args:      []string{},
 		vmTimeout: false,
 
@@ -105,7 +107,15 @@ func NewShardWorker(sharder *ShardScheduler, shardID string, config string, zone
 		unpackedResultsDir: fmt.Sprintf("%sresults-%s-%s-%s", sharder.logDir, server.LTMUserName, sharder.testID, shardID),
 	}
 
-	shard.log.Info("Initializing test shard")
+	shard.log.WithFields(logrus.Fields{
+		"zone":        zone,
+		"config":      config,
+		"machineType": req.MachineType,
+		"cpus":        req.CPUs,
+		"memMB":       req.MemoryMB,
+		"ssdGB":       req.SSDGB,
+		"localSSDGB":  req.LocalSSDGB,
+	}).Info("Initializing test shard")
 
 	shard.args = []string{
 		"gce-xfstests",
@@ -669,12 +679,13 @@ func (shard *ShardWorker) Info() server.ShardInfo {
 	shard.mu.RUnlock()
 
 	return server.ShardInfo{
-		ID:     shard.shardID,
-		Config: shard.config,
-		Zone:   shard.zone,
-		Status: status,
-		Time:   time.Since(start).Round(time.Second).String(),
-		Result: result.String(),
+		ID:          shard.shardID,
+		Config:      shard.config,
+		Zone:        shard.zone,
+		MachineType: shard.req.MachineType,
+		Status:      status,
+		Time:        time.Since(start).Round(time.Second).String(),
+		Result:      result.String(),
 	}
 }
 

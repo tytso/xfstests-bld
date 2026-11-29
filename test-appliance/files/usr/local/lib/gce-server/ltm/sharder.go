@@ -31,7 +31,6 @@ import (
 	"thunk.org/gce-server/util/email"
 	"thunk.org/gce-server/util/gcp"
 	"thunk.org/gce-server/util/logging"
-	"thunk.org/gce-server/util/mymath"
 	"thunk.org/gce-server/util/parser"
 	"thunk.org/gce-server/util/server"
 
@@ -177,7 +176,10 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 	// syntax might change in the future so should add support to query for it
 	zone, err := gcp.GceConfig().Get("GCE_ZONE")
 	check.Panic(err, log, "Failed to get zone config")
-	region := zone[:len(zone)-2]
+	region := zone
+	if idx := strings.LastIndex(zone, "-"); idx > 0 {
+		region = zone[:idx]
+	}
 
 	projID, err := gcp.GceConfig().Get("GCE_PROJECT")
 	check.Panic(err, log, "Failed to get project config")
@@ -261,17 +263,9 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 	gceSvc = sharder.gce
 
 	regionShard := !c.Options.NoRegionShard
-	// This is a hack because RegionSharding doesn't know how to
-	// exclude zones that don't have arm64 machine types.  More
-	// generally, if the user has specified a specific machtype,
-	// region sharding doesn't handle that case as well either.
-	if c.Options.Arch == "arm64" || c.Options.Arch == "aarch64" {
-		regionShard = false
-	}
-	if regionShard {
-		sharder.initRegionSharding()
-	} else {
-		sharder.initLocalSharding()
+	if err := sharder.initSharding(regionShard); err != nil {
+		log.WithError(err).Error("Failed to schedule shards")
+		return nil, err
 	}
 
 	if c.ExtraOptions != nil && c.ExtraOptions.Requester == server.KCSBisectStep {
@@ -287,96 +281,118 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 	return &sharder, nil
 }
 
-// initLocalSharding creates shards in the same zone the VM runs in.
-// The sharder queries for available quotas in the current zone and
-// spawns new shards accordingly.
-func (sharder *ShardScheduler) initLocalSharding() {
-	log := sharder.log.WithField("region", sharder.region)
-	log.Info("Initilizing local sharding")
-	allShards := []*ShardWorker{}
-	quota, err := sharder.gce.GetRegionQuota(sharder.projID, sharder.region)
-	check.Panic(err, log, "Failed to get quota")
-
-	if quota == nil {
-		log.Panic("GCE region is out of quota")
-	}
-	numShards, err := quota.GetMaxShard()
-	check.Panic(err, log, "Failed to get max shard")
-
-	if sharder.maxShards > 0 {
-		numShards = mymath.MaxInt(numShards, sharder.maxShards)
-	}
-	configs := splitConfigs(numShards, sharder.configs)
-
-	for i, config := range configs {
-		shardID := string(rune(i)/26+'a') + string(rune(i)%26+'a')
-		shard := NewShardWorker(sharder, shardID, config, sharder.zone)
-		allShards = append(allShards, shard)
-	}
-
-	sharder.shards = allShards
-}
-
-// initRegionSharding creates shards among all zones with available quotas.
-// It first query all zones on the same continent as the project, and queries
-// other zones if the quota is not enough to assign each config to a separate VM.
-func (sharder *ShardScheduler) initRegionSharding() {
-	continent := strings.Split(sharder.region, "-")[0]
-	log := sharder.log.WithField("continent", continent)
-	log.Info("Initilizing region sharding")
-
-	allShards := []*ShardWorker{}
-	quotas, err := sharder.gce.GetAllRegionsQuota(sharder.projID)
-	check.Panic(err, log, "Failed to get quota")
-
-	var usedZones, avoidZones []string
-	content, err := os.ReadFile("/usr/local/lib/zone-avoid-list")
-	if err == nil {
-		avoidZones = strings.Split(string(content), "\n")
-	}
-
-	for _, quota := range quotas {
-		if !slices.Contains(avoidZones, quota.Zone) &&
-			strings.HasPrefix(quota.Zone, continent) {
-			maxShard, err := quota.GetMaxShard()
-			check.Panic(err, log, "Failed to get max shard")
-
-			for i := 0; i < maxShard; i++ {
-				usedZones = append(usedZones, quota.Zone)
-			}
-		}
-	}
-	rand.Shuffle(len(usedZones), func(i, j int) {
-		usedZones[i], usedZones[j] = usedZones[j], usedZones[i]
+// initSharding resolves per-config VM resource requirements via
+// `gce-xfstests --no-action`, fetches GCE machine-type metadata and raw
+// regional quotas, and packs configs into shards using first-fit-decreasing.
+func (sharder *ShardScheduler) initSharding(regionShard bool) error {
+	log := sharder.log.WithFields(logrus.Fields{
+		"regionShard": regionShard,
+		"region":      sharder.region,
+		"zone":        sharder.zone,
 	})
+	log.Info("Initializing resource-aware sharding")
 
-	if len(usedZones) < len(sharder.configs) {
-		for _, quota := range quotas {
-			if !strings.HasPrefix(quota.Zone, continent) {
-				maxShard, err := quota.GetMaxShard()
-				check.Panic(err, log, "Failed to get max shard")
+	probeZone := sharder.zone
+	if regionShard {
+		probeZone = "any"
+	}
+	defaultScratch := defaultScratchSizeGB()
 
-				for i := 0; i < maxShard; i++ {
-					usedZones = append(usedZones, quota.Zone)
-				}
-			}
-			if len(usedZones) >= len(sharder.configs) {
-				break
-			}
+	specs := make([]ConfigSpec, 0, len(sharder.configs))
+	uniqueMTSet := make(map[string]bool)
+	var uniqueMTs []string
+	for _, cfg := range sharder.configs {
+		args := buildProbeArgs(sharder, cfg, probeZone)
+		req, err := probeConfigWithNoAction(args, defaultScratch)
+		if err != nil {
+			return fmt.Errorf("failed to determine resources for config %s: %w", cfg, err)
+		}
+		specs = append(specs, ConfigSpec{Config: cfg, Req: req})
+		if !uniqueMTSet[req.MachineType] {
+			uniqueMTSet[req.MachineType] = true
+			uniqueMTs = append(uniqueMTs, req.MachineType)
 		}
 	}
-	if len(usedZones) == 0 {
-		log.WithField("projID", sharder.projID).Panic("GCE project is out of quota")
-	}
-	configs := splitConfigs(len(usedZones), sharder.configs)
 
-	for i, config := range configs {
+	var mtInfos map[string]*gcp.MachineTypeInfo
+	var err error
+	if regionShard {
+		mtInfos, err = sharder.gce.GetMachineTypes(sharder.projID, uniqueMTs)
+	} else {
+		mtInfos, err = sharder.gce.GetMachineTypesInZone(sharder.projID, sharder.zone, uniqueMTs)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to query GCE machine types: %w", err)
+	}
+
+	availZones := make(map[string]map[string]bool, len(uniqueMTs))
+	for i := range specs {
+		mt := specs[i].Req.MachineType
+		info, ok := mtInfos[mt]
+		if !ok || info == nil || info.CPUs <= 0 || len(info.Zones) == 0 {
+			if !regionShard {
+				return fmt.Errorf("machine type %q (required for %s) is not available in zone %s",
+					mt, specs[i].Config, sharder.zone)
+			}
+			return fmt.Errorf("machine type %q (required for %s) is not available in any GCE zone in project %s",
+				mt, specs[i].Config, sharder.projID)
+		}
+		specs[i].Req.CPUs = info.CPUs
+		specs[i].Req.MemoryMB = info.MemoryMB
+		if info.Family != "" {
+			specs[i].Req.CPUFamily = info.Family
+		}
+		availZones[mt] = info.Zones
+	}
+
+	var regions []*gcp.RegionQuota
+	var avoidZones map[string]bool
+	continent := ""
+	if regionShard {
+		continent = strings.Split(sharder.region, "-")[0]
+		regions, err = sharder.gce.GetAllRegionsQuota(sharder.projID)
+		if err != nil {
+			return fmt.Errorf("failed to query GCE regional quotas: %w", err)
+		}
+		if content, readErr := os.ReadFile(avoidZonesPath); readErr == nil {
+			avoidZones = parseAvoidZones(string(content))
+		}
+	} else {
+		rq, qErr := sharder.gce.GetRegionQuota(sharder.projID, sharder.region)
+		if qErr != nil {
+			return fmt.Errorf("failed to query GCE quota for region %s: %w", sharder.region, qErr)
+		}
+		if rq == nil {
+			return fmt.Errorf("GCE region %s has no quota information", sharder.region)
+		}
+		if !slices.Contains(rq.Zones, sharder.zone) {
+			return fmt.Errorf("GCE zone %s is not available", sharder.zone)
+		}
+		rq = rq.Clone()
+		rq.Zones = []string{sharder.zone}
+		regions = []*gcp.RegionQuota{rq}
+	}
+
+	globalQuotas, err := sharder.gce.GetProjectQuotas(sharder.projID)
+	if err != nil {
+		log.WithError(err).Warn("Failed to query project-level quotas; continuing with regional quotas only")
+	}
+
+	plans, err := planShards(specs, regions, globalQuotas, availZones, continent, avoidZones, sharder.maxShards, rand.Shuffle)
+	if err != nil {
+		return err
+	}
+
+	allShards := make([]*ShardWorker, 0, len(plans))
+	for i, plan := range plans {
 		shardID := string(rune(i)/26+'a') + string(rune(i)%26+'a')
-		shard := NewShardWorker(sharder, shardID, config, usedZones[i])
+		cfgStr := strings.Join(plan.Configs, ",")
+		shard := NewShardWorker(sharder, shardID, cfgStr, plan.Zone, plan.Req)
 		allShards = append(allShards, shard)
 	}
 
 	sharder.shards = allShards
+	return nil
 }
 
 // Get information about the kernel so that each gce-xfstests invocation
@@ -426,32 +442,19 @@ func getConfigs(origCmd string) ([]string, []string, error) {
 	if err != nil {
 		return []string{}, []string{}, err
 	}
-	configStrings := []string{}
+	fsNames := make([]string, 0, len(configs))
 	for fs := range configs {
+		fsNames = append(fsNames, fs)
+	}
+	sort.Strings(fsNames)
+
+	configStrings := []string{}
+	for _, fs := range fsNames {
 		for _, cfg := range configs[fs] {
 			configStrings = append(configStrings, fs+"/"+cfg)
 		}
 	}
 	return validArgs, configStrings, nil
-}
-
-// splitConfigs distribute configs among shards in a round-robin way.
-func splitConfigs(numShards int, configs []string) []string {
-	if numShards <= 0 || len(configs) <= numShards {
-		return configs
-	}
-
-	configGroups := make([][]string, numShards)
-	idx := 0
-	for _, config := range configs {
-		configGroups[idx] = append(configGroups[idx], config)
-		idx = (idx + 1) % numShards
-	}
-	configConcat := make([]string, numShards)
-	for i, group := range configGroups {
-		configConcat[i] = strings.Join(group, ",")
-	}
-	return configConcat
 }
 
 // Run starts all the shards in a separate go routine.
@@ -694,6 +697,10 @@ func (sharder *ShardScheduler) createInfo() {
 		fmt.Fprintf(file, "SHARD %s\n", shard.shardID)
 		fmt.Fprintf(file, "instance name: %s\n", shard.name)
 		fmt.Fprintf(file, "split config: %s\n", shard.config)
+		if shard.req.MachineType != "" {
+			fmt.Fprintf(file, "machine type: %s (%d vCPUs, %d MB RAM, %d GB SSD, %d GB local SSD)\n",
+				shard.req.MachineType, shard.req.CPUs, shard.req.MemoryMB, shard.req.SSDGB, shard.req.LocalSSDGB)
+		}
 		fmt.Fprintf(file, "gce command executed: %v\n\n", shard.args)
 		if shard.cmdLogPath != "" && check.FileExists(shard.cmdLogPath) {
 			shard.mu.RLock()
