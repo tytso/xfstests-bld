@@ -9,9 +9,10 @@ gce-ltm-batch-watcher) against a local fake gcloud (modeling both Flat and
 Hierarchical Namespace GCS buckets) and a local HTTP GCE Metadata Server.
 
 For backwards/forwards compatibility gating checks, the "old" client and "old"
-appliance scripts are extracted directly from 'origin/master' in git.
+appliance scripts are extracted from a pinned pre-shared-bucket git commit
+(overrideable with --old-ref).
 
-Usage: test_shared_bucket.py [-v] [-k SUBSTRING] [--list] [--keep] [--repo PATH]
+Usage: test_shared_bucket.py [-v] [-k SUBSTRING] [--list] [--keep] [--repo PATH] [--old-ref REF]
 """
 
 import argparse
@@ -35,6 +36,9 @@ HELPER_DIR = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_REPO = os.path.dirname(os.path.dirname(HELPER_DIR))
 REPO = DEFAULT_REPO
 FAKE_GCLOUD = os.path.join(HELPER_DIR, "fake_gcloud.py")
+# Pre-shared-bucket, pre-SAN baseline commit used for version-skew tests so
+# the suite does not break as origin/master advances.
+DEFAULT_OLD_REF = "1471b22ddb5dfd8634bf1e422f1e2136de3fe612"
 
 verbose = False
 TESTS = []
@@ -175,19 +179,19 @@ class MDSServer:
 
 
 class OriginArchiveCache:
-    """Extracts 'origin/master' trees once per test suite run."""
+    """Extracts the pre-shared-bucket baseline tree once per test suite run."""
 
-    def __init__(self, git_bin, base_tmp):
-        self.root = os.path.join(base_tmp, "origin_master")
+    def __init__(self, git_bin, base_tmp, old_ref=DEFAULT_OLD_REF):
+        self.root = os.path.join(base_tmp, "old_baseline")
         os.makedirs(self.root, exist_ok=True)
         proc = subprocess.run(
-            [git_bin, "-C", REPO, "archive", "origin/master",
+            [git_bin, "-C", REPO, "archive", old_ref,
              "run-fstests", "kernel-build", "test-appliance/files"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if proc.returncode != 0:
             raise SystemExit(
-                "git archive origin/master failed:\n%s"
-                % proc.stderr.decode("utf-8", "replace"))
+                "git archive %s failed:\n%s"
+                % (old_ref, proc.stderr.decode("utf-8", "replace")))
         with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
             try:
                 tf.extractall(self.root, filter="data")
@@ -222,7 +226,7 @@ class Harness:
             '#!/bin/sh\n%s rand -hex 8 | cut -c1-15\n'
             % shlex.quote(tools["openssl"])
         )
-        # Stub dig and gsutil (used by origin/master gce-do-setup)
+        # Stub dig and gsutil (used by pre-shared-bucket gce-do-setup)
         self._write_exec(os.path.join(self.bin, "dig"), "#!/bin/sh\nexit 0\n")
         self._write_exec(
             os.path.join(self.bin, "gsutil"),
@@ -689,7 +693,7 @@ with open(%r, "a") as out:
 
 @test
 def skew_old_client_new_image(h):
-    """origin/master client + new appliance plain test VM works with zero project/ dir"""
+    """Pre-shared-bucket client + new appliance plain test VM works with zero project/ dir"""
     h.create_bucket("bkt", project="proj-a")
     old_cli = h.make_client(project="proj-a", bucket="bkt", version="old")
 
@@ -736,7 +740,7 @@ def skew_old_client_new_image(h):
 
 @test
 def skew_new_client_old_image(h):
-    """New client + origin/master appliance plain test VM reads current root slot"""
+    """New client + pre-shared-bucket appliance plain test VM reads current root slot"""
     h.create_bucket("bkt", project="proj-a")
     h.put_gs_object("bkt", "bzImage", b"kernel-bytes")
     new_cli = h.make_client(project="proj-a", bucket="bkt", version="new")
@@ -757,7 +761,7 @@ def skew_new_client_old_image(h):
     vm_name = [k for k in insts if k.startswith("xfstests-")][0]
     md = insts[vm_name]["metadata"]
 
-    # Boot OLD (origin/master) appliance
+    # Boot OLD (pre-shared-bucket) appliance
     old_vm = h.stage_vm(project="proj-a", bucket="bkt", version="old",
                         instance=vm_name, attributes=md)
     rc, out, err = h.run_vm_script(old_vm, "/usr/local/lib/gce-fetch-gs-files")
@@ -1692,6 +1696,9 @@ def main():
                     help="keep temporary directories")
     ap.add_argument("--repo", default=DEFAULT_REPO,
                     help="path to xfstests-bld repository")
+    ap.add_argument("--old-ref", default=DEFAULT_OLD_REF,
+                    help="git ref for pre-shared-bucket skew baseline "
+                         "(default: %s)" % DEFAULT_OLD_REF[:12])
     args = ap.parse_args()
     verbose = args.verbose
 
@@ -1710,7 +1717,8 @@ def main():
     cache_tmp = tempfile.mkdtemp(prefix="sharedbkt-origin.")
     failed = []
     try:
-        origin_cache = OriginArchiveCache(tools["git"], cache_tmp)
+        origin_cache = OriginArchiveCache(tools["git"], cache_tmp,
+                                          args.old_ref)
         for t in selected:
             sys.stdout.write("%-44s %s\n"
                              % (t.__name__, (t.__doc__ or "").strip()))
