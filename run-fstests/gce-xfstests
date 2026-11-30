@@ -102,6 +102,15 @@ do_get_results_uri()
 	    # try in all subdirs
 	    URI=$(gcs_ls_always "gs://$GS_BUCKET/**results.$1.*.tar.xz" \
 			 2>/dev/null)
+	    if test -z "$URI" ; then
+		case "$1" in
+		    ltm-*) ;;
+		    *)
+			URI=$(gcs_ls_always "gs://$GS_BUCKET/**results.ltm-$1.*.tar.xz" \
+				     2>/dev/null)
+			;;
+		esac
+	    fi
 	    verify_single_uri $1
 	    ;;
     esac
@@ -824,6 +833,56 @@ case "$1" in
 	;;
     ltm-info)
 	shift
+	LTM_INFO_FORMAT="short"
+	LTM_INFO_IDS=()
+	while test $# -gt 0; do
+	    case "$1" in
+		-l|--long)
+		    if test "$LTM_INFO_FORMAT" = "raw"; then
+			echo "Usage: gce-xfstests ltm-info [-l|--long] [ID...] | --raw" >&2
+			exit 1
+		    fi
+		    LTM_INFO_FORMAT="long"
+		    ;;
+		--raw)
+		    if test "$LTM_INFO_FORMAT" = "long" -o "${#LTM_INFO_IDS[@]}" -gt 0; then
+			echo "Usage: gce-xfstests ltm-info [-l|--long] [ID...] | --raw" >&2
+			exit 1
+		    fi
+		    LTM_INFO_FORMAT="raw"
+		    ;;
+		-h|--help)
+		    echo "Usage: gce-xfstests ltm-info [-l|--long] [ID...] | --raw"
+		    exit 0
+		    ;;
+		--)
+		    shift
+		    if test "$LTM_INFO_FORMAT" = "raw" -a $# -gt 0; then
+			echo "Usage: gce-xfstests ltm-info [-l|--long] [ID...] | --raw" >&2
+			exit 1
+		    fi
+		    while test $# -gt 0; do
+			LTM_INFO_IDS+=("$1")
+			shift
+		    done
+		    break
+		    ;;
+		-*)
+		    echo "gce-xfstests ltm-info: unknown option: $1" >&2
+		    echo "Usage: gce-xfstests ltm-info [-l|--long] [ID...] | --raw" >&2
+		    exit 1
+		    ;;
+		*)
+		    if test "$LTM_INFO_FORMAT" = "raw"; then
+			echo "Usage: gce-xfstests ltm-info [-l|--long] [ID...] | --raw" >&2
+			exit 1
+		    fi
+		    LTM_INFO_IDS+=("$1")
+		    ;;
+	    esac
+	    shift
+	done
+	set --
 	if [ ! -f "$DIR/.ltm_instance_$GCE_PROJECT" ]; then
 		echo "The .ltm_instance_$GCE_PROJECT file is not present! Please launch the LTM before"
 		echo "using this option."

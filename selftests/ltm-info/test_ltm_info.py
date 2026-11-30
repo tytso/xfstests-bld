@@ -6,9 +6,12 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-FORMATTER = os.path.join(REPO_ROOT, "run-fstests", "util", "gce-ltm-info")
+RUN_FSTESTS = os.path.join(REPO_ROOT, "run-fstests")
+GCE_XFSTESTS = os.path.join(RUN_FSTESTS, "gce-xfstests")
+FORMATTER = os.path.join(RUN_FSTESTS, "util", "gce-ltm-info")
 
 TESTS = []
 
@@ -744,6 +747,173 @@ def error_handling():
     # Invalid JSON exits 1 with message on stderr.
     rc, out, err = run_formatter("{not-json")
     check(rc == 1 and "invalid JSON" in err, "rc=%d err=%r" % (rc, err))
+
+
+def make_cli_env(tmp, payload_dict, gcloud_script=None):
+    rundir = os.path.join(tmp, "run-fstests")
+    os.makedirs(rundir)
+    for name in ("util", "config.common", "config.gce"):
+        os.symlink(os.path.join(RUN_FSTESTS, name), os.path.join(rundir, name))
+
+    cert_path = os.path.join(tmp, "cert.pem")
+    with open(cert_path, "w") as f:
+        f.write("dummy-cert\n")
+
+    with open(os.path.join(rundir, ".ltm_instance_test-proj"), "w") as f:
+        f.write("GCE_LTM_EXT_IP=127.0.0.1\n")
+        f.write("GCE_LTM_SERVER_CERT=%s\n" % cert_path)
+        f.write("GCE_LTM_PWD=sekrit\n")
+
+    payload_path = os.path.join(tmp, "status.json")
+    with open(payload_path, "w") as f:
+        json.dump(payload_dict, f)
+
+    fake_curl = os.path.join(tmp, "fake-curl")
+    with open(fake_curl, "w") as f:
+        f.write(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "url = args[-1]\n"
+            "if url.endswith('/login'):\n"
+            "    idx = args.index('-c')\n"
+            "    with open(args[idx + 1], 'w') as cf:\n"
+            "        cf.write('a.test-proj.gce-xfstests\\tFALSE\\t/\\tFALSE\\t0\\tsid\\tok\\n')\n"
+            "    print(json.dumps({'status': True, 'msg': 'login succeeded'}))\n"
+            "elif url.endswith('/status'):\n"
+            "    print(open(%r).read())\n"
+            "else:\n"
+            "    sys.exit(1)\n" % payload_path
+        )
+    os.chmod(fake_curl, 0o755)
+
+    bindir = os.path.join(tmp, "bin")
+    os.makedirs(bindir)
+    if gcloud_script is not None:
+        fake_gcloud = os.path.join(bindir, "gcloud")
+        with open(fake_gcloud, "w") as f:
+            f.write(gcloud_script)
+        os.chmod(fake_gcloud, 0o755)
+
+    cfg_path = os.path.join(tmp, "gce-xfstests.cfg")
+    with open(cfg_path, "w") as f:
+        f.write("GS_BUCKET=test-bucket\n")
+        f.write("GCE_PROJECT=test-proj\n")
+        f.write("GCE_ZONE=us-central1-c\n")
+        f.write("SKIP_GS_CONFIG_UPDATE=yes\n")
+        f.write("GCE_CURL=%s\n" % fake_curl)
+
+    env = dict(os.environ)
+    env["HOME"] = tmp
+    env["XFSTESTS_CONFIG"] = cfg_path
+    env["GCE_XFSTESTS_DIR"] = rundir
+    env["PATH"] = bindir + ":" + env.get("PATH", "")
+    return env
+
+
+@test
+def cli_end_to_end_and_option_validation():
+    data = sample_full_status()
+    with tempfile.TemporaryDirectory() as tmp:
+        env = make_cli_env(tmp, data)
+
+        def run_cli(*args):
+            p = subprocess.run(
+                [GCE_XFSTESTS, "ltm-info"] + list(args),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            return p.returncode, p.stdout, p.stderr
+
+        # Help works and exits 0.
+        rc, out, err = run_cli("--help")
+        check(rc == 0 and "Usage: gce-xfstests ltm-info" in out, (rc, out, err))
+
+        # Invalid option combinations fail with usage on stderr.
+        for bad_args in (
+            ("-l", "--raw"),
+            ("--raw", "-l"),
+            ("--raw", "20261129021500"),
+            ("20261129021500", "--raw"),
+            ("--raw", "--", "20261129021500"),
+            ("--unknown-flag",),
+        ):
+            rc, out, err = run_cli(*bad_args)
+            check(rc == 1 and "Usage:" in err, "bad_args=%r -> %r" % (bad_args, (rc, out, err)))
+
+        # Default pretty output suppresses login JSON and matches formatter output.
+        rc, out, err = run_cli()
+        check(rc == 0 and err == "", (rc, out, err))
+        check("login succeeded" not in out, "login leaked into stdout: " + out)
+        check("Tests:\n" in out and "Git branch watches:\n" in out and "Bisections:\n" in out, out)
+        assert_max_80_cols(out, "cli_default")
+
+        # --raw returns exactly one valid JSON document (even on a fresh login).
+        cookie = os.path.join(env["GCE_XFSTESTS_DIR"], ".ltm_cookie_test-proj")
+        if os.path.exists(cookie):
+            os.remove(cookie)
+        rc, out, err = run_cli("--raw")
+        check(rc == 0 and err == "", (rc, out, err))
+        parsed = json.loads(out)
+        check(len(parsed["sharders"]) == 3 and len(parsed["bisectors"]) == 1, parsed)
+
+        # -l <id> shows full bisection history end-to-end.
+        rc, out, err = run_cli("-l", "20261128120000")
+        check(rc == 0 and err == "", (rc, out, err))
+        check("20261128120000-654b01c1  pass" in out, out)
+        assert_max_80_cols(out, "cli_long_id")
+
+
+@test
+def get_results_bare_ltm_id_fallback():
+    gcloud_log_name = "gcloud.log"
+    with tempfile.TemporaryDirectory() as tmp:
+        log_path = os.path.join(tmp, gcloud_log_name)
+        gcloud_script = (
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "with open(%r, 'a') as f:\n"
+            "    f.write(' '.join(args) + '\\n')\n"
+            "if 'storage' in args and 'ls' in args:\n"
+            "    pat = args[-1]\n"
+            "    if 'results.ltm-20261128120000-654b01c1.' in pat:\n"
+            "        print('gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.tar.xz')\n"
+            "        sys.exit(0)\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n" % log_path
+        )
+        env = make_cli_env(tmp, {"sharders": [], "watchers": [], "bisectors": []}, gcloud_script)
+
+        # Bare LTM test_id falls back to results.ltm-<id>.*.tar.xz.
+        p = subprocess.run(
+            [GCE_XFSTESTS, "--no-action", "get-results", "20261128120000-654b01c1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        check(p.returncode == 0, "bare id failed: rc=%d out=%r err=%r" % (p.returncode, p.stdout, p.stderr))
+        calls = open(log_path).read().splitlines()
+        check(any("results.20261128120000-654b01c1." in c for c in calls), calls)
+        check(any("results.ltm-20261128120000-654b01c1." in c for c in calls), calls)
+
+        # Explicit ltm-<id> matches directly without a second fallback query.
+        os.remove(log_path)
+        p = subprocess.run(
+            [GCE_XFSTESTS, "--no-action", "get-results", "ltm-20261128120000-654b01c1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        check(p.returncode == 0, "ltm- id failed: rc=%d out=%r err=%r" % (p.returncode, p.stdout, p.stderr))
+        ls_calls = [c for c in open(log_path).read().splitlines() if "storage ls" in c]
+        check(len(ls_calls) == 1, "expected 1 ls call, got %r" % ls_calls)
 
 
 def main():
