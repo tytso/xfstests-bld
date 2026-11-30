@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"runtime/debug"
@@ -27,19 +28,83 @@ import (
 	"google.golang.org/api/compute/v1"
 )
 
+// shardGCEClient is the subset of *gcp.Service used by ShardWorker, allowing
+// deterministic offline unit tests of the monitoring loop.
+type shardGCEClient interface {
+	GetInstanceInfo(projID string, zone string, instance string) (*compute.Instance, error)
+	GetSerialPortOutput(projID string, zone string, instance string, start int64) (*compute.SerialPortOutput, error)
+	StartVM(projID string, zone string, instance string) error
+	ResetVM(projID string, zone string, instance string) error
+	SetMetadata(projID string, zone string, instance string, metadata *compute.Metadata) error
+	DeleteInstance(projID string, zone string, instance string) error
+	GetFileNames(prefix string) ([]string, error)
+	DeleteFiles(prefix string) (int, error)
+}
+
+var _ shardGCEClient = (*gcp.Service)(nil)
+
+type shardEventRecord struct {
+	When    time.Time
+	Summary string
+}
+
+type activeAnomalyState struct {
+	kind          AnomalyKind
+	firstSeen     time.Time
+	rawLine       string
+	config        string
+	testName      string
+	sawBootBanner bool
+}
+
+type monitorState struct {
+	monitorStart time.Time
+	offset       int64
+	scanner      SerialScanner
+
+	activeAnomaly          *activeAnomalyState
+	immediateResetPending  bool
+	immediateResetReason   string
+	immediateResetConfig   string
+	immediateResetTest     string
+	immediateResetProgress string
+
+	panicsWithoutTest          int
+	resetsWithoutTest          int
+	sameTestStuckKey           string
+	sameTestStuckCount         int
+	countedCurrentTestIncident bool
+	bootCount                  int
+}
+
 // ShardWorker manages a single test VM.
 type ShardWorker struct {
-	mu        sync.RWMutex
-	sharder   *ShardScheduler
-	shardID   string
-	name      string
-	zone      string
-	config    string
-	req       ResourceReq
-	args      []string
-	vmTimeout bool
+	mu          sync.RWMutex
+	sharder     *ShardScheduler
+	gceOverride shardGCEClient
+	shardID     string
+	name        string
+	zone        string
+	config      string
+	req         ResourceReq
+	args        []string
+	vmTimeout   bool
 
-	vmStatus       string
+	vmStatus           string
+	lastMetaStatus     string
+	lastKmsgTest       string
+	serialEventsSeen   bool
+	currentConfig      string
+	currentTest        string
+	currentProgress    string
+	kernelFlavor       string
+	flavorObserved     bool
+	currentTimeout     time.Duration
+	currentTimeoutSrc  string
+	sawKernelAnomaly   bool
+	lastAnomalySummary string
+	eventHistory       []shardEventRecord
+
 	vmtestStart    time.Time
 	testResult     server.ResultType
 	vmReset        bool
@@ -70,16 +135,23 @@ var (
 	resultsNoRebootsPath      = "/usr/local/bin/results_no_reboots"
 	resultsNoRebootsEnv       = map[string]string{}
 	shutdownOnTimeoutOverride func(shard *ShardWorker, metadata *compute.Metadata, reason string)
+	metadataSettleDelay       = 1 * time.Second
 )
 
 const (
-	noStatusTimeout    = 10 * time.Minute
-	monitorInterval    = 60 * time.Second
-	restartIntervalMin = 1 * time.Minute
-	restartIntervalMax = 60 * time.Minute
-	resetTimeout       = 10 * time.Minute
-	gsInterval         = 10 * time.Second
-	maxAttempts        = 5
+	noStatusTimeout                 = 10 * time.Minute
+	monitorInterval                 = 30 * time.Second
+	restartIntervalMin              = 1 * time.Minute
+	restartIntervalMax              = 60 * time.Minute
+	resetTimeout                    = 10 * time.Minute
+	gsInterval                      = 10 * time.Second
+	maxAttempts                     = 5
+	maxSerialChunksPerTick          = 4
+	serialDrainChunkThreshold       = 512 * 1024
+	maxConsecutivePanicsWithoutTest = 3
+	maxConsecutiveResetsWithoutTest = 3
+	maxConsecutiveSameTestStuck     = 5
+	maxShardEventRecords            = 20
 )
 
 // NewShardWorker constructs a new shard, requested by the sharder
@@ -233,175 +305,739 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 	shard.log.Info("Existing shard process")
 }
 
-/*
-monitor blocks until the test VM finishes or timeout.
+func (shard *ShardWorker) gceClient() shardGCEClient {
+	if shard.gceOverride != nil {
+		return shard.gceOverride
+	}
+	if shard.sharder != nil {
+		return shard.sharder.gce
+	}
+	return nil
+}
 
-It queries the GCE api periodically and logs the serial console output
-to a local file. If the VM no longer exists, stops running, or the
-running test hasn't changed for more than monitorTimeout, the monitor
-kills the test vm and returns.
+func (shard *ShardWorker) recordEvent(when time.Time, summary string) {
+	shard.mu.Lock()
+	if len(shard.eventHistory) < maxShardEventRecords {
+		shard.eventHistory = append(shard.eventHistory, shardEventRecord{
+			When:    when.UTC(),
+			Summary: summary,
+		})
+	}
+	shard.mu.Unlock()
+}
+
+func (shard *ShardWorker) refreshTimeout() (time.Duration, string) {
+	shard.mu.RLock()
+	cfg := shard.currentConfig
+	testName := shard.currentTest
+	flavorObserved := shard.flavorObserved
+	flavor := shard.kernelFlavor
+	shard.mu.RUnlock()
+
+	if !flavorObserved && shard.sharder != nil {
+		flavor = shard.sharder.getInferredFlavor()
+	}
+
+	var store *TestTimeStore
+	var ctx ShardTimeoutContext
+	if shard.sharder != nil {
+		store = shard.sharder.testTimes
+		ctx = shard.sharder.timeoutContext()
+	} else {
+		ctx = ShardTimeoutContext{MonitorTimeout: defaultMonitorTimeout}
+	}
+
+	timeout, src := ComputeTestTimeout(store, ctx, cfg, flavor, testName)
+
+	shard.mu.Lock()
+	shard.currentTimeout = timeout
+	shard.currentTimeoutSrc = src
+	shard.mu.Unlock()
+
+	return timeout, src
+}
+
+func (shard *ShardWorker) effectiveStallGate() time.Duration {
+	if shard.sharder != nil {
+		return shard.sharder.effectiveStallGate()
+	}
+	return defaultStallGate
+}
+
+func (shard *ShardWorker) effectivePanicGrace() time.Duration {
+	grace := defaultPanicRebootGrace
+	if shard.sharder != nil {
+		if mt := shard.sharder.timeoutContext().MonitorTimeout; mt > 0 && mt < grace {
+			grace = mt
+		}
+	}
+	return grace
+}
+
+/*
+monitor blocks until the test VM finishes or times out.
+
+It queries the GCE API periodically, streams and parses the serial console
+output for progress events and kernel anomalies, and enforces per-test timeouts
+and --stall-gate reset policies.
 */
 func (shard *ShardWorker) monitor() {
 	shard.log.Info("Waiting for test VM to finish")
 
-	var offset int64
-	ticker := time.NewTicker(monitorInterval)
-	defer ticker.Stop()
 	monitorStart := time.Now()
 	shard.setStart(monitorStart)
+	state := &monitorState{
+		monitorStart: monitorStart,
+	}
 
-	for range ticker.C {
-		log := shard.log.WithField("time", time.Since(monitorStart).Round(time.Second))
-		instanceInfo, err := shard.sharder.gce.GetInstanceInfo(shard.sharder.projID, shard.zone, shard.name)
+	// Stagger concurrent shards across one monitorInterval so GCE read API
+	// calls do not synchronize into periodic bursts.
+	if jitter := time.Duration(rand.Int63n(int64(monitorInterval))); jitter > 0 {
+		time.Sleep(jitter)
+	}
 
-		if err != nil {
-			if gcp.NotFound(err) {
-				shard.mu.Lock()
-				reason := shard.shutdownReason
-				seenRunning := shard.seenRunning
-				start := shard.vmtestStart
-				if reason != "" {
-					log.WithField("shutdownReason", reason).Info("Test VM deleted with shutdown_reason")
-				} else if start == monitorStart {
-					if !seenRunning {
-						shard.vmStatus = "failed to launch"
-						log.Error("Test VM failed to launch")
-					} else {
-						shard.vmStatus = "terminated before starting tests"
-						log.Error("Test VM terminated before reporting test status")
-					}
-				} else {
-					log.Info("Test VM no longer exists")
-				}
-				shard.mu.Unlock()
-			} else {
-				shard.setStatus("unexpected error")
-				log.WithError(err).Panic("Failed to get shard instance info")
-			}
+	if shard.monitorStep(state, time.Now()) {
+		return
+	}
+
+	ticker := time.NewTicker(monitorInterval)
+	defer ticker.Stop()
+
+	for now := range ticker.C {
+		if shard.monitorStep(state, now) {
 			return
 		}
-
-		if !shard.vmTerminated {
-			offset = shard.updateSerialData(offset)
-		}
-
-		if instanceInfo.Status == "TERMINATED" {
-			if !shard.vmTerminated {
-				shard.setStatus("terminated")
-				shard.vmTerminated = true
-				shard.vmTermTime = time.Now()
-				shard.vmTermInterval = restartIntervalMin
-				offset = 0
-				log.Debug("VM Terminated")
-				continue
-			} else {
-				if time.Since(shard.vmTermTime) >
-					shard.vmTermInterval {
-					shard.vmTermInterval *= 2
-					if shard.vmTermInterval > restartIntervalMax {
-						shard.vmTermInterval = restartIntervalMax
-					}
-					log.Debug("Restarting VM")
-					err := shard.sharder.gce.StartVM(shard.sharder.projID, shard.zone, shard.name)
-					check.NoError(err, log, "Failed to restart VM")
-					shard.vmTermTime = time.Now()
-				} else {
-					log.WithFields(logrus.Fields{
-						"interval": shard.vmTermInterval,
-					}).Debug("Not yet time to restart")
-				}
-			}
-		} else if instanceInfo.Status != "RUNNING" {
-			log.WithFields(logrus.Fields{
-				"instanceStatus": instanceInfo.Status,
-			}).Debug("Unexpected VM instance status")
-			continue
-		} else {
-			shard.vmTerminated = false
-			shard.mu.Lock()
-			shard.seenRunning = true
-			shard.mu.Unlock()
-		}
-
-		shard.applyInstanceMetadata(instanceInfo.Metadata, log)
-		if shard.getStatus() == "launching" {
-			if time.Since(monitorStart) > noStatusTimeout {
-				if !shard.sharder.keepDeadVM {
-					shard.shutdownOnTimeout(instanceInfo.Metadata, "LTM detected test timeout")
-				}
-				shard.setStatusAndResult("timeout without launching tests", server.Error)
-
-				log.Errorf("Tests might fail to start, cannot find test status for %s", noStatusTimeout.Round(time.Second))
-				return
-			}
-			log.Debug("waiting to get test status metadata")
-		}
-
-		if shard.vmReset && time.Since(shard.getStart()) > resetTimeout {
-			log.Errorf("VM did not come back online after reset, shutting down")
-			shard.handleResetTimeout(instanceInfo.Metadata)
-			return
-		}
-
-		// Reset VM if we don't get a status update
-		// Skip check if we are already performing a reset
-		// Selftests may limit monitorTimeout to shorter than noStatusTimeout
-		//    so skip check if we are still launching
-		if time.Since(shard.getStart()) > shard.sharder.monitorTimeout &&
-			!shard.vmReset && shard.getStatus() != "launching" {
-			log.Debug("Resetting VM")
-			err := shard.sharder.gce.ResetVM(shard.sharder.projID, shard.zone, shard.name)
-			if err != nil {
-				log.Errorf("Failed to reset %s", shard.name)
-				shard.setStatusAndResult("failed to reset after timeout", server.Error)
-				return
-			}
-			shard.vmReset = true
-			shard.setStart(time.Now())
-		}
-
-		shard.mu.RLock()
-		curStatus := shard.vmStatus
-		curStart := shard.vmtestStart
-		shard.mu.RUnlock()
-		log.WithFields(logrus.Fields{
-			"status": curStatus,
-			"start":  curStart.Format(time.Stamp),
-		}).Debug("Keep waiting")
 	}
 }
 
-// updateSerialData writes the serial port output from the test VM to local log file.
-func (shard *ShardWorker) updateSerialData(offset int64) int64 {
-	log := shard.log.WithField("offset", offset)
-	output, err := shard.sharder.gce.GetSerialPortOutput(
-		shard.sharder.projID, shard.zone, shard.name, offset)
+// monitorStep executes a single monitoring poll cycle at wall-clock time now.
+// It returns true when monitoring should terminate.
+func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
+	baseLog := shard.log
+	if baseLog == nil {
+		baseLog = logrus.NewEntry(logrus.New())
+	}
+	log := baseLog.WithField("time", now.Sub(state.monitorStart).Round(time.Second))
+	gce := shard.gceClient()
+	instanceInfo, err := gce.GetInstanceInfo(shard.sharder.projID, shard.zone, shard.name)
+
 	if err != nil {
-		log.Debug("Unable to get serial output, VM might be down")
-		return offset
+		if gcp.NotFound(err) {
+			shard.mu.Lock()
+			reason := shard.shutdownReason
+			seenRunning := shard.seenRunning
+			start := shard.vmtestStart
+			if reason != "" {
+				log.WithField("shutdownReason", reason).Info("Test VM deleted with shutdown_reason")
+			} else if start.Equal(state.monitorStart) {
+				if !seenRunning {
+					shard.vmStatus = "failed to launch"
+					log.Error("Test VM failed to launch")
+				} else {
+					shard.vmStatus = "terminated before starting tests"
+					log.Error("Test VM terminated before reporting test status")
+				}
+			} else {
+				log.Info("Test VM no longer exists")
+			}
+			shard.mu.Unlock()
+		} else {
+			shard.setStatus("unexpected error")
+			log.WithError(err).Panic("Failed to get shard instance info")
+		}
+		return true
 	}
 
+	if instanceInfo.Status == "TERMINATED" {
+		if !shard.vmTerminated {
+			// Drain any final serial console output logged right before preemption/stop.
+			_ = shard.pollSerialConsole(state, log)
+			shard.setStatus("terminated")
+			shard.vmTerminated = true
+			shard.vmTermTime = now
+			shard.vmTermInterval = restartIntervalMin
+			state.offset = 0
+			state.scanner.ResetPartial()
+			state.activeAnomaly = nil
+			state.immediateResetPending = false
+			state.immediateResetReason = ""
+			state.immediateResetConfig = ""
+			state.immediateResetTest = ""
+			state.immediateResetProgress = ""
+			shard.recordEvent(now, "VM terminated; waiting to restart")
+			log.Debug("VM Terminated")
+			return false
+		}
+		if now.Sub(shard.vmTermTime) >= shard.vmTermInterval {
+			shard.vmTermInterval *= 2
+			if shard.vmTermInterval > restartIntervalMax {
+				shard.vmTermInterval = restartIntervalMax
+			}
+			log.Debug("Restarting VM")
+			err := gce.StartVM(shard.sharder.projID, shard.zone, shard.name)
+			check.NoError(err, log, "Failed to restart VM")
+			shard.vmTermTime = now
+		} else {
+			log.WithFields(logrus.Fields{
+				"interval": shard.vmTermInterval,
+			}).Debug("Not yet time to restart")
+		}
+		return false
+	}
+
+	if instanceInfo.Status != "RUNNING" {
+		log.WithFields(logrus.Fields{
+			"instanceStatus": instanceInfo.Status,
+		}).Debug("Unexpected VM instance status")
+		return false
+	}
+
+	timeoutDirty := false
+	wasTerminated := shard.vmTerminated
+	shard.vmTerminated = false
+	shard.mu.Lock()
+	shard.seenRunning = true
+	if wasTerminated {
+		shard.vmtestStart = now
+		shard.vmReset = false
+		shard.currentTest = ""
+		shard.currentProgress = ""
+		timeoutDirty = true
+	}
+	shard.mu.Unlock()
+
+	metaAdvanced, metaTestStarted, metaFlavorChanged := shard.applyInstanceMetadataAt(instanceInfo.Metadata, now, log)
+	if metaAdvanced {
+		timeoutDirty = true
+		if state.activeAnomaly != nil {
+			log.WithField("anomaly", state.activeAnomaly.kind).Info("VM resumed progress via metadata; disarming pending anomaly")
+			state.activeAnomaly = nil
+		}
+		if metaTestStarted {
+			shard.mu.RLock()
+			curCfg, curTest, curProg := shard.currentConfig, shard.currentTest, shard.currentProgress
+			shard.mu.RUnlock()
+			onTestStarted(state, curCfg, curTest, curProg)
+		}
+	}
+	if metaFlavorChanged {
+		timeoutDirty = true
+	}
+
+	events := shard.pollSerialConsole(state, log)
+	serialDirty, abortStatus, abortReason, abortResult := shard.applySerialEvents(state, events, now, log)
+	if serialDirty {
+		timeoutDirty = true
+	}
+	if abortResult != server.DefaultResult {
+		log.Error(abortStatus)
+		shard.recordEvent(now, abortStatus)
+		shard.shutdownVM(instanceInfo.Metadata, abortReason)
+		shard.setStatusAndResult(abortStatus, abortResult)
+		return true
+	}
+
+	shard.mu.RLock()
+	curTimeout := shard.currentTimeout
+	shard.mu.RUnlock()
+	if timeoutDirty || curTimeout == 0 {
+		shard.refreshTimeout()
+	}
+
+	shard.mu.RLock()
+	curStatus := shard.vmStatus
+	curStart := shard.vmtestStart
+	curReset := shard.vmReset
+	curCfg := shard.currentConfig
+	curTest := shard.currentTest
+	curProg := shard.currentProgress
+	effTimeout := shard.currentTimeout
+	effTimeoutSrc := shard.currentTimeoutSrc
+	shard.mu.RUnlock()
+
+	if curStatus == "launching" {
+		if now.Sub(state.monitorStart) > noStatusTimeout {
+			shard.shutdownVM(instanceInfo.Metadata, "LTM detected test timeout")
+			shard.setStatusAndResult("timeout without launching tests", server.Error)
+			log.Errorf("Tests might fail to start, cannot find test status for %s", noStatusTimeout.Round(time.Second))
+			return true
+		}
+		log.Debug("waiting to get test status metadata")
+		return false
+	}
+
+	if curReset {
+		if now.Sub(curStart) > resetTimeout {
+			log.Errorf("VM did not come back online after reset, shutting down")
+			shard.recordEvent(now, fmt.Sprintf("VM did not come back online within %s after reset", resetTimeout))
+			shard.handleResetTimeout(instanceInfo.Metadata)
+			return true
+		}
+		log.WithFields(logrus.Fields{
+			"status": curStatus,
+			"start":  curStart.Format(time.Stamp),
+		}).Debug("Waiting for VM to recover after reset")
+		return false
+	}
+
+	// 1. PanicPending: allow kernel.panic=60 to flush stack trace and self-reboot
+	// cleanly up to panicRebootGrace; never double-reset during the grace window.
+	if state.activeAnomaly != nil && state.activeAnomaly.kind == AnomalyPanic {
+		panicGrace := shard.effectivePanicGrace()
+		elapsed := now.Sub(state.activeAnomaly.firstSeen)
+		if elapsed >= panicGrace {
+			reason := fmt.Sprintf("kernel panic did not self-reboot within %s (%s)",
+				panicGrace.Round(time.Second),
+				formatAnomalySummary(AnomalyPanic, state.activeAnomaly.config, state.activeAnomaly.testName))
+			return shard.triggerReset(state, instanceInfo.Metadata, now, reason,
+				state.activeAnomaly.config, state.activeAnomaly.testName, curProg, log)
+		}
+		log.WithFields(logrus.Fields{
+			"status":     curStatus,
+			"panicAge":   elapsed.Round(time.Second),
+			"panicGrace": panicGrace.Round(time.Second),
+		}).Debug("Waiting for kernel panic self-reboot")
+		return false
+	}
+
+	// 2. --stall-gate 0 immediate reboot on qualifying non-panic anomaly.
+	if state.immediateResetPending {
+		reason := state.immediateResetReason
+		if reason == "" {
+			reason = "kernel anomaly with --stall-gate 0"
+		}
+		return shard.triggerReset(state, instanceInfo.Metadata, now, reason,
+			state.immediateResetConfig, state.immediateResetTest, state.immediateResetProgress, log)
+	}
+
+	// 3. --stall-gate > 0: reset if stalled past stallGate after a non-panic anomaly.
+	stallGate := shard.effectiveStallGate()
+	if state.activeAnomaly != nil && stallGate > 0 {
+		elapsed := now.Sub(state.activeAnomaly.firstSeen)
+		if elapsed >= stallGate {
+			reason := fmt.Sprintf("stalled for %s after %s (stall-gate=%s)",
+				elapsed.Round(time.Second),
+				formatAnomalySummary(state.activeAnomaly.kind, state.activeAnomaly.config, state.activeAnomaly.testName),
+				stallGate.Round(time.Second))
+			return shard.triggerReset(state, instanceInfo.Metadata, now, reason,
+				state.activeAnomaly.config, state.activeAnomaly.testName, curProg, log)
+		}
+	}
+
+	// 4. Normal per-test / phase timeout (stall-gate never extends this deadline).
+	if now.Sub(curStart) > effTimeout {
+		target := curStatus
+		if curCfg != "" && curTest != "" {
+			target = curCfg + " " + curTest
+		} else if curTest != "" {
+			target = curTest
+		}
+		reason := fmt.Sprintf("timeout after %s (limit %s, %s) on %s",
+			now.Sub(curStart).Round(time.Second), effTimeout.Round(time.Second), effTimeoutSrc, target)
+		return shard.triggerReset(state, instanceInfo.Metadata, now, reason, curCfg, curTest, curProg, log)
+	}
+
+	log.WithFields(logrus.Fields{
+		"status":  curStatus,
+		"start":   curStart.Format(time.Stamp),
+		"timeout": effTimeout.Round(time.Second),
+		"source":  effTimeoutSrc,
+	}).Debug("Keep waiting")
+	return false
+}
+
+func onTestStarted(state *monitorState, cfg, testName, progress string) {
+	state.panicsWithoutTest = 0
+	state.resetsWithoutTest = 0
+	state.countedCurrentTestIncident = false
+	key := stuckTestKey(cfg, testName, progress)
+	if state.sameTestStuckKey != "" && key != state.sameTestStuckKey {
+		state.sameTestStuckKey = ""
+		state.sameTestStuckCount = 0
+	}
+}
+
+func stuckTestKey(cfg, testName, progress string) string {
+	if testName == "" {
+		return ""
+	}
+	return cfg + "|" + testName + "|" + progress
+}
+
+func recordTestIncident(state *monitorState, cfg, testName, progress string) {
+	key := stuckTestKey(cfg, testName, progress)
+	if key == "" || state.countedCurrentTestIncident {
+		return
+	}
+	state.countedCurrentTestIncident = true
+	if key == state.sameTestStuckKey {
+		state.sameTestStuckCount++
+	} else {
+		state.sameTestStuckKey = key
+		state.sameTestStuckCount = 1
+	}
+}
+
+func formatAnomalySummary(kind AnomalyKind, cfg, testName string) string {
+	switch {
+	case cfg != "" && testName != "":
+		return fmt.Sprintf("%s on %s %s", kind, cfg, testName)
+	case testName != "":
+		return fmt.Sprintf("%s on %s", kind, testName)
+	case cfg != "":
+		return fmt.Sprintf("%s on %s", kind, cfg)
+	default:
+		return string(kind)
+	}
+}
+
+func (shard *ShardWorker) triggerReset(state *monitorState, metadata *compute.Metadata, now time.Time, reason string, incCfg, incTest, incProg string, log *logrus.Entry) bool {
+	state.resetsWithoutTest++
+	recordTestIncident(state, incCfg, incTest, incProg)
+
+	if state.resetsWithoutTest >= maxConsecutiveResetsWithoutTest {
+		msg := fmt.Sprintf("boot loop: %d consecutive resets without test progress (%s)", state.resetsWithoutTest, reason)
+		log.Error(msg)
+		shard.recordEvent(now, msg)
+		shard.shutdownVM(metadata, "LTM detected VM boot/hang loop")
+		shard.setStatusAndResult("hung in boot loop", server.Hang)
+		return true
+	}
+	if state.sameTestStuckCount >= maxConsecutiveSameTestStuck {
+		target := strings.TrimSpace(incCfg + " " + incTest)
+		msg := fmt.Sprintf("stuck loop: %d consecutive resets on %s (%s)", state.sameTestStuckCount, target, reason)
+		log.Error(msg)
+		shard.recordEvent(now, msg)
+		shard.shutdownVM(metadata, "LTM detected repeated hang on same test")
+		shard.setStatusAndResult("stuck loop on "+target, server.Hang)
+		return true
+	}
+
+	log.WithField("reason", reason).Info("Resetting VM")
+	shard.recordEvent(now, "ResetVM: "+reason)
+	err := shard.gceClient().ResetVM(shard.sharder.projID, shard.zone, shard.name)
+	if err != nil {
+		log.WithError(err).Errorf("Failed to reset %s", shard.name)
+		shard.setStatusAndResult("failed to reset after timeout", server.Error)
+		return true
+	}
+
+	state.activeAnomaly = nil
+	state.immediateResetPending = false
+	state.immediateResetReason = ""
+	state.immediateResetConfig = ""
+	state.immediateResetTest = ""
+	state.immediateResetProgress = ""
+
+	shard.mu.Lock()
+	shard.vmReset = true
+	shard.vmtestStart = now
+	shard.mu.Unlock()
+	return false
+}
+
+func (shard *ShardWorker) appendSerialChunk(offset int64, output *compute.SerialPortOutput, gap bool, log *logrus.Entry) error {
 	file, err := os.OpenFile(shard.serialOutputPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if !check.NoError(err, log, "Failed to open file") {
-		return offset
+		return err
 	}
 	defer file.Close()
 
-	if output.Start > offset {
+	if gap {
 		log.WithField("newStart", output.Start).Info("Missing some serial port output")
 		_, err := file.WriteString(fmt.Sprintf(
 			"\n!=====Missing data from %d to %d=====!\n", offset, output.Start))
 		if !check.NoError(err, log, "Failed to write file") {
-			return offset
+			return err
 		}
 	}
-	log.Debug("Writing serial port output to file")
-	_, err = file.WriteString(output.Contents)
-	if !check.NoError(err, log, "Failed to write file") {
-		return offset
+	if len(output.Contents) > 0 {
+		log.Debug("Writing serial port output to file")
+		_, err = file.WriteString(output.Contents)
+		if !check.NoError(err, log, "Failed to write file") {
+			return err
+		}
+	}
+	return nil
+}
+
+// pollSerialConsole fetches up to maxSerialChunksPerTick chunks of serial port
+// output, appends raw bytes to serialOutputPath, and parses chronological events.
+func (shard *ShardWorker) pollSerialConsole(state *monitorState, log *logrus.Entry) []SerialEvent {
+	var allEvents []SerialEvent
+	gce := shard.gceClient()
+
+	for chunkIdx := 0; chunkIdx < maxSerialChunksPerTick; chunkIdx++ {
+		chunkLog := log.WithField("offset", state.offset)
+		output, err := gce.GetSerialPortOutput(
+			shard.sharder.projID, shard.zone, shard.name, state.offset)
+		if err != nil {
+			chunkLog.Debug("Unable to get serial output, VM might be down")
+			break
+		}
+		if output == nil {
+			break
+		}
+
+		gap := output.Start > state.offset
+		bufferReset := output.Start < state.offset || output.Next < state.offset
+		if gap || bufferReset {
+			state.scanner.ResetPartial()
+		}
+
+		if shard.serialOutputPath != "" && (gap || len(output.Contents) > 0) {
+			if err := shard.appendSerialChunk(state.offset, output, gap, chunkLog); err != nil {
+				break
+			}
+		}
+
+		if len(output.Contents) > 0 {
+			if evs := state.scanner.Feed(output.Contents); len(evs) > 0 {
+				allEvents = append(allEvents, evs...)
+			}
+		}
+
+		prevOffset := state.offset
+		state.offset = output.Next
+
+		if len(output.Contents) < serialDrainChunkThreshold || output.Next <= prevOffset {
+			break
+		}
 	}
 
-	return output.Next
+	return allEvents
+}
+
+func parseKmsgHHMM(display string, fallback time.Time) string {
+	fields := strings.Fields(display)
+	if len(fields) == 2 && len(fields[1]) >= 5 {
+		return fields[1][:5]
+	}
+	return fallback.UTC().Format("15:04")
+}
+
+func (shard *ShardWorker) applySerialEvents(state *monitorState, events []SerialEvent, now time.Time, log *logrus.Entry) (timeoutDirty bool, abortStatus string, abortReason string, abortResult server.ResultType) {
+	stallGate := shard.effectiveStallGate()
+
+	for _, ev := range events {
+		switch ev.Kind {
+		case SerialEventStatus:
+			shard.mu.Lock()
+			shard.serialEventsSeen = true
+			shard.lastKmsgTest = ""
+			shard.vmStatus = ev.Display
+			shard.vmtestStart = now
+			shard.vmReset = false
+			shard.currentConfig = ev.Config
+			shard.currentTest = ""
+			shard.currentProgress = ""
+			if ev.HasFlavor {
+				shard.kernelFlavor = ev.Flavor
+				shard.flavorObserved = true
+			}
+			if isTestRunningStatus(ev.Display) {
+				shard.testsStarted = true
+			}
+			if p := shardPercent(shard.config, ev.Display, shard.done); p > shard.maxPercent {
+				shard.maxPercent = p
+			}
+			shard.mu.Unlock()
+
+			timeoutDirty = true
+			if state.activeAnomaly != nil {
+				log.WithFields(logrus.Fields{
+					"anomaly": state.activeAnomaly.kind,
+					"status":  ev.Display,
+				}).Info("VM resumed progress on serial console; disarming pending anomaly")
+				state.activeAnomaly = nil
+			}
+
+		case SerialEventTestStart:
+			shard.mu.Lock()
+			shard.serialEventsSeen = true
+			shard.lastKmsgTest = ""
+			shard.vmStatus = ev.Display
+			shard.vmtestStart = now
+			shard.vmReset = false
+			shard.testsStarted = true
+			shard.currentConfig = ev.Config
+			shard.currentTest = ev.TestName
+			shard.currentProgress = ev.Progress
+			if ev.HasFlavor {
+				shard.kernelFlavor = ev.Flavor
+				shard.flavorObserved = true
+			}
+			if p := shardPercent(shard.config, ev.Display, shard.done); p > shard.maxPercent {
+				shard.maxPercent = p
+			}
+			shard.mu.Unlock()
+
+			timeoutDirty = true
+			onTestStarted(state, ev.Config, ev.TestName, ev.Progress)
+			if state.activeAnomaly != nil {
+				log.WithFields(logrus.Fields{
+					"anomaly": state.activeAnomaly.kind,
+					"test":    ev.TestName,
+				}).Info("New test started on serial console; disarming pending anomaly")
+				state.activeAnomaly = nil
+			}
+
+		case SerialEventKmsgTestStart:
+			shard.mu.Lock()
+			if shard.serialEventsSeen {
+				shard.mu.Unlock()
+				continue
+			}
+			cfg := shard.currentConfig
+			if cfg == "" {
+				if assigned := assignedConfigs(shard.config); len(assigned) == 1 {
+					cfg = assigned[0]
+					shard.currentConfig = cfg
+				}
+			}
+			prog := shard.currentProgress
+			if prog == "" {
+				prog = "--%"
+			}
+			hhmm := parseKmsgHHMM(ev.Display, now)
+			if cfg != "" {
+				shard.vmStatus = fmt.Sprintf("%s %s %s %s", hhmm, cfg, prog, ev.TestName)
+			} else {
+				shard.vmStatus = fmt.Sprintf("%s %s", hhmm, ev.TestName)
+			}
+			shard.vmtestStart = now
+			shard.vmReset = false
+			shard.testsStarted = true
+			shard.currentTest = ev.TestName
+			shard.lastKmsgTest = ev.TestName
+			if p := shardPercent(shard.config, shard.vmStatus, shard.done); p > shard.maxPercent {
+				shard.maxPercent = p
+			}
+			shard.mu.Unlock()
+
+			timeoutDirty = true
+			onTestStarted(state, cfg, ev.TestName, prog)
+			if state.activeAnomaly != nil {
+				log.WithFields(logrus.Fields{
+					"anomaly": state.activeAnomaly.kind,
+					"test":    ev.TestName,
+				}).Info("New test started via kmsg; disarming pending anomaly")
+				state.activeAnomaly = nil
+			}
+
+		case SerialEventBootBanner:
+			state.bootCount++
+			if state.activeAnomaly != nil && state.activeAnomaly.kind == AnomalyPanic {
+				state.activeAnomaly.sawBootBanner = true
+			}
+			log.WithFields(logrus.Fields{
+				"bootCount": state.bootCount,
+				"banner":    ev.RawLine,
+			}).Info("Observed kernel boot banner on serial console")
+
+		case SerialEventAnomaly:
+			shard.mu.RLock()
+			curCfg := shard.currentConfig
+			curTest := shard.currentTest
+			curProg := shard.currentProgress
+			shard.mu.RUnlock()
+
+			summary := formatAnomalySummary(ev.Anomaly, curCfg, curTest)
+			shard.mu.Lock()
+			shard.sawKernelAnomaly = true
+			shard.lastAnomalySummary = summary
+			shard.mu.Unlock()
+
+			if ev.Anomaly == AnomalyPanic {
+				// Kernel is already panicking and self-rebooting via kernel.panic=60;
+				// clear any pending immediate reset from a preceding Oops in the same chunk.
+				state.immediateResetPending = false
+				state.immediateResetReason = ""
+				state.immediateResetConfig = ""
+				state.immediateResetTest = ""
+				state.immediateResetProgress = ""
+
+				isNewPanic := state.activeAnomaly == nil ||
+					state.activeAnomaly.kind != AnomalyPanic ||
+					state.activeAnomaly.sawBootBanner
+				if isNewPanic {
+					state.activeAnomaly = &activeAnomalyState{
+						kind:      AnomalyPanic,
+						firstSeen: now,
+						rawLine:   ev.RawLine,
+						config:    curCfg,
+						testName:  curTest,
+					}
+					state.panicsWithoutTest++
+					recordTestIncident(state, curCfg, curTest, curProg)
+
+					log.WithFields(logrus.Fields{
+						"anomaly": summary,
+						"line":    ev.RawLine,
+					}).Warn("Detected kernel panic on serial console")
+					shard.recordEvent(now, fmt.Sprintf("Detected %s: %s", summary, ev.RawLine))
+
+					if state.panicsWithoutTest >= maxConsecutivePanicsWithoutTest {
+						return timeoutDirty,
+							"kernel panic boot loop",
+							"LTM detected kernel panic boot loop",
+							server.Crash
+					}
+					if state.sameTestStuckCount >= maxConsecutiveSameTestStuck {
+						target := strings.TrimSpace(curCfg + " " + curTest)
+						return timeoutDirty,
+							"stuck panic loop on " + target,
+							"LTM detected repeated panic on same test",
+							server.Hang
+					}
+				}
+				continue
+			}
+
+			// Non-panic anomaly (hung_task, soft_lockup, hard_lockup, rcu_stall,
+			// workqueue_lockup, oops).
+			if state.activeAnomaly != nil && state.activeAnomaly.kind == AnomalyPanic {
+				// Already handling a kernel panic; keep PanicPending intact.
+				continue
+			}
+
+			if stallGate == 0 {
+				if !state.immediateResetPending {
+					state.immediateResetPending = true
+					state.immediateResetReason = fmt.Sprintf("kernel %s (stall-gate=0)", summary)
+					state.immediateResetConfig = curCfg
+					state.immediateResetTest = curTest
+					state.immediateResetProgress = curProg
+					log.WithFields(logrus.Fields{
+						"anomaly": summary,
+						"line":    ev.RawLine,
+					}).Warn("Detected kernel anomaly with --stall-gate 0; scheduling immediate reset")
+					shard.recordEvent(now, fmt.Sprintf("Detected %s (stall-gate=0): %s", summary, ev.RawLine))
+				}
+				continue
+			}
+
+			if state.activeAnomaly == nil {
+				state.activeAnomaly = &activeAnomalyState{
+					kind:      ev.Anomaly,
+					firstSeen: now,
+					rawLine:   ev.RawLine,
+					config:    curCfg,
+					testName:  curTest,
+				}
+				log.WithFields(logrus.Fields{
+					"anomaly":   summary,
+					"stallGate": stallGate.Round(time.Second),
+					"line":      ev.RawLine,
+				}).Warn("Detected kernel anomaly on serial console; arming stall-gate")
+				shard.recordEvent(now, fmt.Sprintf("Detected %s (stall-gate=%s): %s", summary, stallGate.Round(time.Second), ev.RawLine))
+			}
+			// Repeated splats while activeAnomaly is already armed deliberately do
+			// NOT extend firstSeen.
+		}
+	}
+
+	return timeoutDirty, "", "", server.DefaultResult
 }
 
 func parseMetadataKernelVersion(raw string) (string, bool) {
@@ -420,9 +1056,25 @@ func parseMetadataKernelVersion(raw string) (string, bool) {
 	return ver, true
 }
 
+func parseMetadataStatus(status string) (cfg string, progress string, testName string) {
+	fields := strings.Fields(status)
+	if len(fields) >= 2 && strings.Contains(fields[1], "/") {
+		cfg = fields[1]
+		if len(fields) >= 4 && strings.HasSuffix(fields[2], "%") {
+			progress = fields[2]
+			testName = fields[3]
+		}
+	}
+	return cfg, progress, testName
+}
+
 func (shard *ShardWorker) applyInstanceMetadata(metadata *compute.Metadata, log *logrus.Entry) {
+	shard.applyInstanceMetadataAt(metadata, time.Now(), log)
+}
+
+func (shard *ShardWorker) applyInstanceMetadataAt(metadata *compute.Metadata, now time.Time, log *logrus.Entry) (statusAdvanced bool, testStarted bool, flavorChanged bool) {
 	if metadata == nil {
-		return
+		return false, false, false
 	}
 	for _, metaData := range metadata.Items {
 		if metaData == nil || metaData.Value == nil {
@@ -430,17 +1082,35 @@ func (shard *ShardWorker) applyInstanceMetadata(metadata *compute.Metadata, log 
 		}
 		switch metaData.Key {
 		case "status":
+			val := *metaData.Value
 			shard.mu.Lock()
-			if *metaData.Value != shard.vmStatus {
-				shard.vmStatus = *metaData.Value
-				shard.vmtestStart = time.Now()
-				shard.vmReset = false
-			}
-			if isTestRunningStatus(*metaData.Value) {
-				shard.testsStarted = true
-			}
-			if p := shardPercent(shard.config, *metaData.Value, shard.done); p > shard.maxPercent {
-				shard.maxPercent = p
+			if val != shard.lastMetaStatus {
+				shard.lastMetaStatus = val
+				if !shard.serialEventsSeen {
+					cfg, prog, testName := parseMetadataStatus(val)
+					isLaggingKmsg := testName != "" && testName == shard.lastKmsgTest
+					shard.vmStatus = val
+					shard.currentConfig = cfg
+					shard.currentProgress = prog
+					shard.currentTest = testName
+					if isTestRunningStatus(val) {
+						shard.testsStarted = true
+					}
+					if p := shardPercent(shard.config, val, shard.done); p > shard.maxPercent {
+						shard.maxPercent = p
+					}
+					if isLaggingKmsg {
+						shard.lastKmsgTest = ""
+					} else {
+						shard.lastKmsgTest = ""
+						shard.vmtestStart = now
+						shard.vmReset = false
+						statusAdvanced = true
+						if testName != "" {
+							testStarted = true
+						}
+					}
+				}
 			}
 			shard.mu.Unlock()
 		case "shutdown_reason":
@@ -451,22 +1121,37 @@ func (shard *ShardWorker) applyInstanceMetadata(metadata *compute.Metadata, log 
 			}
 		case "kernel_version":
 			if ver, ok := parseMetadataKernelVersion(*metaData.Value); ok {
-				if shard.sharder.setKernelVersionIfUnknown(ver) && log != nil {
-					log.WithField("kernelVersion", ver).Info("Updated kernel version from shard metadata")
+				if shard.sharder != nil && shard.sharder.setKernelVersionIfUnknown(ver) {
+					if log != nil {
+						log.WithField("kernelVersion", ver).Info("Updated kernel version from shard metadata")
+					}
+					if inf := InferKernelFlavor(ver, ""); inf != "" {
+						prev := shard.sharder.getInferredFlavor()
+						shard.sharder.setInferredFlavorIfEmpty(inf)
+						if prev == "" {
+							flavorChanged = true
+						}
+					}
 				}
 			}
 		}
 	}
+	return statusAdvanced, testStarted, flavorChanged
+}
+
+func (shard *ShardWorker) shutdownVM(metadata *compute.Metadata, reason string) {
+	if shard.sharder != nil && shard.sharder.keepDeadVM {
+		return
+	}
+	if shutdownOnTimeoutOverride != nil {
+		shutdownOnTimeoutOverride(shard, metadata, reason)
+		return
+	}
+	shard.shutdownOnTimeout(metadata, reason)
 }
 
 func (shard *ShardWorker) handleResetTimeout(metadata *compute.Metadata) {
-	if !shard.sharder.keepDeadVM {
-		if shutdownOnTimeoutOverride != nil {
-			shutdownOnTimeoutOverride(shard, metadata, "LTM detected test hang after reset")
-		} else {
-			shard.shutdownOnTimeout(metadata, "LTM detected test hang after reset")
-		}
-	}
+	shard.shutdownVM(metadata, "LTM detected test hang after reset")
 	shard.setStatusAndResult("hung after reset", server.Hang)
 }
 
@@ -474,11 +1159,16 @@ func (shard *ShardWorker) shutdownOnTimeout(metadata *compute.Metadata, reason s
 	if reason == "" {
 		reason = "LTM detected test timeout"
 	}
-	shard.log.WithField("reason", reason).Info("Shutting down")
+	log := shard.log
+	if log == nil {
+		log = logrus.NewEntry(logrus.New())
+	}
+	log.WithField("reason", reason).Info("Shutting down")
 	shard.mu.Lock()
 	shard.vmTimeout = true
 	shard.mu.Unlock()
 
+	gce := shard.gceClient()
 	if metadata != nil {
 		hasReason := false
 		for _, item := range metadata.Items {
@@ -493,14 +1183,16 @@ func (shard *ShardWorker) shutdownOnTimeout(metadata *compute.Metadata, reason s
 				Key:   "shutdown_reason",
 				Value: &val,
 			})
-			err := shard.sharder.gce.SetMetadata(shard.sharder.projID, shard.zone, shard.name, metadata)
-			check.NoError(err, shard.log, "Failed to set VM metadata")
-			// allow some time for metadata to be set
-			time.Sleep(1 * time.Second)
+			err := gce.SetMetadata(shard.sharder.projID, shard.zone, shard.name, metadata)
+			check.NoError(err, log, "Failed to set VM metadata")
+			if metadataSettleDelay > 0 {
+				// allow some time for metadata to be set
+				time.Sleep(metadataSettleDelay)
+			}
 		}
 	}
-	err := shard.sharder.gce.DeleteInstance(shard.sharder.projID, shard.zone, shard.name)
-	check.NoError(err, shard.log, "Failed to delete VM")
+	err := gce.DeleteInstance(shard.sharder.projID, shard.zone, shard.name)
+	check.NoError(err, log, "Failed to delete VM")
 }
 
 // handleMissingTarball classifies a shard whose results tarball was never
@@ -601,6 +1293,7 @@ func (shard *ShardWorker) evaluateUnpackedResults(resultsDir string, checkReboot
 
 	keepSerial := hasRebootErrors ||
 		shard.vmTimeout ||
+		shard.sawKernelAnomaly ||
 		len(inspection.missingConfigs) > 0 ||
 		len(inspection.incompleteConfigs) > 0 ||
 		len(inspection.setupErrors) > 0 ||
@@ -649,12 +1342,13 @@ func (shard *ShardWorker) finish() {
 		check.NoError(err, shard.log, "Failed to remove serial output file")
 	}
 
+	gce := shard.gceClient()
 	prefix := fmt.Sprintf("%s/results.%s", shard.sharder.bucketSubdir, shard.resultsName)
-	_, err = shard.sharder.gce.DeleteFiles(prefix)
+	_, err = gce.DeleteFiles(prefix)
 	check.NoError(err, shard.log, "Failed to delete file")
 
 	prefix = fmt.Sprintf("%s/summary.%s", shard.sharder.bucketSubdir, shard.resultsName)
-	_, err = shard.sharder.gce.DeleteFiles(prefix)
+	_, err = gce.DeleteFiles(prefix)
 	check.NoError(err, shard.log, "Failed to delete file")
 }
 
@@ -662,9 +1356,10 @@ func (shard *ShardWorker) finish() {
 // It returns empty string if cannot find the result file in maxAttempts.
 func (shard *ShardWorker) getResults() string {
 	shard.log.Info("Fetching test results")
+	gce := shard.gceClient()
 	prefix := fmt.Sprintf("%s/results.%s", shard.sharder.bucketSubdir, shard.resultsName)
 	for attempts := maxAttempts; attempts > 0; attempts-- {
-		resultFiles, err := shard.sharder.gce.GetFileNames(prefix)
+		resultFiles, err := gce.GetFileNames(prefix)
 		check.NoError(err, shard.log, "Failed to get GS filenames")
 		resultURL := check.SelectResultTarball(shard.sharder.gsBucket, resultFiles)
 		if err == nil && resultURL != "" {
@@ -691,11 +1386,23 @@ func (shard *ShardWorker) Info() server.ShardInfo {
 	result := shard.testResult
 	done := shard.done
 	maxPct := shard.maxPercent
+	timeout := shard.currentTimeout
+	timeoutSrc := shard.currentTimeoutSrc
+	lastAnomaly := shard.lastAnomalySummary
 	shard.mu.RUnlock()
 
 	pct := shardPercent(shard.config, status, done)
 	if maxPct > pct {
 		pct = maxPct
+	}
+
+	timeoutStr := ""
+	if !done && timeout > 0 {
+		if timeoutSrc != "" {
+			timeoutStr = fmt.Sprintf("%s (%s)", timeout.Round(time.Second), timeoutSrc)
+		} else {
+			timeoutStr = timeout.Round(time.Second).String()
+		}
 	}
 
 	return server.ShardInfo{
@@ -707,6 +1414,8 @@ func (shard *ShardWorker) Info() server.ShardInfo {
 		State:       shardState(status, done),
 		Percent:     pct,
 		Time:        time.Since(start).Round(time.Second).String(),
+		Timeout:     timeoutStr,
+		LastAnomaly: lastAnomaly,
 		Result:      result.String(),
 	}
 }

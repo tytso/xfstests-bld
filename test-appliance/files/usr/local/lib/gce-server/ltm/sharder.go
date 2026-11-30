@@ -68,6 +68,13 @@ type ShardScheduler struct {
 	maxShards          int
 	keepDeadVM         bool
 	monitorTimeout     time.Duration
+	stallGate          time.Duration
+	stallGateSet       bool
+	noPerTestTimeout   bool
+	soakDuration       time.Duration
+	hasStress          bool
+	inferredFlavor     string
+	testTimes          *TestTimeStore
 
 	reportKCS   bool
 	testRequest server.TaskRequest
@@ -129,6 +136,11 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 		if c.Options.MonitorTimeout != "" {
 			if _, err := check.ValidateMonitorTimeout(c.Options.MonitorTimeout); err != nil {
 				return nil, fmt.Errorf("invalid monitor_timeout: %w", err)
+			}
+		}
+		if c.Options.StallGate != "" {
+			if _, err := check.ValidateStallGate(c.Options.StallGate); err != nil {
+				return nil, fmt.Errorf("invalid stall_gate: %w", err)
 			}
 		}
 		for _, addr := range []string{c.Options.ReportEmail, c.Options.ReportFailEmail, c.Options.JunitEmail} {
@@ -210,9 +222,11 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 		reportReceiver:     c.Options.ReportEmail,
 		reportFailReceiver: c.Options.ReportFailEmail,
 		junitReceiver:      c.Options.JunitEmail,
-		maxShards:      0,
-		keepDeadVM:     false,
-		monitorTimeout: defaultMonitorTimeout,
+		maxShards:        0,
+		keepDeadVM:       false,
+		monitorTimeout:   defaultMonitorTimeout,
+		stallGate:        defaultStallGate,
+		noPerTestTimeout: c.Options.NoPerTestTimeout,
 
 		reportKCS:   false,
 		testRequest: c,
@@ -249,18 +263,39 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 			sharder.log.WithField("MonitorTimeout", sharder.monitorTimeout).Info("Parsed monitor timeout argument")
 		}
 	}
+	if c.Options.StallGate != "" {
+		sharder.stallGate, err = check.ValidateStallGate(c.Options.StallGate)
+		if err != nil {
+			sharder.stallGate = defaultStallGate
+			sharder.log.WithField("StallGate", c.Options.StallGate).Error("Unable to parse --stall-gate option, using default value")
+		} else {
+			sharder.stallGateSet = true
+			sharder.log.WithField("StallGate", sharder.stallGate).Info("Parsed stall-gate argument")
+		}
+	}
 
 	sharder.validArgs, sharder.configs, err = getConfigs(sharder.origCmd)
 	if err != nil {
 		log.WithError(err).Error("Failed to parse config from origCmd")
 		return nil, fmt.Errorf("invalid test configuration: %w", err)
 	}
+	sharder.soakDuration, sharder.hasStress = ParseRunModifiers(sharder.origCmd, sharder.validArgs)
 
 	sharder.getKernelInfo()
 
 	sharder.gce, err = gcp.NewService(sharder.gsBucket)
 	check.Panic(err, log, "Failed to connect to GCE service")
 	gceSvc = sharder.gce
+
+	kconfigOpts := ""
+	if c.Options != nil {
+		kconfigOpts = c.Options.KConfigOpts
+	}
+	sharder.inferredFlavor = InferKernelFlavor(sharder.getKernelVersion(), kconfigOpts)
+	sharder.testTimes = NewTestTimeStore(sharder.gce, log)
+	if !sharder.noPerTestTimeout {
+		sharder.testTimes.Prewarm(sharder.configs, sharder.inferredFlavor)
+	}
 
 	regionShard := !c.Options.NoRegionShard
 	if err := sharder.initSharding(regionShard); err != nil {
@@ -523,6 +558,46 @@ func (sharder *ShardScheduler) setResult(r server.ResultType) {
 	sharder.mu.Unlock()
 }
 
+func (sharder *ShardScheduler) timeoutContext() ShardTimeoutContext {
+	mt := sharder.monitorTimeout
+	if mt <= 0 {
+		mt = defaultMonitorTimeout
+	}
+	return ShardTimeoutContext{
+		MonitorTimeout:   mt,
+		NoPerTestTimeout: sharder.noPerTestTimeout,
+		SoakDuration:     sharder.soakDuration,
+		HasStress:        sharder.hasStress,
+	}
+}
+
+func (sharder *ShardScheduler) effectiveStallGate() time.Duration {
+	if sharder.stallGateSet {
+		return sharder.stallGate
+	}
+	if sharder.stallGate > 0 {
+		return sharder.stallGate
+	}
+	return defaultStallGate
+}
+
+func (sharder *ShardScheduler) getInferredFlavor() string {
+	sharder.mu.RLock()
+	defer sharder.mu.RUnlock()
+	return sharder.inferredFlavor
+}
+
+func (sharder *ShardScheduler) setInferredFlavorIfEmpty(flavor string) {
+	if flavor == "" {
+		return
+	}
+	sharder.mu.Lock()
+	if sharder.inferredFlavor == "" {
+		sharder.inferredFlavor = flavor
+	}
+	sharder.mu.Unlock()
+}
+
 // Info returns structured sharder information.
 func (sharder *ShardScheduler) Info() server.SharderInfo {
 	sharder.mu.RLock()
@@ -702,11 +777,19 @@ func (sharder *ShardScheduler) createInfo() {
 			fmt.Fprintf(file, "machine type: %s (%d vCPUs, %d MB RAM, %d GB SSD, %d GB local SSD)\n",
 				shard.req.MachineType, shard.req.CPUs, shard.req.MemoryMB, shard.req.SSDGB, shard.req.LocalSSDGB)
 		}
-		fmt.Fprintf(file, "gce command executed: %v\n\n", shard.args)
+		fmt.Fprintf(file, "gce command executed: %v\n", shard.args)
+		shard.mu.RLock()
+		events := append([]shardEventRecord(nil), shard.eventHistory...)
+		needCmdLog := shard.testResult != server.DefaultResult || len(shard.missingConfigs) > 0 || len(shard.incompleteConfigs) > 0
+		shard.mu.RUnlock()
+		if len(events) > 0 {
+			fmt.Fprint(file, "monitor events:\n")
+			for _, ev := range events {
+				fmt.Fprintf(file, "  %s %s\n", ev.When.Format(time.RFC3339), ev.Summary)
+			}
+		}
+		fmt.Fprint(file, "\n")
 		if shard.cmdLogPath != "" && check.FileExists(shard.cmdLogPath) {
-			shard.mu.RLock()
-			needCmdLog := shard.testResult != server.DefaultResult || len(shard.missingConfigs) > 0 || len(shard.incompleteConfigs) > 0
-			shard.mu.RUnlock()
 			if needCmdLog || !check.DirExists(sharder.aggDir+shard.shardID) {
 				err = check.CopyFile(ltmLogDir+shard.shardID+".cmdlog", shard.cmdLogPath)
 				check.NoError(err, sharder.log, "Failed to copy shard cmdlog")
