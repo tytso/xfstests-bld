@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Pretty-printer for `gce-xfstests ltm-info`.
+
+Reads the JSON status document returned by the LTM /status endpoint on stdin
+and formats it within an 80-column display.
+"""
+
+import argparse
+import json
+import re
+import sys
+import textwrap
+
+MAX_COLS = 80
+SUMMARY_ID_MAX = 28
+SUMMARY_ID_HARD_MAX = 56
+PCT_WIDTH = 4
+SHARD_CFG_MAX = 18
+SHARD_ID_MAX = 8
+SHARD_UPD_MAX = 16
+
+BISECT_LOG_RE = re.compile(r"^# (bad|good|skip): \[([0-9a-fA-F]+)\]\s*(.*)$")
+
+
+def truncate(text, width):
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width <= 3:
+        return text[:width]
+    return text[: width - 3] + "..."
+
+
+def clean_single_line(text):
+    return " ".join((text or "").split())
+
+
+def normalize_kver(kver):
+    if not kver or kver == "unknown_kernel_version":
+        return "unknown"
+    return clean_single_line(kver)
+
+
+def format_pct(val):
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return "%d%%" % min(val, 100)
+    return "?"
+
+
+def wrap_command(cmd):
+    cmd = clean_single_line(cmd)
+    if not cmd:
+        return []
+    return textwrap.wrap(
+        cmd,
+        width=MAX_COLS,
+        initial_indent="  ",
+        subsequent_indent="    ",
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+
+
+def parse_bisect_log(log_lines):
+    entries = []
+    for line in log_lines or []:
+        m = BISECT_LOG_RE.match(line)
+        if m:
+            entries.append((m.group(1), m.group(2), clean_single_line(m.group(3))))
+    return entries
+
+
+def split_bisect_boundaries(bisector, log_entries):
+    """Split git bisect log entries into (bad_bounds, good_bounds, step_entries)."""
+    bad_bounds = []
+    good_bounds = []
+    step_entries = []
+
+    want_good = max(1, len(bisector.get("good_commits") or []))
+    have_bad = False
+    for verdict, sha, subj in log_entries:
+        if not have_bad and verdict == "bad":
+            bad_bounds.append((sha[:8], subj))
+            have_bad = True
+        elif len(good_bounds) < want_good and verdict == "good" and not step_entries:
+            good_bounds.append((sha[:8], subj))
+        else:
+            step_entries.append((verdict, sha, subj))
+
+    if not bad_bounds and bisector.get("bad_commit"):
+        bad_bounds.append((clean_single_line(bisector["bad_commit"]), ""))
+    if not good_bounds:
+        for g in bisector.get("good_commits") or []:
+            if g:
+                good_bounds.append((clean_single_line(g), ""))
+
+    return bad_bounds, good_bounds, step_entries
+
+
+def find_claimed_sharders(sharders, watchers, bisectors):
+    """Identify child sharders owned by active watchers or bisectors.
+
+    Returns (sharder_by_id, claimed_ids, inferred_bisector_child).
+    """
+    sharder_by_id = {}
+    for s in sharders:
+        sid = s.get("id")
+        if sid:
+            sharder_by_id[sid] = s
+
+    claimed = set()
+    for w in watchers:
+        for t in w.get("recent_tests") or []:
+            if t.get("status") == "running" and t.get("test_id"):
+                claimed.add(t["test_id"])
+
+    inferred_bisector_child = {}
+    for b in bisectors:
+        bid = b.get("id") or ""
+        cur_tid = b.get("current_test_id") or ""
+        if cur_tid:
+            claimed.add(cur_tid)
+        for t in b.get("tests") or []:
+            if t.get("status") in ("running", "building") and t.get("test_id"):
+                claimed.add(t["test_id"])
+        if not cur_tid and not (b.get("tests") or []) and bid:
+            pat = re.compile(r"^" + re.escape(bid) + r"-[0-9a-fA-F]{8}$")
+            matches = [s["id"] for s in sharders if pat.match(s.get("id") or "")]
+            if matches:
+                inferred_bisector_child[bid] = matches[-1]
+                claimed.update(matches)
+
+    return sharder_by_id, claimed, inferred_bisector_child
+
+
+def sharder_summary(s):
+    return (
+        clean_single_line(s.get("id") or ""),
+        normalize_kver(s.get("kernel_version")),
+        format_pct(s.get("percent")),
+    )
+
+
+def watcher_summary(w, sharder_by_id):
+    wid = clean_single_line(w.get("id") or "")
+    running = [
+        t for t in (w.get("recent_tests") or []) if t.get("status") == "running"
+    ]
+    if not running:
+        return (wid, "-", "idle")
+
+    latest = running[-1]
+    child = sharder_by_id.get(latest.get("test_id") or "")
+    if child is not None:
+        return (
+            wid,
+            normalize_kver(child.get("kernel_version")),
+            format_pct(child.get("percent")),
+        )
+
+    commit8 = clean_single_line(latest.get("commit") or "")[:8]
+    kver = ("building " + commit8) if commit8 else "building"
+    return (wid, kver, "0%")
+
+
+def bisector_child(b, sharder_by_id, inferred_bisector_child):
+    cur_tid = b.get("current_test_id") or ""
+    if cur_tid and cur_tid in sharder_by_id:
+        return cur_tid, sharder_by_id[cur_tid]
+    bid = b.get("id") or ""
+    inf_tid = inferred_bisector_child.get(bid, "")
+    if inf_tid and inf_tid in sharder_by_id:
+        return inf_tid, sharder_by_id[inf_tid]
+    return cur_tid, None
+
+
+def bisector_summary(b, sharder_by_id, inferred_bisector_child):
+    bid = clean_single_line(b.get("id") or "")
+    cur_tid, child = bisector_child(b, sharder_by_id, inferred_bisector_child)
+    if child is not None:
+        kver = normalize_kver(child.get("kernel_version"))
+    elif b.get("current_commit"):
+        kver = "building " + clean_single_line(b["current_commit"])[:8]
+    elif cur_tid and "-" in cur_tid:
+        kver = "building " + cur_tid.rsplit("-", 1)[1][:8]
+    elif any(k in b for k in ("steps_left", "tests", "percent", "current_test_id")):
+        kver = "initializing"
+    else:
+        kver = "?"
+
+    pct = format_pct(b.get("percent")) if "percent" in b else "?"
+    return (bid, kver, pct)
+
+
+def format_summary_line(row, id_w, kv_w):
+    row_id, kver, pct = row
+    disp_id = truncate(row_id, SUMMARY_ID_HARD_MAX)
+    eff_id_w = max(id_w, len(disp_id))
+    max_kv = MAX_COLS - eff_id_w - 2 - 2 - PCT_WIDTH
+    disp_kv = truncate(kver, max_kv)
+    eff_kv_w = min(kv_w, max_kv)
+    return "%-*s  %-*s  %*s" % (eff_id_w, disp_id, eff_kv_w, disp_kv, PCT_WIDTH, pct)
+
+
+def format_shards(shards, indent):
+    if not shards:
+        return []
+
+    rows = []
+    for s in shards:
+        sid = truncate(clean_single_line(s.get("id") or ""), SHARD_ID_MAX)
+        cfg = truncate(clean_single_line(s.get("cfg") or ""), SHARD_CFG_MAX)
+        status = clean_single_line(s.get("vm_status") or "")
+        upd = truncate(clean_single_line(s.get("since_update") or ""), SHARD_UPD_MAX)
+        rows.append((sid, cfg, status, upd))
+
+    id_w = max(len(r[0]) for r in rows)
+    cfg_w = max(len(r[1]) for r in rows)
+    upd_w = max(len(r[3]) for r in rows)
+    fixed = len(indent) + id_w + 2 + cfg_w + 2 + 2 + upd_w
+    max_status = max(1, MAX_COLS - fixed)
+    status_w = min(max(len(r[2]) for r in rows), max_status)
+
+    lines = []
+    for sid, cfg, status, upd in rows:
+        disp_status = truncate(status, max_status)
+        lines.append(
+            "%s%-*s  %-*s  %-*s  %*s"
+            % (indent, id_w, sid, cfg_w, cfg, status_w, disp_status, upd_w, upd)
+        )
+    return lines
+
+
+def format_watcher_entries(w, sharder_by_id, show_history):
+    recent = w.get("recent_tests") or []
+    if show_history:
+        entries = list(recent)
+    else:
+        entries = [t for t in recent if t.get("status") == "running"]
+
+    if not entries:
+        return []
+
+    prepared = []
+    for t in entries:
+        tid = clean_single_line(t.get("test_id") or "")
+        commit = clean_single_line(t.get("commit") or "")
+        upd = clean_single_line(t.get("update_time") or "")
+        raw_status = clean_single_line(t.get("status") or "")
+        child = sharder_by_id.get(tid) if raw_status == "running" else None
+        if raw_status == "running" and child is None:
+            eff_status = "building"
+        else:
+            eff_status = raw_status
+        # In -l overview, omit redundant "running" when shards follow,
+        # but keep "building" when KCS is still compiling.
+        want_status = show_history or (eff_status == "building")
+        prepared.append((tid, commit, upd, eff_status if want_status else "", child))
+
+    tid_w = max(len(p[0]) for p in prepared)
+    upd_w = max(len(p[2]) for p in prepared)
+    st_w = max(len(p[3]) for p in prepared)
+
+    # Pick aligned commit width (12, then 8) if every line with status fits <= 80.
+    aligned_commit_w = None
+    for cw in (12, 8):
+        status_extra = (2 + st_w) if st_w > 0 else 0
+        if 2 + tid_w + 2 + cw + 2 + upd_w + status_extra <= MAX_COLS:
+            aligned_commit_w = cw
+            break
+
+    lines = []
+    for tid, commit, upd, status, child in prepared:
+        if aligned_commit_w is not None:
+            c_disp = commit[:aligned_commit_w]
+            if status:
+                line = "  %-*s  %-*s  %-*s  %s" % (
+                    tid_w, tid, aligned_commit_w, c_disp, upd_w, upd, status
+                )
+            else:
+                line = "  %-*s  %-*s  %s" % (
+                    tid_w, tid, aligned_commit_w, c_disp, upd
+                )
+            line = line.rstrip()
+        else:
+            # Per-row fallback: include status only if it fits within 80 columns.
+            c8 = commit[:8]
+            parts_with_status = [p for p in (tid, c8, upd, status) if p]
+            parts_no_status = [p for p in (tid, c8, upd) if p]
+            cand = "  " + "  ".join(parts_with_status)
+            if len(cand) <= MAX_COLS:
+                line = cand
+            else:
+                cand = "  " + "  ".join(parts_no_status)
+                if len(cand) <= MAX_COLS:
+                    line = cand
+                else:
+                    cand = "  " + "  ".join(p for p in (tid, c8) if p)
+                    if len(cand) <= MAX_COLS:
+                        line = cand
+                    else:
+                        line = truncate("  " + tid, MAX_COLS)
+
+        lines.append(line)
+        if child is not None:
+            lines.extend(format_shards(child.get("shards") or [], "    "))
+
+    return lines
+
+
+def format_bisector_details(b, sharder_by_id, inferred_bisector_child, show_history):
+    lines = []
+    cur_tid, child = bisector_child(b, sharder_by_id, inferred_bisector_child)
+    log_entries = parse_bisect_log(b.get("log") or [])
+    subj_by_sha8 = {sha[:8]: subj for _, sha, subj in log_entries if subj}
+    tests = b.get("tests") or []
+
+    if not show_history:
+        if not cur_tid:
+            return lines
+
+        step_lbl = ""
+        steps_left = b.get("steps_left")
+        if isinstance(steps_left, int) and not isinstance(steps_left, bool) and steps_left >= 0:
+            done = b.get("steps_done") or 0
+            step_lbl = "step %d/%d" % (done + 1, done + 1 + steps_left)
+
+        subj = ""
+        for t in reversed(tests):
+            if t.get("test_id") == cur_tid:
+                subj = clean_single_line(t.get("subject") or "")
+                break
+
+        prefix = "  " + cur_tid
+        if step_lbl:
+            prefix += "  " + step_lbl
+
+        if child is None:
+            detail = ("building: " + subj) if subj else "building"
+        else:
+            detail = subj
+
+        if len(prefix) >= MAX_COLS:
+            lines.append(truncate(prefix, MAX_COLS))
+        elif detail:
+            avail = MAX_COLS - len(prefix) - 2
+            if avail >= 4:
+                lines.append("%s  %s" % (prefix, truncate(detail, avail)))
+            else:
+                lines.append(prefix)
+        else:
+            lines.append(prefix)
+
+        if child is not None:
+            lines.extend(format_shards(child.get("shards") or [], "    "))
+        return lines
+
+    # Full bisection history (-l <id>)
+    bad_bounds, good_bounds, log_steps = split_bisect_boundaries(b, log_entries)
+    for sha_or_ref, subj in bad_bounds:
+        base = "  bad:  " + sha_or_ref
+        if subj and len(base) + 2 < MAX_COLS:
+            lines.append("%s  %s" % (base, truncate(subj, MAX_COLS - len(base) - 2)))
+        else:
+            lines.append(truncate(base, MAX_COLS))
+    for sha_or_ref, subj in good_bounds:
+        base = "  good: " + sha_or_ref
+        if subj and len(base) + 2 < MAX_COLS:
+            lines.append("%s  %s" % (base, truncate(subj, MAX_COLS - len(base) - 2)))
+        else:
+            lines.append(truncate(base, MAX_COLS))
+
+    if tests:
+        tid_w = max(len(clean_single_line(t.get("test_id") or "")) for t in tests)
+        st_w = max(7, max(len(clean_single_line(t.get("status") or "")) for t in tests))
+        for t in tests:
+            tid = clean_single_line(t.get("test_id") or "")
+            st = clean_single_line(t.get("status") or "")
+            subj = clean_single_line(t.get("subject") or "")
+            if not subj:
+                subj = subj_by_sha8.get(clean_single_line(t.get("commit") or "")[:8], "")
+            prefix = "  %-*s  %-*s" % (tid_w, tid, st_w, st)
+            if len(prefix) >= MAX_COLS:
+                lines.append(truncate(prefix, MAX_COLS))
+            elif subj:
+                avail = MAX_COLS - len(prefix) - 2
+                if avail >= 4:
+                    lines.append("%s  %s" % (prefix, truncate(subj, avail)))
+                else:
+                    lines.append(prefix.rstrip())
+            else:
+                lines.append(prefix.rstrip())
+
+            if st in ("running", "building") and tid in sharder_by_id:
+                lines.extend(format_shards(sharder_by_id[tid].get("shards") or [], "    "))
+    else:
+        # Fallback for an older KCS server that only returns git bisect log lines.
+        for verdict, sha, subj in log_steps:
+            base = "  %-4s  %s" % (verdict, sha[:8])
+            if subj and len(base) + 2 < MAX_COLS:
+                lines.append("%s  %s" % (base, truncate(subj, MAX_COLS - len(base) - 2)))
+            else:
+                lines.append(truncate(base, MAX_COLS))
+        if child is not None:
+            lines.append(truncate("  %s  running" % cur_tid, MAX_COLS))
+            lines.extend(format_shards(child.get("shards") or [], "    "))
+
+    return lines
+
+
+def select_items(sharders, watchers, bisectors, claimed, ids):
+    if not ids:
+        user_sharders = [s for s in sharders if s.get("id") not in claimed]
+        return user_sharders, list(watchers), list(bisectors), []
+
+    sharder_by_id = {s.get("id"): s for s in sharders if s.get("id")}
+    watcher_by_id = {w.get("id"): w for w in watchers if w.get("id")}
+    bisector_by_id = {b.get("id"): b for b in bisectors if b.get("id")}
+
+    sel_s, sel_w, sel_b = [], [], []
+    seen_s, seen_w, seen_b = set(), set(), set()
+    missing = []
+
+    for raw_id in ids:
+        candidates = [raw_id]
+        if raw_id.startswith("ltm-") and len(raw_id) > 4:
+            candidates.append(raw_id[4:])
+
+        matched = False
+        for cand in candidates:
+            if cand in sharder_by_id:
+                if cand not in seen_s:
+                    sel_s.append(sharder_by_id[cand])
+                    seen_s.add(cand)
+                matched = True
+            if cand in watcher_by_id:
+                if cand not in seen_w:
+                    sel_w.append(watcher_by_id[cand])
+                    seen_w.add(cand)
+                matched = True
+            if cand in bisector_by_id:
+                if cand not in seen_b:
+                    sel_b.append(bisector_by_id[cand])
+                    seen_b.add(cand)
+                matched = True
+            if matched:
+                break
+
+        if not matched:
+            missing.append(raw_id)
+
+    return sel_s, sel_w, sel_b, missing
+
+
+def render_status(data, long_mode=False, ids=None):
+    ids = list(ids or [])
+    sharders = data.get("sharders") or []
+    watchers = data.get("watchers") or []
+    bisectors = data.get("bisectors") or []
+
+    sharder_by_id, claimed, inferred_bisector_child = find_claimed_sharders(
+        sharders, watchers, bisectors
+    )
+    sel_s, sel_w, sel_b, missing = select_items(
+        sharders, watchers, bisectors, claimed, ids
+    )
+
+    if not ids and not sel_s and not sel_w and not sel_b:
+        return "No active tests.\n", missing
+
+    s_rows = [sharder_summary(s) for s in sel_s]
+    w_rows = [watcher_summary(w, sharder_by_id) for w in sel_w]
+    b_rows = [bisector_summary(b, sharder_by_id, inferred_bisector_child) for b in sel_b]
+    all_rows = s_rows + w_rows + b_rows
+
+    if not all_rows:
+        return "", missing
+
+    id_w = min(max(len(r[0]) for r in all_rows), SUMMARY_ID_MAX)
+    avail_kv = MAX_COLS - id_w - 2 - 2 - PCT_WIDTH
+    kv_w = min(max(len(r[1]) for r in all_rows), avail_kv)
+
+    show_history = bool(ids)
+    out = []
+
+    if sel_s:
+        out.append("Tests:")
+        for s, row in zip(sel_s, s_rows):
+            out.append(format_summary_line(row, id_w, kv_w))
+            if long_mode:
+                out.extend(wrap_command(s.get("command") or ""))
+                out.extend(format_shards(s.get("shards") or [], "  "))
+
+    if sel_w:
+        out.append("Git branch watches:")
+        for w, row in zip(sel_w, w_rows):
+            out.append(format_summary_line(row, id_w, kv_w))
+            if long_mode:
+                out.extend(wrap_command(w.get("command") or ""))
+                out.extend(format_watcher_entries(w, sharder_by_id, show_history))
+
+    if sel_b:
+        out.append("Bisections:")
+        for b, row in zip(sel_b, b_rows):
+            out.append(format_summary_line(row, id_w, kv_w))
+            if long_mode:
+                out.extend(wrap_command(b.get("command") or ""))
+                out.extend(
+                    format_bisector_details(
+                        b, sharder_by_id, inferred_bisector_child, show_history
+                    )
+                )
+
+    return "\n".join(out) + "\n", missing
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="gce-xfstests ltm-info",
+        description="Format LTM /status JSON output.",
+    )
+    parser.add_argument(
+        "-l", "--long", action="store_true", help="Show multi-line details"
+    )
+    parser.add_argument(
+        "ids", nargs="*", metavar="ID", help="Show only the specified job ID(s)"
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        data = json.load(sys.stdin)
+    except ValueError as e:
+        sys.stderr.write("gce-xfstests ltm-info: invalid JSON: %s\n" % e)
+        return 1
+
+    if not isinstance(data, dict):
+        sys.stderr.write("gce-xfstests ltm-info: unexpected JSON response\n")
+        return 1
+
+    output, missing = render_status(data, long_mode=args.long, ids=args.ids)
+    if output:
+        sys.stdout.write(output)
+
+    for m in missing:
+        sys.stderr.write("gce-xfstests ltm-info: job not found: %s\n" % m)
+
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
