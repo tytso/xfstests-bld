@@ -152,6 +152,7 @@ EOF
 	    exit 1
 	fi
     fi
+    /usr/local/lib/gce-logger "installing kernel deb"
     retry=0
     while ! dpkg -i /root/kernel-deb.deb ; do
 	sleep 5
@@ -167,6 +168,7 @@ EOF
     menunum=$(($menuline-2))
     logger "Using grub-reboot 1>$menunum"
     grub-reboot "1>$menunum"
+    /usr/local/lib/gce-logger "rebooting to test kernel"
     echo "Rebooting..."
     sync /boot
     sync

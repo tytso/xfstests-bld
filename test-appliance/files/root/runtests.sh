@@ -201,6 +201,7 @@ do
 	    "$GCE_LOGGER" already run
 	    continue
 	fi
+	test -n "$RUN_ON_GCE" && "$GCE_LOGGER" "setup config"
 	export RESULT_BASE="$RESULTS/${FS_PREFIX//:/-}$FS/results-$TC"
 	echo "$RESULT_BASE" > "$RUN_DIR/result-base"
 	if test -z "$RUN_ON_GCE" -a -n "$USE_FILESTORE" ; then
@@ -576,6 +577,7 @@ do
 		echo "No tests to run"
 		record_empty_config "$FS_PREFIX$FS/$TC"
 	    fi
+	    test -n "$RUN_ON_GCE" && "$GCE_LOGGER" "post-test cleanup"
 	    gce_run_hooks post-xfstests $TC $j
 	    rm -f "$RESULT_BASE/completed"
 	    umount "$TEST_DEV" >& /dev/null

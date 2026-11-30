@@ -1,5 +1,16 @@
 #!/bin/bash
-. /usr/local/lib/gce-funcs
+GCE_FUNCS=${GCE_FUNCS:-/usr/local/lib/gce-funcs}
+if test -f "$GCE_FUNCS" ; then
+    . "$GCE_FUNCS"
+fi
+
+RUN_DIR=${RUN_DIR:-/run}
+RESULTS=${RESULTS:-/results}
+WWW_DIR=${WWW_DIR:-/var/www}
+GCE_CONSOLE=${GCE_CONSOLE:-/dev/console}
+GCE_ADD_METADATA=${GCE_ADD_METADATA:-/usr/local/lib/gce-add-metadata}
+SYNCFS_BIN=${SYNCFS_BIN:-/root/xfstests/bin/syncfs}
+LOGGER_CMD=${LOGGER_CMD:-logger}
 
 FORCE=
 if test "$1" = "--force" ; then
@@ -7,56 +18,95 @@ if test "$1" = "--force" ; then
     shift
 fi
 
-if test -z "$HOOK_ARG"	# prevent recursion
+if test -z "${HOOK_ARG:-}" && type run_hooks >/dev/null 2>&1	# prevent recursion
 then
     run_hooks logger "$*"
 fi
 
+raw_msg=$(printf '%s' "$*" | tr '\r\n' '  ')
 is_test=
-status=$(echo "$*" | sed -e 's/^run xfstest //')
-if echo "$*" | grep -q "^run xfstest "
+test_name=
+progress_str=
+status=$(printf '%s' "$raw_msg" | sed -e 's/^run xfstest //')
+if printf '%s' "$raw_msg" | grep -q "^run xfstest "
 then
     is_test="y"
-    echo "$status" >> $RESULT_BASE/completed
+    test_name=$(printf '%s' "$status" | awk '{print $1}')
+    echo "$status" >> "$RESULT_BASE/completed"
 
-    if test ! -f $RESULT_BASE/rpt_status -o \
-		! -f $RESULT_BASE/tests-to-run -o \
-		! -f $RESULT_BASE/completed
+    if test ! -f "$RESULT_BASE/rpt_status" -o \
+		! -f "$RESULT_BASE/tests-to-run" -o \
+		! -f "$RESULT_BASE/completed"
     then
-	status="--% $status"
+	progress_str="--%"
     else
-	rpt_status=$(cat $RESULT_BASE/rpt_status)
+	rpt_status=$(cat "$RESULT_BASE/rpt_status")
 	current_rpt=${rpt_status%%/*}
 	total_rpt=${rpt_status##*/}
-	total_tests=$(cat $RESULT_BASE/tests-to-run | sort | uniq | wc -l)
-	count_completed=$(cat $RESULT_BASE/completed | sort | uniq | wc -l)
+	total_tests=$(cat "$RESULT_BASE/tests-to-run" | sort | uniq | wc -l)
+	count_completed=$(cat "$RESULT_BASE/completed" | sort | uniq | wc -l)
 
-	progress=$(( ( ( $current_rpt - 1 ) * $total_tests + $count_completed ) * 100  / ( $total_tests * $total_rpt ) ))
-	status="$progress% $status"
+	if test "$total_tests" -gt 0 -a "$total_rpt" -gt 0 ; then
+	    progress=$(( ( ( $current_rpt - 1 ) * $total_tests + $count_completed ) * 100 / ( $total_tests * $total_rpt ) ))
+	    progress_str="${progress}%"
+	else
+	    progress_str="--%"
+	fi
     fi
+    status="$progress_str $status"
 
     # sync completed file
-    /root/xfstests/bin/syncfs $RESULT_BASE
+    test -x "$SYNCFS_BIN" && "$SYNCFS_BIN" "$RESULT_BASE"
 fi
 
-if test -f /run/fstest-config
+cfg=
+if test -f "$RUN_DIR/fstest-config"
 then
-    cfg="$(cat /run/fstest-config)"
+    cfg="$(tr -d '\r\n' < "$RUN_DIR/fstest-config")"
     status="$cfg $status"
 fi
 
-# force first test to upload it's test status and wait for it to finish
-if test -n "$is_test" -a ! -s /run/last_logged; then
-    /usr/local/lib/gce-add-metadata "status=$(date +%H:%M) $status"
-    echo "Started testing" > /run/last_logged
-elif test -n "$FORCE" -o -z "$(find /run/last_logged -mmin -1 -print 2> /dev/null)"
+flavor=
+if type detect_kernel_flavor >/dev/null 2>&1 ; then
+    flavor=$(detect_kernel_flavor 2>/dev/null | tr -d '\r\n' || true)
+fi
+
+ts=$(date +%s)
+hhmm=$(date -d "@$ts" +%H:%M 2>/dev/null || date +%H:%M)
+
+# Emit an unthrottled single-line structured event to the serial console so
+# the LTM can track every test start and phase change without metadata rate
+# limits.
+if test -n "$GCE_CONSOLE" -a -w "$GCE_CONSOLE" ; then
+    if test -n "$is_test" ; then
+	printf 'GCE-XFSTESTS-EVENT: v1 kind=test ts=%s cfg=%s flavor=%s test=%s progress=%s | %s %s\n' \
+	    "$ts" "${cfg:--}" "${flavor:--}" "${test_name:--}" "${progress_str:---%}" "$hhmm" "$status" \
+	    >> "$GCE_CONSOLE" 2>/dev/null || true
+    else
+	printf 'GCE-XFSTESTS-EVENT: v1 kind=status ts=%s cfg=%s flavor=%s | %s %s\n' \
+	    "$ts" "${cfg:--}" "${flavor:--}" "$hhmm" "$status" \
+	    >> "$GCE_CONSOLE" 2>/dev/null || true
+    fi
+fi
+
+# Keep rate-limited GCE metadata status updates for gce-xfstests ls -l
+# (standalone non-LTM runs) and legacy LTM fallback.
+# Force first test to upload its test status and wait for it to finish.
+if test -n "$is_test" -a ! -s "$RUN_DIR/last_logged"; then
+    "$GCE_ADD_METADATA" "status=$hhmm $status"
+    echo "Started testing" > "$RUN_DIR/last_logged"
+elif test -n "$FORCE" -o -z "$(find "$RUN_DIR/last_logged" -mmin -1 -print 2> /dev/null)"
 then
-    /usr/local/lib/gce-add-metadata "status=$(date +%H:%M) $status" &
-    touch /run/last_logged
+    "$GCE_ADD_METADATA" "status=$hhmm $status" &
+    touch "$RUN_DIR/last_logged"
 fi
 umask 022
-echo $(date +%s) "$status" > /var/www/statusz
-echo $(date +%H:%M) "$status" > /var/www/status
-echo "$status" > /results/status
-/root/xfstests/bin/syncfs /results/status
-logger $cfg "$*"
+if test -d "$WWW_DIR" ; then
+    echo "$ts" "$status" > "$WWW_DIR/statusz"
+    echo "$hhmm" "$status" > "$WWW_DIR/status"
+fi
+if test -d "$RESULTS" ; then
+    echo "$status" > "$RESULTS/status"
+    test -x "$SYNCFS_BIN" && "$SYNCFS_BIN" "$RESULTS/status"
+fi
+"$LOGGER_CMD" $cfg "$raw_msg"
