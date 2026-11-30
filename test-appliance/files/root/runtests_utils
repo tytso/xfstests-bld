@@ -683,3 +683,133 @@ function runtests_save_results_tar()
 	    xz -6e > "$RETDIR/results.tar.xz"
     fi
 }
+
+function fetch_config_test_times()
+{
+    local fs="$1"
+    local tc="$2"
+    local result_base="$3"
+    local tmp_dir="${TEST_TIME_TMPDIR:-/tmp}"
+    local flavor=""
+    if type detect_kernel_flavor >/dev/null 2>&1 ; then
+	flavor=$(detect_kernel_flavor)
+    fi
+    local tt_name="$fs.$tc${flavor:+.$flavor}"
+    local seed_file="$tmp_dir/test-times.$tt_name"
+    local gs_uri="gs://$GS_BUCKET/test-times/$tt_name"
+
+    mkdir -p "$tmp_dir" "$result_base"
+    rm -f "$seed_file"
+
+    if ! gcs_cp "$gs_uri" "$seed_file" >& /dev/null ; then
+	rm -f "$seed_file"
+	if test -z "$flavor" ; then
+	    local legacy_tar="$tmp_dir/check-time.tar.gz"
+	    local legacy_miss="$tmp_dir/check-time.tar.gz.missing"
+	    if test ! -f "$legacy_tar" -a ! -f "$legacy_miss" ; then
+		if ! gcs_cp "gs://$GS_BUCKET/check-time.tar.gz" "$legacy_tar" >& /dev/null ; then
+		    rm -f "$legacy_tar"
+		    touch "$legacy_miss"
+		fi
+	    fi
+	    if test -f "$legacy_tar" ; then
+		local legacy_dir="$tmp_dir/legacy-check-time"
+		mkdir -p "$legacy_dir"
+		if test ! -f "$legacy_dir/.extracted" ; then
+		    tar -C "$legacy_dir" -xzf "$legacy_tar" 2>/dev/null || true
+		    touch "$legacy_dir/.extracted"
+		fi
+		if test -s "$legacy_dir/check.time.$fs.$tc" ; then
+		    cp "$legacy_dir/check.time.$fs.$tc" "$seed_file"
+		elif test -s "$legacy_dir/check.time.$tc" ; then
+		    cp "$legacy_dir/check.time.$tc" "$seed_file"
+		fi
+	    fi
+	fi
+    fi
+
+    if test -s "$seed_file" -a -x "$BIN_DIR/update_test_times" ; then
+	"$BIN_DIR/update_test_times" to-check-time "$seed_file" "$result_base/check.time" || true
+    fi
+}
+
+function upload_config_test_times()
+{
+    local fs="$1"
+    local tc="$2"
+    local result_base="$3"
+    local tmp_dir="${TEST_TIME_TMPDIR:-/tmp}"
+
+    # Avoid polluting normal EWMA baselines with artificially long soak or
+    # CPU/memory-stressed runs.
+    if test -n "${SOAK_DURATION:-}" -o -n "${FSTESTSTR:-}" ; then
+	return 0
+    fi
+    if test ! -s "$result_base/results.xml" -a ! -s "$result_base/check.time" ; then
+	return 0
+    fi
+    if test ! -x "$BIN_DIR/update_test_times" ; then
+	return 0
+    fi
+
+    local flavor=""
+    if type detect_kernel_flavor >/dev/null 2>&1 ; then
+	flavor=$(detect_kernel_flavor)
+    fi
+    local tt_name="$fs.$tc${flavor:+.$flavor}"
+    local gs_uri="gs://$GS_BUCKET/test-times/$tt_name"
+    local seed_file="$tmp_dir/test-times.$tt_name"
+    local base_file="$tmp_dir/test-times.$tt_name.base"
+    local merged_file="$tmp_dir/test-times.$tt_name.new"
+    local err_file="$tmp_dir/test-times.$tt_name.err"
+    local xml_args=()
+    if test -s "$result_base/results.xml" ; then
+	xml_args=(--results-xml "$result_base/results.xml")
+    fi
+
+    mkdir -p "$tmp_dir"
+    touch "$result_base/check.time"
+
+    local attempt gen
+    for attempt in 1 2 3 ; do
+	gen=""
+	if type gcs_object_generation >/dev/null 2>&1 ; then
+	    gen=$(gcs_object_generation "$gs_uri")
+	fi
+	if [[ "$gen" =~ ^[0-9]+$ ]] && test "$gen" != "0" ; then
+	    if ! gcs_cp "$gs_uri" "$base_file" >& /dev/null ; then
+		continue
+	    fi
+	else
+	    gen="0"
+	    if test -z "$flavor" -a -s "$seed_file" ; then
+		cp "$seed_file" "$base_file"
+	    else
+		: > "$base_file"
+	    fi
+	fi
+
+	if ! "$BIN_DIR/update_test_times" merge-ewma \
+		--alpha "${TEST_TIMES_ALPHA:-0.25}" \
+		"${xml_args[@]}" \
+		"$base_file" "$result_base/check.time" "$merged_file"
+	then
+	    break
+	fi
+	if test ! -s "$merged_file" ; then
+	    break
+	fi
+
+	if gcs_cp --if-generation-match="$gen" "$merged_file" "$gs_uri" 2> "$err_file" ; then
+	    break
+	fi
+	if test "$attempt" -lt 3 && \
+		grep -Eiq 'PreconditionFailed|precondition|412|generation' "$err_file"
+	then
+	    continue
+	fi
+	echo "Warning: failed to update $gs_uri: $(head -n 1 "$err_file")"
+	break
+    done
+    rm -f "$base_file" "$merged_file" "$err_file"
+}

@@ -515,6 +515,9 @@ do
 	    show_mount_opts
 	fi
 	gce_run_hooks fs-config-begin $TC
+	if test -n "$RUN_ON_GCE" -a ! -s "$RESULT_BASE/check.time" ; then
+	    fetch_config_test_times "$FS" "$TC" "$RESULT_BASE"
+	fi
 	RPT_START=1
 	if test -f "$RESULT_BASE/rpt_status"; then
 	    RPT_START=$(cat "$RESULT_BASE/rpt_status" | sed 's:/.*::g')
@@ -584,28 +587,7 @@ do
 	rm -f "$RESULT_BASE/rpt_status"
 	if test -n "$RUN_ON_GCE"
 	then
-	    gcs_cp "gs://$GS_BUCKET/check-time.tar.gz" /tmp >& /dev/null
-	    if test -f /tmp/check-time.tar.gz
-	    then
-		tar -C /tmp -xzf /tmp/check-time.tar.gz
-	    fi
-	    check_time="/tmp/check.time.$FS.$TC"
-	    if test ! -f "$check_time" -a -f "/tmp/check.time.$TC"; then
-		mv "/tmp/check.time.$TC" "$check_time"
-	    fi
-	    touch "$RESULT_BASE/check.time" "$check_time"
-	    cat "$check_time" "$RESULT_BASE/check.time" \
-		| awk '
-	{ t[$1] = $2 }
-END	{ if (NR > 0) {
-	    for (i in t) print i " " t[i]
-	  }
-	}' \
-		| sort > "${check_time}.new"
-	    mv "${check_time}.new" "$check_time"
-	    (cd /tmp ; tar -cf - check.time.* | gzip -9 \
-						     > /tmp/check-time.tar.gz)
-	    gcs_cp /tmp/check-time.tar.gz "gs://$GS_BUCKET" >& /dev/null
+	    upload_config_test_times "$FS" "$TC" "$RESULT_BASE"
 	fi
 	if test ! -f /.dockerenv -a -w /proc/sys/vm/drop_caches ; then
 	    echo 3 > /proc/sys/vm/drop_caches

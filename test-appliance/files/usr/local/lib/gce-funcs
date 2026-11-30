@@ -242,6 +242,57 @@ function gcs_list_direct_objects ()
     gcs_ls "gs://$GS_BUCKET/$dir/" 2>/dev/null | grep -Ev '(/|^$)$'
 }
 
+function gcs_object_generation ()
+{
+    gcloud storage objects describe --format="value(generation)" "$1" 2>/dev/null
+}
+
+function detect_kernel_flavor ()
+{
+    local run_dir="${RUN_DIR:-/run}"
+    local cache="$run_dir/kernel-flavor"
+    if test -f "$cache" ; then
+	cat "$cache"
+	return 0
+    fi
+
+    local has_kasan=""
+    local has_lockdep=""
+    local proc_cfg="${PROC_CONFIG_GZ:-/proc/config.gz}"
+    local krel="${KERNEL_RELEASE:-$(uname -r)}"
+    local boot_cfg="${BOOT_CONFIG_FILE:-/boot/config-$krel}"
+
+    if test -r "$proc_cfg" ; then
+	zgrep -qx 'CONFIG_KASAN=y' "$proc_cfg" 2>/dev/null && has_kasan="yes"
+	zgrep -Eqx 'CONFIG_(PROVE_LOCKING|LOCKDEP)=y' "$proc_cfg" 2>/dev/null && has_lockdep="yes"
+    elif test -r "$boot_cfg" ; then
+	grep -qx 'CONFIG_KASAN=y' "$boot_cfg" 2>/dev/null && has_kasan="yes"
+	grep -Eqx 'CONFIG_(PROVE_LOCKING|LOCKDEP)=y' "$boot_cfg" 2>/dev/null && has_lockdep="yes"
+    else
+	test -d "${SYS_KASAN_DIR:-/sys/kernel/debug/kasan}" && has_kasan="yes"
+	test -e "${PROC_LOCKDEP:-/proc/lockdep}" && has_lockdep="yes"
+	case "$krel" in
+	    *-kasan|*-kasan-*) has_kasan="yes" ;;
+	esac
+	case "$krel" in
+	    *-lockdep|*-lockdep-*) has_lockdep="yes" ;;
+	esac
+    fi
+
+    local flavor=""
+    if test -n "$has_kasan" ; then
+	flavor="kasan"
+    fi
+    if test -n "$has_lockdep" ; then
+	flavor="${flavor:+$flavor+}lockdep"
+    fi
+
+    if test -d "$run_dir" -a -w "$run_dir" ; then
+	printf '%s\n' "$flavor" > "$cache" 2>/dev/null || true
+    fi
+    printf '%s\n' "$flavor"
+}
+
 function extract_config_gce_project ()
 {
     sed -n -E \

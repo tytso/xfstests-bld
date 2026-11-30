@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Translate and EWMA-merge per-config xfstests test-times files.
+
+Subcommands:
+  to-check-time <in_test_times> <out_check_time>
+      Convert floating-point seconds to rounded non-negative integer seconds
+      expected by xfstests ./check.
+
+  merge-ewma [--alpha 0.25] [--results-xml <results.xml>]
+             <old_test_times> <check_time> <out_test_times>
+      Fold newly measured passing test durations into an existing floating-point
+      test-times file using Exponential Weighted Moving Average (EWMA):
+          new = (1 - alpha) * old + alpha * observed
+      When --results-xml is provided, only tests that actually ran and passed in
+      results.xml are folded so untouched seeded entries in check.time do not
+      decay toward rounded integers.
+"""
+
+import argparse
+import math
+import os
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+PSEUDO_TESTS = frozenset({"preempted", "timeout", "setup", "aborted"})
+
+
+def parse_times_file(path: str) -> dict[str, float]:
+    """Read '<test> <seconds>' entries from path, skipping malformed lines."""
+    times: dict[str, float] = {}
+    if not path or not os.path.exists(path):
+        return times
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name = parts[0]
+            try:
+                val = float(parts[1])
+            except ValueError:
+                continue
+            if not math.isfinite(val) or val < 0.0:
+                continue
+            times[name] = val
+    return times
+
+
+def parse_passing_xml_observations(
+    xml_path: str, check_fallback: dict[str, float]
+) -> list[tuple[str, float]] | None:
+    """Return ordered (test_name, seconds) for passing real tests in results.xml.
+
+    Returns None if xml_path cannot be parsed so callers can decide whether to
+    fall back to check.time.
+    """
+    try:
+        tree = ET.parse(xml_path)
+    except (OSError, ET.ParseError):
+        return None
+    root = tree.getroot()
+    if root.tag == "testsuite":
+        suites = [root]
+    elif root.tag == "testsuites":
+        suites = root.findall("testsuite")
+    else:
+        return None
+
+    observations: list[tuple[str, float]] = []
+    for suite in suites:
+        for tc in suite.findall("testcase"):
+            name = (tc.attrib.get("name") or "").strip()
+            if not name or name in PSEUDO_TESTS:
+                continue
+            if (
+                tc.find("failure") is not None
+                or tc.find("error") is not None
+                or tc.find("skipped") is not None
+            ):
+                continue
+            obs: float | None = None
+            raw_time = tc.attrib.get("time")
+            if raw_time is not None and raw_time.strip() != "":
+                try:
+                    val = float(raw_time)
+                    if math.isfinite(val) and val >= 0.0:
+                        obs = val
+                except ValueError:
+                    obs = None
+            if obs is None and name in check_fallback:
+                obs = check_fallback[name]
+            if obs is not None:
+                observations.append((name, obs))
+    return observations
+
+
+def atomic_write_lines(out_path: str, lines: list[str]) -> None:
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".test-times.", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_to_check_time(args: argparse.Namespace) -> int:
+    times = parse_times_file(args.in_file)
+    lines = [f"{name} {int(times[name] + 0.5)}\n" for name in sorted(times)]
+    atomic_write_lines(args.out_file, lines)
+    return 0
+
+
+def cmd_merge_ewma(args: argparse.Namespace) -> int:
+    alpha = args.alpha
+    if not math.isfinite(alpha) or alpha <= 0.0 or alpha > 1.0:
+        print(f"update_test_times: invalid alpha {alpha!r}", file=sys.stderr)
+        return 2
+
+    ewma = parse_times_file(args.old_file)
+    check_map = parse_times_file(args.check_time)
+
+    observations: list[tuple[str, float]]
+    if args.results_xml and os.path.exists(args.results_xml):
+        parsed = parse_passing_xml_observations(args.results_xml, check_map)
+        if parsed is not None:
+            observations = parsed
+        else:
+            observations = sorted(check_map.items())
+    else:
+        observations = sorted(check_map.items())
+
+    for name, obs in observations:
+        if name in ewma:
+            ewma[name] = (1.0 - alpha) * ewma[name] + alpha * obs
+        else:
+            ewma[name] = obs
+
+    lines = [f"{name} {ewma[name]:.2f}\n" for name in sorted(ewma)]
+    atomic_write_lines(args.out_file, lines)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Translate and EWMA-merge per-config xfstests timing files."
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_to = sub.add_parser(
+        "to-check-time",
+        help="Convert floating-point test-times to integer check.time",
+    )
+    p_to.add_argument("in_file", help="Input floating-point test-times file")
+    p_to.add_argument("out_file", help="Output integer check.time file")
+    p_to.set_defaults(func=cmd_to_check_time)
+
+    p_merge = sub.add_parser(
+        "merge-ewma",
+        help="Merge observed passing durations into floating-point test-times via EWMA",
+    )
+    p_merge.add_argument(
+        "--alpha",
+        type=float,
+        default=0.25,
+        help="EWMA smoothing factor in (0, 1] (default: 0.25)",
+    )
+    p_merge.add_argument(
+        "--results-xml",
+        default="",
+        help="JUnit results.xml identifying passing tests from this run",
+    )
+    p_merge.add_argument("old_file", help="Existing floating-point test-times file")
+    p_merge.add_argument("check_time", help="Post-run check.time file")
+    p_merge.add_argument("out_file", help="Output merged floating-point test-times file")
+    p_merge.set_defaults(func=cmd_merge_ewma)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
