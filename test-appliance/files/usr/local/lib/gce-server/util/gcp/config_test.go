@@ -140,3 +140,10 @@ func TestUpdateConcurrentAccessAndErrorPreservation(t *testing.T) {
 		t.Fatalf("expected existing GceConfig to be preserved on error, got %q (err=%v)", proj, err)
 	}
 }
+
+func TestReadObjectUninitializedBucket(t *testing.T) {
+	svc := &Service{}
+	if _, err := svc.ReadObject("test-times/ext4.4k", 1024); err == nil {
+		t.Fatal("expected ReadObject to fail when GS bucket is not initialized")
+	}
+}

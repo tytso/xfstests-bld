@@ -459,6 +459,30 @@ func (gce *Service) UploadFile(localPath string, gsPath string) error {
 	return nil
 }
 
+// ReadObject downloads up to maxBytes from a GCS object in the service's bucket.
+// Returns storage.ErrObjectNotExist if the object does not exist.
+func (gce *Service) ReadObject(gsPath string, maxBytes int64) ([]byte, error) {
+	if gce.bucket == nil {
+		return nil, fmt.Errorf("GS client is not initialized")
+	}
+	r, err := gce.bucket.Object(gsPath).NewReader(gce.ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	if maxBytes > 0 {
+		data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("object %s exceeds maximum size of %d bytes", gsPath, maxBytes)
+		}
+		return data, nil
+	}
+	return io.ReadAll(r)
+}
+
 // NotFound returns true if err is 404 not found.
 func NotFound(err error) bool {
 	if err != nil {

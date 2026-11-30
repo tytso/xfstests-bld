@@ -245,18 +245,25 @@ func TestCmdOfflineValidationAndSanitization(t *testing.T) {
 
 	// Aliases and file systems without an alias function.
 	for cmdline, want := range map[string]map[string][]string{
-		"ltm -c overlay":              {"overlay": {"small"}},
-		"ltm -c ext4:overlay/default": {"ext4:overlay": {"small"}},
-		"ltm -c xfs/default,xfs/4k":   {"xfs": {"4k"}},
-		"ltm -c plainfs":              {"plainfs": {"default"}},
-		"ltm -c plainfs/all":          {"plainfs": {"default"}},
+		"ltm -c overlay":                                        {"overlay": {"small"}},
+		"ltm -c ext4:overlay/default":                           {"ext4:overlay": {"small"}},
+		"ltm -c xfs/default,xfs/4k":                             {"xfs": {"4k"}},
+		"ltm -c plainfs":                                        {"plainfs": {"default"}},
+		"ltm -c plainfs/all":                                    {"plainfs": {"default"}},
+		"ltm -c xfs/4k --stall-gate 0 --no-per-test-timeout":    {"xfs": {"4k"}},
+		"ltm -c xfs/4k --stall-gate=180 --monitor-timeout 30m":  {"xfs": {"4k"}},
 	} {
-		_, configs, err := Cmd(cmdline)
+		validArgs, configs, err := Cmd(cmdline)
 		if err != nil {
 			t.Errorf("Cmd(%q) returned unexpected error: %v", cmdline, err)
 		}
 		if !reflect.DeepEqual(configs, want) {
 			t.Errorf("Unmatched configs for %q: want %v, got %v", cmdline, want, configs)
+		}
+		for _, arg := range validArgs {
+			if strings.HasPrefix(arg, "--stall-gate") || arg == "--no-per-test-timeout" || strings.HasPrefix(arg, "--monitor-timeout") {
+				t.Errorf("Cmd(%q) leaked LTM-only flag %q into validArgs %v", cmdline, arg, validArgs)
+			}
 		}
 	}
 

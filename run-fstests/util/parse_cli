@@ -95,8 +95,17 @@ print_help ()
     if flavor_in gce ; then
 	echo "	--monitor-timeout time"
 	echo "			- LTM option to reboot test VM if no status update"
-	echo "			after specified time. Accepted time suffixes include"
-	echo "			\"h\", \"m\", \"s\""
+	echo "			after specified time (also ceiling for per-test"
+	echo "			timeouts). Accepted time suffixes include \"h\","
+	echo "			\"m\", \"s\""
+	echo "	--no-per-test-timeout"
+	echo "			- LTM option to disable per-test timeouts and use"
+	echo "			a fixed --monitor-timeout for all tests"
+	echo "	--stall-gate time"
+	echo "			- LTM option to set stall-gate grace after a kernel"
+	echo "			oops/lockup/hung-task before rebooting (default 3m;"
+	echo "			0 disables stall-gate and reboots immediately; bare"
+	echo "			number is seconds, or suffix s/m/h)"
 	echo "	--watch branch	- LTM option to watch a git branch"
 	echo "	--watch-skip-initial"
 	echo "			- LTM option to skip initial test run when watching"
@@ -513,6 +522,39 @@ validate_monitor_timeout()
     fi
 }
 
+validate_stall_gate()
+{
+    local raw="$1"
+    local opt="${2:---stall-gate}"
+    local bare_re dur_re
+    local LC_ALL=C
+
+    if test -z "$raw" ; then
+	echo 1>&2 "Invalid $opt: stall_gate must not be empty"
+	exit_code=1
+	exit 1
+    fi
+    case "$raw" in
+	-*)
+	    echo 1>&2 "Invalid $opt '$raw': stall_gate must be non-negative"
+	    exit_code=1
+	    exit 1
+	    ;;
+	*[[:space:][:cntrl:]]*)
+	    echo 1>&2 "Invalid $opt: stall_gate must not contain whitespace or control characters"
+	    exit_code=1
+	    exit 1
+	    ;;
+    esac
+    bare_re='^([0-9]+(\.[0-9]*)?|\.[0-9]+)$'
+    dur_re='^(([0-9]+(\.[0-9]*)?|\.[0-9]+)(s|m|h))+$'
+    if [[ ! "$raw" =~ $bare_re ]] && [[ ! "$raw" =~ $dur_re ]] ; then
+	echo 1>&2 "Invalid $opt '$raw': expected non-negative duration in s, m, or h (or bare seconds)"
+	exit_code=1
+	exit 1
+    fi
+}
+
 validate_build_opts()
 {
     local opts="$1"
@@ -655,6 +697,7 @@ no-email
 no-insert
 no-junit-email
 no-log
+no-per-test-timeout
 no-preemptible
 no-spot-fallback
 no-spot
@@ -673,6 +716,7 @@ primary_fstype:
 repo:
 skip-kernel-arch-probe
 soak-duration:
+stall-gate:
 stress-mem:
 stress-opts:
 testrunid:
@@ -1270,6 +1314,15 @@ while (( $# >= 1 )); do
 	--monitor-timeout) shift
 	    validate_monitor_timeout "$1" "--monitor-timeout"
 	    MONITOR_TIMEOUT="$1"
+	    ;;
+	--no-per-test-timeout)
+	    supported_flavors gce
+	    NO_PER_TEST_TIMEOUT=yes
+	    ;;
+	--stall-gate) shift
+	    supported_flavors gce
+	    validate_stall_gate "$1" "--stall-gate"
+	    STALL_GATE="$1"
 	    ;;
 	--)
 	    shift

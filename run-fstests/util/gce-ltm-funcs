@@ -143,6 +143,8 @@ function send_to_ltm() {
 	    --arg kbuild_opts "${KBUILD_OPTS:-}" \
 	    --arg arch "${ARCH:-}" \
 	    --arg monitor_timeout "${MONITOR_TIMEOUT:-}" \
+	    --arg stall_gate "${STALL_GATE:-}" \
+	    --arg no_per_test_timeout "${NO_PER_TEST_TIMEOUT:-}" \
 	    --arg test_run_id "${TESTRUNID:-}" \
 	    '({}
 	      + (if $no_region_shard != "" then {no_region_shard: true} else {} end)
@@ -163,6 +165,8 @@ function send_to_ltm() {
 	      + (if $kbuild_opts != "" then {kbuild_opts: $kbuild_opts} else {} end)
 	      + (if $arch != "" then {arch: $arch} else {} end)
 	      + (if $monitor_timeout != "" then {monitor_timeout: $monitor_timeout} else {} end)
+	      + (if $stall_gate != "" then {stall_gate: $stall_gate} else {} end)
+	      + (if $no_per_test_timeout != "" then {no_per_test_timeout: true} else {} end)
 	      + (if $test_run_id != "" then {test_run_id: $test_run_id} else {} end)
 	     ) as $opts
 	     | if ($opts | length) > 0 then

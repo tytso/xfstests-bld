@@ -384,6 +384,30 @@ func TestValidateEmailArchTimeoutAndBuildOpts(t *testing.T) {
 		}
 	}
 
+	for raw, want := range map[string]time.Duration{
+		"0":       0,
+		"0s":      0,
+		"0m":      0,
+		"0h":      0,
+		"180":     180 * time.Second,
+		"1.5":     1500 * time.Millisecond,
+		"45s":     45 * time.Second,
+		"3m":      3 * time.Minute,
+		"1h":      time.Hour,
+		"1m30s":   90 * time.Second,
+		"1h30m5s": time.Hour + 30*time.Minute + 5*time.Second,
+	} {
+		got, err := ValidateStallGate(raw)
+		if err != nil || got != want {
+			t.Errorf("ValidateStallGate(%q) = (%v, %v), want (%v, nil)", raw, got, err, want)
+		}
+	}
+	for _, badGate := range []string{"", "-1", "-3m", "+3m", "5ms", "10us", "100ns", "1d", "3m 5s", ".", "s", "bogus"} {
+		if _, err := ValidateStallGate(badGate); err == nil {
+			t.Errorf("expected ValidateStallGate(%q) to fail, got nil", badGate)
+		}
+	}
+
 	for _, validOpt := range []string{"", "--kasan,--lockdep", "--oldconfig --no-dpkg -j 8", "LLVM=1"} {
 		if err := ValidateBuildOpts(validOpt); err != nil {
 			t.Errorf("expected ValidateBuildOpts(%q) to succeed, got: %v", validOpt, err)

@@ -150,9 +150,11 @@ type UserOptions struct {
 	KConfig         string `json:"kconfig"`
 	KConfigOpts     string `json:"kconfig_opts"`
 	KbuildOpts      string `json:"kbuild_opts"`
-	Arch            string `json:"arch"`
-	MonitorTimeout  string `json:"monitor_timeout"`
-	TestRunID       string `json:"test_run_id"`
+	Arch             string `json:"arch"`
+	MonitorTimeout   string `json:"monitor_timeout"`
+	StallGate        string `json:"stall_gate,omitempty"`
+	NoPerTestTimeout bool   `json:"no_per_test_timeout,omitempty"`
+	TestRunID        string `json:"test_run_id"`
 }
 
 // InternalOptions contains configs used by LTM and KCS internally.
@@ -586,6 +588,13 @@ func ParseTaskRequest(w http.ResponseWriter, r *http.Request, internal bool) (Ta
 	if c.Options.MonitorTimeout != "" {
 		if _, err := check.ValidateMonitorTimeout(c.Options.MonitorTimeout); err != nil {
 			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid monitor_timeout: %v", err))
+			return c, err
+		}
+	}
+
+	if c.Options.StallGate != "" {
+		if _, err := check.ValidateStallGate(c.Options.StallGate); err != nil {
+			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid stall_gate: %v", err))
 			return c, err
 		}
 	}

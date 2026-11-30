@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -497,6 +498,34 @@ func ValidateMonitorTimeout(raw string) (time.Duration, error) {
 	}
 	if d <= 0 {
 		return 0, fmt.Errorf("monitor_timeout %q must be greater than zero", raw)
+	}
+	return d, nil
+}
+
+var (
+	stallGateBareNumberRe = regexp.MustCompile(`^([0-9]+(\.[0-9]*)?|\.[0-9]+)$`)
+	stallGateDurationRe   = regexp.MustCompile(`^(([0-9]+(\.[0-9]*)?|\.[0-9]+)(s|m|h))+$`)
+)
+
+// ValidateStallGate parses and validates a non-negative stall-gate timeout.
+// Supported units are s, m, and h; a bare number is interpreted as seconds.
+// A zero value (e.g. "0" or "0s") is valid and disables the stall gate.
+func ValidateStallGate(raw string) (time.Duration, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("stall_gate must not be empty")
+	}
+	normalized := raw
+	if stallGateBareNumberRe.MatchString(raw) {
+		normalized = raw + "s"
+	} else if !stallGateDurationRe.MatchString(raw) {
+		return 0, fmt.Errorf("invalid stall_gate %q: expected non-negative duration in s, m, or h (or bare seconds)", raw)
+	}
+	d, err := time.ParseDuration(normalized)
+	if err != nil {
+		return 0, fmt.Errorf("invalid stall_gate %q: %w", raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("stall_gate %q must be non-negative", raw)
 	}
 	return d, nil
 }

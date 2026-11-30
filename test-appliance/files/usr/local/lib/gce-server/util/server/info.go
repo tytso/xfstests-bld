@@ -51,6 +51,8 @@ type ShardInfo struct {
 	State       string `json:"state"`
 	Percent     int    `json:"percent"`
 	Time        string `json:"since_update"`
+	Timeout     string `json:"monitor_timeout,omitempty"`
+	LastAnomaly string `json:"last_anomaly,omitempty"`
 	Result      string `json:"test_result"`
 }
 
@@ -59,14 +61,24 @@ func (s ShardInfo) String() string {
 	if s.MachineType != "" {
 		mtLine = fmt.Sprintf("\tMACHINE TYPE:\t%s\n", s.MachineType)
 	}
+	timeoutLine := ""
+	if s.Timeout != "" {
+		timeoutLine = fmt.Sprintf("\tMONITOR TIMEOUT:\t%s\n", s.Timeout)
+	}
+	anomalyLine := ""
+	if s.LastAnomaly != "" {
+		anomalyLine = fmt.Sprintf("\tLAST ANOMALY:\t%s\n", s.LastAnomaly)
+	}
 	return fmt.Sprintf(
-		"------------SHARD INFO %s------------\n\tCONFIG:\t%s\n\tZONE:\t%s\n%s\tVM STATUS:\t%s\n\tSINCE LAST UPDATE:\t%s\n\tTEST STATUS:\t%s\n",
+		"------------SHARD INFO %s------------\n\tCONFIG:\t%s\n\tZONE:\t%s\n%s\tVM STATUS:\t%s\n\tSINCE LAST UPDATE:\t%s\n%s%s\tTEST STATUS:\t%s\n",
 		s.ID,
 		s.Config,
 		s.Zone,
 		mtLine,
 		s.Status,
 		s.Time,
+		timeoutLine,
+		anomalyLine,
 		s.Result,
 	)
 }

@@ -21,6 +21,7 @@ var xfsPath = "/root"
 var invalidBools = []string{
 	"ltm",
 	"--no-region-shard",
+	"--no-per-test-timeout",
 	"--no-email",
 	"--no-junit-email",
 	"--watch-skip-initial",
@@ -55,6 +56,7 @@ var invalidOpts = []string{
 	"--bisect-good",
 	"--bisect-bad",
 	"--monitor-timeout",
+	"--stall-gate",
 }
 
 /*

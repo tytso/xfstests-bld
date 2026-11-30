@@ -32,9 +32,9 @@ _xfstests_bld_completions() {
 	--gce-disk-spec --gce-network --gce-zone --gs-bucket --hooks \
 	--image-family --image-project --instance-name --junit-email \
 	--local-ssd --local-ssd-nvme --modules \
-	--no-preemptible --no-spot-fallback --no-spot --no-region-shard \
+	--no-per-test-timeout --no-preemptible --no-spot-fallback --no-spot --no-region-shard \
 	--no-vm-timeout --pmem-device --pts-size --preemptible --spot \
-	--spot-fallback --repo \
+	--spot-fallback --stall-gate --repo \
 	--oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa \
 	--stress-mem --stress-opts --testrunid --unwatch \
 	--vm-timeout --watch --watch-skip-initial"

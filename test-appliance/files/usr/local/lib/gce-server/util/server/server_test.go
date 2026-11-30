@@ -207,14 +207,22 @@ func TestParseTaskRequestEmailArchTimeoutAndBuildOptsValidation(t *testing.T) {
 			ReportEmail:     "tytso@mit.edu",
 			ReportFailEmail: "tytso@mit.edu, alerts@google.com",
 			JunitEmail:      "junit@google.com",
-			Arch:            "arm64",
-			MonitorTimeout:  "30m",
-			KConfigOpts:     "--kasan,--lockdep",
-			KbuildOpts:      "--oldconfig -j 8",
+			Arch:             "arm64",
+			MonitorTimeout:   "30m",
+			StallGate:        "0",
+			NoPerTestTimeout: true,
+			KConfigOpts:      "--kasan,--lockdep",
+			KbuildOpts:       "--oldconfig -j 8",
 		},
 	}, false)
 	if err != nil || rec.Code != http.StatusOK {
 		t.Fatalf("expected valid options to succeed, got code=%d err=%v", rec.Code, err)
+	}
+	for _, goodGate := range []string{"0", "180", "3m", "1h30m"} {
+		rec, _, err := postTaskRequestForTest(t, TaskRequest{Options: &UserOptions{StallGate: goodGate}}, false)
+		if err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("expected StallGate %q to succeed, got code=%d err=%v", goodGate, rec.Code, err)
+		}
 	}
 
 	badCases := []UserOptions{
@@ -225,6 +233,11 @@ func TestParseTaskRequestEmailArchTimeoutAndBuildOptsValidation(t *testing.T) {
 		{MonitorTimeout: "0s"},
 		{MonitorTimeout: "-10m"},
 		{MonitorTimeout: "bogus"},
+		{StallGate: "-1"},
+		{StallGate: "-3m"},
+		{StallGate: "5ms"},
+		{StallGate: "1d"},
+		{StallGate: "bogus"},
 		{KConfigOpts: "--kasan;id"},
 		{KbuildOpts: "-j8 *"},
 	}
