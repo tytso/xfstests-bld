@@ -250,6 +250,64 @@ func TestParseTaskRequestEmailArchTimeoutAndBuildOptsValidation(t *testing.T) {
 	}
 }
 
+func TestParseTaskRequestMaxShardsValidationAndRoundTrip(t *testing.T) {
+	// Omitted max_shards succeeds with nil pointer and omits field on marshal.
+	rec, parsed, err := postTaskRequestForTest(t, TaskRequest{Options: &UserOptions{}}, false)
+	if err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("expected omitted max_shards to succeed, got code=%d err=%v", rec.Code, err)
+	}
+	if parsed.Options.MaxShards != nil {
+		t.Fatalf("expected nil MaxShards when omitted, got %d", *parsed.Options.MaxShards)
+	}
+	rawOmitted, err := json.Marshal(parsed)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if strings.Contains(string(rawOmitted), "max_shards") {
+		t.Fatalf("expected omitted max_shards not to serialize, got %s", string(rawOmitted))
+	}
+
+	// Valid positive integers succeed and round-trip cleanly across LTM <-> KCS JSON.
+	for _, valid := range []int{1, 4, 1024} {
+		v := valid
+		rec, parsed, err := postTaskRequestForTest(t, TaskRequest{Options: &UserOptions{MaxShards: &v}}, false)
+		if err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("expected max_shards=%d to succeed, got code=%d err=%v", valid, rec.Code, err)
+		}
+		if parsed.Options.MaxShards == nil || *parsed.Options.MaxShards != valid {
+			t.Fatalf("expected MaxShards=%d, got %v", valid, parsed.Options.MaxShards)
+		}
+		encoded, err := json.Marshal(parsed)
+		if err != nil {
+			t.Fatalf("json.Marshal failed: %v", err)
+		}
+		var roundTripped TaskRequest
+		if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+			t.Fatalf("json.Unmarshal failed: %v", err)
+		}
+		if roundTripped.Options == nil || roundTripped.Options.MaxShards == nil || *roundTripped.Options.MaxShards != valid {
+			t.Fatalf("round-trip lost MaxShards=%d: %+v", valid, roundTripped.Options)
+		}
+	}
+
+	// Raw JSON invalid values (0, negative, >1024, string, float, bool) return HTTP 400.
+	badJSONs := []string{
+		`{"options":{"max_shards":0}}`,
+		`{"options":{"max_shards":-1}}`,
+		`{"options":{"max_shards":1025}}`,
+		`{"options":{"max_shards":"4"}}`,
+		`{"options":{"max_shards":1.5}}`,
+		`{"options":{"max_shards":true}}`,
+	}
+	for _, raw := range badJSONs {
+		req := httptest.NewRequest(http.MethodPost, "/gce-xfstests", strings.NewReader(raw))
+		rec := httptest.NewRecorder()
+		if _, err := ParseTaskRequest(rec, req, false); err == nil || rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for %s, got code=%d err=%v", raw, rec.Code, err)
+		}
+	}
+}
+
 func generateTestCertFiles(t *testing.T, notBefore, notAfter time.Time, dnsSANs []string) (string, tls.Certificate) {
 	t.Helper()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)

@@ -9,6 +9,7 @@ import (
 
 	"thunk.org/gce-server/util/gcp"
 	"thunk.org/gce-server/util/logging"
+	"thunk.org/gce-server/util/server"
 )
 
 func TestParseDiskSpec(t *testing.T) {
@@ -695,5 +696,291 @@ func TestNewShardWorkerPreservesSizingArgsAndMachineTypeInfo(t *testing.T) {
 	info := shard.Info()
 	if info.MachineType != "n2-standard-4" || info.Zone != "us-central1-a" {
 		t.Errorf("unexpected shard.Info(): %+v", info)
+	}
+}
+
+type fakeShardingGCE struct {
+	mtInfos      map[string]*gcp.MachineTypeInfo
+	regions      []*gcp.RegionQuota
+	globalQuotas map[string]gcp.MetricQuota
+}
+
+func (f *fakeShardingGCE) GetMachineTypes(_ string, names []string) (map[string]*gcp.MachineTypeInfo, error) {
+	out := make(map[string]*gcp.MachineTypeInfo, len(names))
+	for _, n := range names {
+		if info, ok := f.mtInfos[n]; ok {
+			out[n] = info
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeShardingGCE) GetMachineTypesInZone(_ string, zone string, names []string) (map[string]*gcp.MachineTypeInfo, error) {
+	out := make(map[string]*gcp.MachineTypeInfo, len(names))
+	for _, n := range names {
+		if info, ok := f.mtInfos[n]; ok && info.Zones[zone] {
+			out[n] = &gcp.MachineTypeInfo{
+				Name:     info.Name,
+				Family:   info.Family,
+				CPUs:     info.CPUs,
+				MemoryMB: info.MemoryMB,
+				Zones:    map[string]bool{zone: true},
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeShardingGCE) GetAllRegionsQuota(_ string) ([]*gcp.RegionQuota, error) {
+	out := make([]*gcp.RegionQuota, len(f.regions))
+	for i, rq := range f.regions {
+		out[i] = rq.Clone()
+	}
+	return out, nil
+}
+
+func (f *fakeShardingGCE) GetRegionQuota(_ string, region string) (*gcp.RegionQuota, error) {
+	for _, rq := range f.regions {
+		if rq.Region == region {
+			return rq.Clone(), nil
+		}
+	}
+	return nil, nil
+}
+
+func (f *fakeShardingGCE) GetProjectQuotas(_ string) (map[string]gcp.MetricQuota, error) {
+	return f.globalQuotas, nil
+}
+
+func TestPlanShardsMaxShardsEdgeCases(t *testing.T) {
+	twoRegions := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a", "us-central1-b"}, map[string]int{
+			"E2_CPUS": 16, "IN_USE_ADDRESSES": 16, "SSD_TOTAL_GB": 5000,
+		}),
+		makeRegionQuota("us-east1", []string{"us-east1-b"}, map[string]int{
+			"E2_CPUS": 16, "IN_USE_ADDRESSES": 16, "SSD_TOTAL_GB": 5000,
+		}),
+	}
+	avail := map[string]map[string]bool{
+		"e2-standard-2": {
+			"us-central1-a": true,
+			"us-central1-b": true,
+			"us-east1-b":    true,
+		},
+	}
+	sixSpecs := []ConfigSpec{
+		{Config: "ext4/4k", Req: e2Std2Req()},
+		{Config: "ext4/1k", Req: e2Std2Req()},
+		{Config: "ext4/ext3", Req: e2Std2Req()},
+		{Config: "ext4/nojournal", Req: e2Std2Req()},
+		{Config: "ext4/adv", Req: e2Std2Req()},
+		{Config: "ext4/encrypt", Req: e2Std2Req()},
+	}
+
+	// Multi-region cap: 6 configs across 2 regions capped at maxShards=3.
+	plans, err := planShards(sixSpecs, twoRegions, nil, avail, "us", nil, 3, nil)
+	if err != nil {
+		t.Fatalf("planShards multi-region maxShards=3 failed: %v", err)
+	}
+	if len(plans) != 3 {
+		t.Fatalf("expected 3 shards across regions, got %d", len(plans))
+	}
+	seen := make(map[string]int)
+	for _, p := range plans {
+		if len(p.Configs) != 2 {
+			t.Fatalf("expected 2 configs per shard, got %v", p.Configs)
+		}
+		for _, cfg := range p.Configs {
+			seen[cfg]++
+		}
+	}
+	if len(seen) != len(sixSpecs) {
+		t.Fatalf("expected all %d configs scheduled, got %v", len(sixSpecs), seen)
+	}
+
+	// maxShards=1 merges all homogeneous configs onto a single shard in order.
+	oneShard, err := planShards(sixSpecs, twoRegions, nil, avail, "us", nil, 1, nil)
+	if err != nil {
+		t.Fatalf("planShards maxShards=1 failed: %v", err)
+	}
+	if len(oneShard) != 1 {
+		t.Fatalf("expected 1 shard with maxShards=1, got %d", len(oneShard))
+	}
+	wantOrder := []string{"ext4/4k", "ext4/1k", "ext4/ext3", "ext4/nojournal", "ext4/adv", "ext4/encrypt"}
+	if !reflect.DeepEqual(oneShard[0].Configs, wantOrder) {
+		t.Fatalf("maxShards=1 configs = %v, want %v", oneShard[0].Configs, wantOrder)
+	}
+
+	// maxShards larger than len(specs) creates len(specs) shards (no empty shards).
+	cappedBySpecs, err := planShards(sixSpecs[:3], twoRegions, nil, avail, "us", nil, 10, nil)
+	if err != nil {
+		t.Fatalf("planShards maxShards=10 failed: %v", err)
+	}
+	if len(cappedBySpecs) != 3 {
+		t.Fatalf("expected 3 shards when maxShards=10 > 3 configs, got %d", len(cappedBySpecs))
+	}
+
+	// maxShards larger than available quota never exceeds quota.
+	tightQuota := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"E2_CPUS": 4, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	cappedByQuota, err := planShards(sixSpecs, tightQuota, nil, avail, "us", nil, 10, nil)
+	if err != nil {
+		t.Fatalf("planShards maxShards=10 with tight quota failed: %v", err)
+	}
+	if len(cappedByQuota) != 2 {
+		t.Fatalf("expected quota to cap shards at 2 despite maxShards=10, got %d", len(cappedByQuota))
+	}
+}
+
+func TestInitShardingRespectsMaxShards(t *testing.T) {
+	stubDir := t.TempDir()
+	stubScript := filepath.Join(stubDir, "fake-gce-xfstests")
+	scriptBody := `#!/bin/bash
+cfg=""
+while test $# -gt 0; do
+    if test "$1" = "-c"; then
+        cfg="$2"
+        shift 2
+        continue
+    fi
+    shift
+done
+if test "$cfg" = "ext4/dax"; then
+    echo "Would execute:"
+    echo "	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-highmem-4 --metadata ^ ^fstestcfg=ext4/dax kopt=memmap=4G!9G:memmap=9G!14G"
+else
+    echo "Would execute:"
+    echo "	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-standard-2 --metadata ^ ^fstestcfg=$cfg"
+fi
+`
+	if err := os.WriteFile(stubScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := gceXfstestsPath
+	origAvoid := avoidZonesPath
+	gceXfstestsPath = stubScript
+	avoidZonesPath = filepath.Join(stubDir, "no-such-avoid-list")
+	t.Cleanup(func() {
+		gceXfstestsPath = origPath
+		avoidZonesPath = origAvoid
+	})
+
+	fakeGCE := &fakeShardingGCE{
+		mtInfos: map[string]*gcp.MachineTypeInfo{
+			"e2-standard-2": {
+				Name: "e2-standard-2", Family: "E2", CPUs: 2, MemoryMB: 8192,
+				Zones: map[string]bool{"us-central1-a": true, "us-east1-b": true},
+			},
+			"e2-highmem-4": {
+				Name: "e2-highmem-4", Family: "E2", CPUs: 4, MemoryMB: 32768,
+				Zones: map[string]bool{"us-central1-a": true, "us-east1-b": true},
+			},
+		},
+		regions: []*gcp.RegionQuota{
+			makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+				"E2_CPUS": 32, "IN_USE_ADDRESSES": 16, "SSD_TOTAL_GB": 5000,
+			}),
+			makeRegionQuota("us-east1", []string{"us-east1-b"}, map[string]int{
+				"E2_CPUS": 32, "IN_USE_ADDRESSES": 16, "SSD_TOTAL_GB": 5000,
+			}),
+		},
+	}
+
+	makeSharder := func(configs []string, maxShards int) *ShardScheduler {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		t.Cleanup(func() { logging.CloseLog(log) })
+		return &ShardScheduler{
+			testID:              "init-max-shards",
+			projID:              "test-proj",
+			zone:                "us-central1-a",
+			region:              "us-central1",
+			gsBucket:            "bkt",
+			gsKernel:            "gs://bkt/bzImage",
+			bucketSubdir:        "results",
+			arch:                "amd64",
+			maxShards:           maxShards,
+			validArgs:           []string{"-g", "quick"},
+			configs:             configs,
+			gceShardingOverride: fakeGCE,
+			log:                 log,
+			logDir:              dir + "/",
+		}
+	}
+
+	configs4 := []string{"ext4/4k", "ext4/1k", "ext4/ext3", "ext4/nojournal"}
+	for _, regionShard := range []bool{true, false} {
+		s := makeSharder(configs4, 2)
+		if err := s.initSharding(regionShard); err != nil {
+			t.Fatalf("initSharding(regionShard=%v) with maxShards=2 failed: %v", regionShard, err)
+		}
+		if len(s.shards) != 2 {
+			t.Fatalf("initSharding(regionShard=%v) created %d shards, want 2", regionShard, len(s.shards))
+		}
+		gotCfgs := make(map[string]int)
+		for _, sh := range s.shards {
+			if !regionShard && sh.zone != "us-central1-a" {
+				t.Errorf("local sharding placed shard %s in %s, want us-central1-a", sh.shardID, sh.zone)
+			}
+			for _, cfg := range strings.Split(sh.config, ",") {
+				gotCfgs[cfg]++
+			}
+			for _, arg := range sh.args {
+				if strings.HasPrefix(arg, "--max-shards") {
+					t.Errorf("shard %s args leaked --max-shards: %v", sh.shardID, sh.args)
+				}
+			}
+		}
+		if len(gotCfgs) != len(configs4) {
+			t.Fatalf("expected all %d configs assigned, got %v", len(configs4), gotCfgs)
+		}
+	}
+
+	// Heterogeneous configs with maxShards=1 must fail clearly.
+	sHetero := makeSharder([]string{"ext4/4k", "ext4/dax"}, 1)
+	err := sHetero.initSharding(true)
+	if err == nil || !strings.Contains(err.Error(), "max_shards (1)") {
+		t.Fatalf("expected max_shards rejection for heterogeneous configs, got: %v", err)
+	}
+}
+
+func TestNewShardSchedulerAndMockMaxShardsValidation(t *testing.T) {
+	resetSharderGlobals(t)
+
+	for _, bad := range []int{0, -1, 1025} {
+		v := bad
+		testID := "bad-max-shards"
+		if _, err := NewShardScheduler(server.TaskRequest{
+			Options: &server.UserOptions{MaxShards: &v},
+		}, testID); err == nil || !strings.Contains(err.Error(), "invalid max_shards") {
+			t.Fatalf("NewShardScheduler(max_shards=%d) = %v, want invalid max_shards error", bad, err)
+		}
+		sharderLock.Lock()
+		leaked := pendingSharders[testID]
+		sharderLock.Unlock()
+		if leaked {
+			t.Fatalf("pendingSharders leaked %q after validation failure", testID)
+		}
+
+		if _, err := MockNewShardScheduler(server.TaskRequest{
+			Options: &server.UserOptions{MaxShards: &v},
+		}, testID); err == nil || !strings.Contains(err.Error(), "invalid max_shards") {
+			t.Fatalf("MockNewShardScheduler(max_shards=%d) = %v, want invalid max_shards error", bad, err)
+		}
+	}
+
+	good := 3
+	mockSharder, err := MockNewShardScheduler(server.TaskRequest{
+		Options: &server.UserOptions{MaxShards: &good},
+	}, "good-max-shards")
+	if err != nil {
+		t.Fatalf("MockNewShardScheduler(max_shards=3) failed: %v", err)
+	}
+	if mockSharder.maxShards != 3 {
+		t.Fatalf("mockSharder.maxShards = %d, want 3", mockSharder.maxShards)
 	}
 }

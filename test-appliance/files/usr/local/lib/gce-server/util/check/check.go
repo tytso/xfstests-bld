@@ -530,6 +530,17 @@ func ValidateStallGate(raw string) (time.Duration, error) {
 	return d, nil
 }
 
+// MaxShardsLimit is the maximum allowed value for max_shards.
+const MaxShardsLimit = 1024
+
+// ValidateMaxShards validates a user-specified maximum shard count.
+func ValidateMaxShards(n int) error {
+	if n < 1 || n > MaxShardsLimit {
+		return fmt.Errorf("max_shards (%d) must be between 1 and %d", n, MaxShardsLimit)
+	}
+	return nil
+}
+
 // ValidateBuildOpts validates kconfig_opts and kbuild_opts strings passed to
 // gce-build-upload-kernel, rejecting control characters, '..', quotes, globs,
 // backslashes, and shell metacharacters.

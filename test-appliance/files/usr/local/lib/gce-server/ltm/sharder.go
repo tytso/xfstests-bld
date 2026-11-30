@@ -46,6 +46,18 @@ var (
 const defaultMonitorTimeout = 1 * time.Hour
 const unknownKernelVersion = "unknown_kernel_version"
 
+// shardingGCEClient is the subset of *gcp.Service used by initSharding,
+// allowing deterministic offline unit tests of sharding behavior.
+type shardingGCEClient interface {
+	GetMachineTypes(projID string, names []string) (map[string]*gcp.MachineTypeInfo, error)
+	GetMachineTypesInZone(projID string, zone string, names []string) (map[string]*gcp.MachineTypeInfo, error)
+	GetAllRegionsQuota(projID string) ([]*gcp.RegionQuota, error)
+	GetRegionQuota(projID string, region string) (*gcp.RegionQuota, error)
+	GetProjectQuotas(projID string) (map[string]gcp.MetricQuota, error)
+}
+
+var _ shardingGCEClient = (*gcp.Service)(nil)
+
 // ShardScheduler schedules tests and aggregates reports.
 type ShardScheduler struct {
 	mu        sync.RWMutex
@@ -87,10 +99,11 @@ type ShardScheduler struct {
 	aggDir  string
 	aggFile string
 
-	validArgs []string
-	configs   []string
-	gce       *gcp.Service
-	shards    []*ShardWorker
+	validArgs           []string
+	configs             []string
+	gce                 *gcp.Service
+	gceShardingOverride shardingGCEClient
+	shards              []*ShardWorker
 }
 
 // sharderMap indexes sharders by testID.
@@ -141,6 +154,11 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 		if c.Options.StallGate != "" {
 			if _, err := check.ValidateStallGate(c.Options.StallGate); err != nil {
 				return nil, fmt.Errorf("invalid stall_gate: %w", err)
+			}
+		}
+		if c.Options.MaxShards != nil {
+			if err := check.ValidateMaxShards(*c.Options.MaxShards); err != nil {
+				return nil, fmt.Errorf("invalid max_shards: %w", err)
 			}
 		}
 		for _, addr := range []string{c.Options.ReportEmail, c.Options.ReportFailEmail, c.Options.JunitEmail} {
@@ -273,6 +291,10 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 			sharder.log.WithField("StallGate", sharder.stallGate).Info("Parsed stall-gate argument")
 		}
 	}
+	if c.Options.MaxShards != nil {
+		sharder.maxShards = *c.Options.MaxShards
+		sharder.log.WithField("MaxShards", sharder.maxShards).Info("Using max_shards cap")
+	}
 
 	sharder.validArgs, sharder.configs, err = getConfigs(sharder.origCmd)
 	if err != nil {
@@ -324,8 +346,14 @@ func (sharder *ShardScheduler) initSharding(regionShard bool) error {
 		"regionShard": regionShard,
 		"region":      sharder.region,
 		"zone":        sharder.zone,
+		"maxShards":   sharder.maxShards,
 	})
 	log.Info("Initializing resource-aware sharding")
+
+	gceClient := sharder.gceShardingOverride
+	if gceClient == nil {
+		gceClient = sharder.gce
+	}
 
 	probeZone := sharder.zone
 	if regionShard {
@@ -352,9 +380,9 @@ func (sharder *ShardScheduler) initSharding(regionShard bool) error {
 	var mtInfos map[string]*gcp.MachineTypeInfo
 	var err error
 	if regionShard {
-		mtInfos, err = sharder.gce.GetMachineTypes(sharder.projID, uniqueMTs)
+		mtInfos, err = gceClient.GetMachineTypes(sharder.projID, uniqueMTs)
 	} else {
-		mtInfos, err = sharder.gce.GetMachineTypesInZone(sharder.projID, sharder.zone, uniqueMTs)
+		mtInfos, err = gceClient.GetMachineTypesInZone(sharder.projID, sharder.zone, uniqueMTs)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to query GCE machine types: %w", err)
@@ -385,7 +413,7 @@ func (sharder *ShardScheduler) initSharding(regionShard bool) error {
 	continent := ""
 	if regionShard {
 		continent = strings.Split(sharder.region, "-")[0]
-		regions, err = sharder.gce.GetAllRegionsQuota(sharder.projID)
+		regions, err = gceClient.GetAllRegionsQuota(sharder.projID)
 		if err != nil {
 			return fmt.Errorf("failed to query GCE regional quotas: %w", err)
 		}
@@ -393,7 +421,7 @@ func (sharder *ShardScheduler) initSharding(regionShard bool) error {
 			avoidZones = parseAvoidZones(string(content))
 		}
 	} else {
-		rq, qErr := sharder.gce.GetRegionQuota(sharder.projID, sharder.region)
+		rq, qErr := gceClient.GetRegionQuota(sharder.projID, sharder.region)
 		if qErr != nil {
 			return fmt.Errorf("failed to query GCE quota for region %s: %w", sharder.region, qErr)
 		}
@@ -408,7 +436,7 @@ func (sharder *ShardScheduler) initSharding(regionShard bool) error {
 		regions = []*gcp.RegionQuota{rq}
 	}
 
-	globalQuotas, err := sharder.gce.GetProjectQuotas(sharder.projID)
+	globalQuotas, err := gceClient.GetProjectQuotas(sharder.projID)
 	if err != nil {
 		log.WithError(err).Warn("Failed to query project-level quotas; continuing with regional quotas only")
 	}

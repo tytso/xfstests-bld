@@ -251,6 +251,8 @@ func TestWatcherInitTestDeepCopiesTaskRequestAndWaitsBeforeCloseLog(t *testing.T
 		t.Fatalf("NewRemoteRepository failed: %v", err)
 	}
 	watcher := newTestGitWatcher(t, "watch-copy", repoURL, remote)
+	maxShards := 3
+	watcher.testRequest.Options.MaxShards = &maxShards
 	watcherLock.Lock()
 	watcherMap[watcher.testID] = watcher
 	watcherLock.Unlock()
@@ -327,6 +329,18 @@ func TestWatcherInitTestDeepCopiesTaskRequestAndWaitsBeforeCloseLog(t *testing.T
 	}
 	if calls[0].req.Options == calls[1].req.Options {
 		t.Fatal("expected distinct UserOptions pointers per InitTest call")
+	}
+	if calls[0].req.Options.MaxShards == nil || calls[1].req.Options.MaxShards == nil {
+		t.Fatalf("expected MaxShards to be preserved across watcher builds, got (%v, %v)",
+			calls[0].req.Options.MaxShards, calls[1].req.Options.MaxShards)
+	}
+	if *calls[0].req.Options.MaxShards != 3 || *calls[1].req.Options.MaxShards != 3 {
+		t.Fatalf("unexpected MaxShards values: (%d, %d)",
+			*calls[0].req.Options.MaxShards, *calls[1].req.Options.MaxShards)
+	}
+	if calls[0].req.Options.MaxShards == calls[1].req.Options.MaxShards ||
+		calls[0].req.Options.MaxShards == watcher.testRequest.Options.MaxShards {
+		t.Fatal("expected MaxShards pointer to be deep-copied per InitTest call")
 	}
 	if calls[0].req.ExtraOptions == calls[1].req.ExtraOptions {
 		t.Fatal("expected distinct InternalOptions pointers per InitTest call")

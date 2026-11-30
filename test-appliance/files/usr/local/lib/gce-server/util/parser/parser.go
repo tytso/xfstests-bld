@@ -57,6 +57,7 @@ var invalidOpts = []string{
 	"--bisect-bad",
 	"--monitor-timeout",
 	"--stall-gate",
+	"--max-shards",
 }
 
 /*

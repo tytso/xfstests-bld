@@ -305,6 +305,10 @@ func (watcher *GitWatcher) cloneTaskRequest(commit string, testID string) server
 	var optsCopy server.UserOptions
 	if watcher.testRequest.Options != nil {
 		optsCopy = *watcher.testRequest.Options
+		if optsCopy.MaxShards != nil {
+			ms := *optsCopy.MaxShards
+			optsCopy.MaxShards = &ms
+		}
 	}
 	optsCopy.CommitID = commit
 

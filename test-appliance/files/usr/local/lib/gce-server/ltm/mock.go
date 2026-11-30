@@ -165,8 +165,16 @@ func MockNewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler
 	if err := check.ValidateTestID(testID); err != nil {
 		return nil, fmt.Errorf("invalid testID: %w", err)
 	}
+	var maxShards int
+	if c.Options != nil && c.Options.MaxShards != nil {
+		if err := check.ValidateMaxShards(*c.Options.MaxShards); err != nil {
+			return nil, fmt.Errorf("invalid max_shards: %w", err)
+		}
+		maxShards = *c.Options.MaxShards
+	}
 	sharder := ShardScheduler{
 		testID:      testID,
+		maxShards:   maxShards,
 		testRequest: c,
 		log:         logging.InitLogger("").WithField("testID", testID),
 	}

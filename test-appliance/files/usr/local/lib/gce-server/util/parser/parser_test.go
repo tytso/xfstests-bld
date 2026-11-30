@@ -250,8 +250,10 @@ func TestCmdOfflineValidationAndSanitization(t *testing.T) {
 		"ltm -c xfs/default,xfs/4k":                             {"xfs": {"4k"}},
 		"ltm -c plainfs":                                        {"plainfs": {"default"}},
 		"ltm -c plainfs/all":                                    {"plainfs": {"default"}},
-		"ltm -c xfs/4k --stall-gate 0 --no-per-test-timeout":    {"xfs": {"4k"}},
-		"ltm -c xfs/4k --stall-gate=180 --monitor-timeout 30m":  {"xfs": {"4k"}},
+		"ltm -c xfs/4k --stall-gate 0 --no-per-test-timeout":                  {"xfs": {"4k"}},
+		"ltm -c xfs/4k --stall-gate=180 --monitor-timeout 30m":                {"xfs": {"4k"}},
+		"ltm -c xfs/4k --max-shards 4 --no-region-shard":                      {"xfs": {"4k"}},
+		"ltm -c xfs/4k --max-shards=2 --monitor-timeout 30m --stall-gate 3m":  {"xfs": {"4k"}},
 	} {
 		validArgs, configs, err := Cmd(cmdline)
 		if err != nil {
@@ -260,8 +262,13 @@ func TestCmdOfflineValidationAndSanitization(t *testing.T) {
 		if !reflect.DeepEqual(configs, want) {
 			t.Errorf("Unmatched configs for %q: want %v, got %v", cmdline, want, configs)
 		}
+		if err := ValidateCmdLine(cmdline); err != nil {
+			t.Errorf("ValidateCmdLine(%q) returned unexpected error: %v", cmdline, err)
+		}
 		for _, arg := range validArgs {
-			if strings.HasPrefix(arg, "--stall-gate") || arg == "--no-per-test-timeout" || strings.HasPrefix(arg, "--monitor-timeout") {
+			if strings.HasPrefix(arg, "--stall-gate") || arg == "--no-per-test-timeout" ||
+				strings.HasPrefix(arg, "--monitor-timeout") || strings.HasPrefix(arg, "--max-shards") ||
+				arg == "4" || arg == "2" {
 				t.Errorf("Cmd(%q) leaked LTM-only flag %q into validArgs %v", cmdline, arg, validArgs)
 			}
 		}

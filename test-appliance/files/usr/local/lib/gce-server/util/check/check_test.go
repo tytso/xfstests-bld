@@ -2,6 +2,7 @@ package check
 
 import (
 	"io"
+	"math"
 	"os/exec"
 	"sync"
 	"testing"
@@ -450,6 +451,19 @@ func TestSelectResultTarball(t *testing.T) {
 	}
 	if got := SelectResultTarball("", []string{"results/results.tar.xz"}); got != "" {
 		t.Fatalf("expected empty string when bucket is empty, got %q", got)
+	}
+}
+
+func TestValidateMaxShards(t *testing.T) {
+	for _, valid := range []int{1, 2, 4, 64, MaxShardsLimit} {
+		if err := ValidateMaxShards(valid); err != nil {
+			t.Errorf("expected ValidateMaxShards(%d) to succeed, got: %v", valid, err)
+		}
+	}
+	for _, invalid := range []int{0, -1, -100, MaxShardsLimit + 1, math.MaxInt} {
+		if err := ValidateMaxShards(invalid); err == nil {
+			t.Errorf("expected ValidateMaxShards(%d) to fail, got nil", invalid)
+		}
 	}
 }
 

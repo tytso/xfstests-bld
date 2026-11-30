@@ -135,6 +135,7 @@ const (
 // UserOptions contains configs user sends to LTM or KCS.
 type UserOptions struct {
 	NoRegionShard   bool   `json:"no_region_shard"`
+	MaxShards       *int   `json:"max_shards,omitempty"`
 	BucketSubdir    string `json:"bucket_subdir"`
 	GsKernel        string `json:"gs_kernel"`
 	ReportEmail     string `json:"report_email"`
@@ -581,6 +582,13 @@ func ParseTaskRequest(w http.ResponseWriter, r *http.Request, internal bool) (Ta
 	if c.Options.Arch != "" {
 		if err := check.ValidateArch(c.Options.Arch); err != nil {
 			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid arch: %v", err))
+			return c, err
+		}
+	}
+
+	if c.Options.MaxShards != nil {
+		if err := check.ValidateMaxShards(*c.Options.MaxShards); err != nil {
+			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid max_shards: %v", err))
 			return c, err
 		}
 	}
