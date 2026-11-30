@@ -424,8 +424,8 @@ def curl_default(env):
     e = {"PATH": env.curlbin + ":" + env.env["PATH"]}
     rc, out, err = env.bash(LTM_INFO, e)
     check(rc == 0, "rc=%d" % rc)
-    check('"msg": "login succeeded"' in out, "no login output: " + out)
-    check('"sharders": []' in out, "no status output: " + out)
+    check(out == "No active tests.\n", "unexpected status output: " + out)
+    check("login succeeded" not in out, "login output leaked: " + out)
     reqs = env.ltm_requests()
     check([r["path"] for r in reqs] == ["/login", "/status"], str(reqs))
     check(reqs[0]["headers"]["user-agent"].startswith("curl/"),
@@ -433,11 +433,16 @@ def curl_default(env):
     check(env.gcloud_calls() == [], "gcloud was run: %r" % env.gcloud_calls())
     jar = open(env.rundir + "/.ltm_cookie_test-proj").read()
     check(HOST + "\tFALSE\t/\tFALSE\t" in jar, "cookie jar: " + jar)
+    # --raw returns a single valid JSON document without login output
+    rc, raw_out, raw_err = env.bash("LTM_INFO_FORMAT=raw\n" + LTM_INFO, e)
+    check(rc == 0 and raw_err == "", "raw rc=%d err=%s" % (rc, raw_err))
+    check(json.loads(raw_out) == {"sharders": [], "watchers": [], "bisectors": []},
+          "unexpected raw output: " + raw_out)
     # Second time around there is no login
     rc, out, err = env.bash(LTM_RUN, e)
     check(rc == 0 and '"msg": "Launching tests"' in out, out)
     check([r["path"] for r in env.ltm_requests()] ==
-          ["/login", "/status", "/gce-xfstests"], "unexpected requests")
+          ["/login", "/status", "/status", "/gce-xfstests"], "unexpected requests")
     env.baseline_ltm = strip(env.ltm_requests())
     env.baseline_out = out
 
@@ -460,7 +465,7 @@ def curl_pathname(env):
                    shlex.quote(os.path.join(env.curlbin, "curl"))))
     rc, out, err = env.bash('GCE_CURL="%s"\nGCE_ACCOUNT=me@example.com\n'
                             % shim + LTM_INFO)
-    check(rc == 0 and '"sharders": []' in out, out + err)
+    check(rc == 0 and out == "No active tests.\n", out + err)
     got = open(env.tmp + "/shim.env").read().split("\n")
     for want in ("GCE_INSTANCE=xfstests-ltm", "GCE_PROJECT=test-proj",
                  "GCE_ZONE=us-central1-c", "GS_BUCKET=test-bucket",
@@ -487,12 +492,16 @@ def relay_ltm(env):
     t1 = time.time()
     check(rc == 0, "rc=%d err=%s" % (rc, err))
     check(err == "", "unexpected stderr: " + err)
-    check('"msg": "login succeeded"' in out, "no login output: " + out)
-    check('"sharders": []' in out, "no status output: " + out)
+    check(out == "No active tests.\n", "unexpected status output: " + out)
     jar = open(env.rundir + "/.ltm_cookie_test-proj").read()
     check(HOST + "\tFALSE\t/\tFALSE\t" in jar, "cookie jar: " + jar)
     mode = os.stat(env.rundir + "/.ltm_cookie_test-proj").st_mode & 0o777
     check(mode == 0o600, "cookie jar mode %o" % mode)
+    rc, raw_out, raw_err = env.bash(
+        "GCE_CURL=gce-gcs-curl\nLTM_INFO_FORMAT=raw\n" + LTM_INFO)
+    check(rc == 0 and raw_err == "", "raw rc=%d err=%s" % (rc, raw_err))
+    check(json.loads(raw_out) == {"sharders": [], "watchers": [], "bisectors": []},
+          "unexpected raw output: " + raw_out)
     rc, out, err = env.bash("GCE_CURL=gce-gcs-curl\n" + LTM_RUN)
     check(rc == 0 and err == "", "rc=%d err=%s" % (rc, err))
     check(out == env.baseline_out,
@@ -544,7 +553,7 @@ def relay_account(env):
     relay = env.start_relay()
     rc, out, err = env.bash("GCE_CURL=gce-gcs-curl\n"
                             "GCE_ACCOUNT=me@example.com\n" + LTM_INFO)
-    check(rc == 0 and '"sharders": []' in out, out + err)
+    check(rc == 0 and out == "No active tests.\n", out + err)
     calls = env.gcloud_calls()
     check(calls and all(c[:4] == ["--account", "me@example.com", "--project",
                                   "test-proj"] for c in calls),
@@ -579,17 +588,17 @@ def cookie_interop(env):
     curl_env = {"PATH": env.curlbin + ":" + env.env["PATH"]}
     # login via the relay, then use the jar with real curl
     rc, out, err = env.bash("GCE_CURL=gce-gcs-curl\n" + LTM_INFO)
-    check(rc == 0 and "login succeeded" in out, out + err)
+    check(rc == 0 and out == "No active tests.\n", out + err)
     rc, out, err = env.bash(LTM_INFO, curl_env)
-    check('"sharders": []' in out and "login" not in out, out + err)
+    check(rc == 0 and out == "No active tests.\n", out + err)
     check([r["path"] for r in env.ltm_requests()] ==
           ["/login", "/status", "/status"], "requests")
     # and the other way around
     env.reset()
     rc, out, err = env.bash(LTM_INFO, curl_env)
-    check(rc == 0 and "login succeeded" in out, out + err)
+    check(rc == 0 and out == "No active tests.\n", out + err)
     rc, out, err = env.bash("GCE_CURL=gce-gcs-curl\n" + LTM_INFO)
-    check('"sharders": []' in out and "login" not in out, out + err)
+    check(rc == 0 and out == "No active tests.\n", out + err)
     check([r["path"] for r in env.ltm_requests()] ==
           ["/login", "/status", "/status"], "requests")
     env.stop(relay)
@@ -974,7 +983,7 @@ def vm_isolation(env):
 
         # Sending to LTM delivers no notifications to the KCS relay.
         rc, out, err = env.bash("GCE_CURL=gce-gcs-curl\n" + LTM_INFO)
-        check(rc == 0 and '"sharders": []' in out and err == "", out + err)
+        check(rc == 0 and out == "No active tests.\n" and err == "", out + err)
         check("received notification" in open(ltm_relay.logpath).read(),
               open(ltm_relay.logpath).read())
         kcs_text = open(kcs_relay.logpath).read()
@@ -1186,7 +1195,7 @@ def parallel_requests(env):
               "expected %s in %s" % (tag, out.decode()))
     i_out, i_err = info_proc.communicate(timeout=60)
     check(info_proc.returncode == 0 and i_err == b"" and
-          '"sharders": []' in i_out.decode(), i_out.decode() + i_err.decode())
+          i_out.decode() == "No active tests.\n", i_out.decode() + i_err.decode())
     wait_for(lambda: env.objects() == [], what="bucket cleanup")
     print("    (4 x 4s parallel took %.1fs; fast-over-slow took %.1fs)"
           % (elapsed, fast_elapsed), end="")

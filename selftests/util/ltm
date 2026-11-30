@@ -32,7 +32,7 @@ function get_ltm_info ()
 	# must pre-declare as local
 	# using local with command makes return value always 1, ah bash
 	local ltm_info
-	ltm_info=$($GCE_XFSTESTS ltm-info)
+	ltm_info=$($GCE_XFSTESTS ltm-info --raw)
 	if test $? -eq 0 -a -n "$ltm_info"; then
 	    log_debug "ltm-info success!"
 	    break
