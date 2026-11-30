@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `ltm-info/`, `ltm-serial/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `ltm-info/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -75,6 +75,9 @@ Offline self-test suite for xUnit helper scripts, summary generation, `runtests.
 ### 8. ltm-serial/test_gce_logger.py
 Offline self-test suite for `gce-logger` structured serial console events, `runtests.sh` GCE phase markers, and `--stall-gate` / `--no-per-test-timeout` CLI validation and LTM JSON request serialization.
 
-### 9. test-times/test_test_times.py
+### 9. ltm-sharding/test_max_shards.py
+Offline self-test suite for `--max-shards` CLI validation, LTM JSON integer serialization, non-LTM/KCS/KVM rejection, stray `MAX_SHARDS` environment isolation, and bash completion.
+
+### 10. test-times/test_test_times.py
 Offline self-test suite for `detect_kernel_flavor`, `update_test_times` (`to-check-time` and `merge-ewma`), legacy `check-time.tar.gz` seeding, soak/stress guards, and GCS `--if-generation-match` CAS retry uploads.
 

@@ -11,6 +11,7 @@ if base64 -w 0 < /dev/null >& /dev/null ; then
 fi
 ORIG_CMDLINE_B64=$(echo -n "$ORIG_CMDLINE" | sed -e "s/^ //" | base64 $nowrap)
 TESTRUNID=
+MAX_SHARDS=
 
 ourtmp=$(mktemp --tmpdir --directory xfstests-cli.XXXXXXXX)
 done_cleanup=false
@@ -90,6 +91,7 @@ print_help ()
     if flavor_in gce ; then
 	echo "	--no-region-shard"
 	echo "			- Don't shard test VMs into other GCE zones"
+	echo "	--max-shards N	- LTM option to cap the maximum number of shard VMs"
 	echo "	--bucket-subdir	- Use the next argument as a bucket subdir"
     fi
     if flavor_in gce ; then
@@ -555,6 +557,36 @@ validate_stall_gate()
     fi
 }
 
+validate_max_shards()
+{
+    local raw="$1"
+    local opt="${2:---max-shards}"
+    local LC_ALL=C
+
+    if test -z "$raw" ; then
+	echo 1>&2 "Invalid $opt: max_shards must not be empty"
+	exit_code=1
+	exit 1
+    fi
+    case "$raw" in
+	*[[:space:][:cntrl:]]*)
+	    echo 1>&2 "Invalid $opt: max_shards must not contain whitespace or control characters"
+	    exit_code=1
+	    exit 1
+	    ;;
+    esac
+    if [[ ! "$raw" =~ ^[1-9][0-9]*$ ]] ; then
+	echo 1>&2 "Invalid $opt '$raw': expected positive integer"
+	exit_code=1
+	exit 1
+    fi
+    if (( ${#raw} > 4 || raw > 1024 )) ; then
+	echo 1>&2 "Invalid $opt '$raw': must be between 1 and 1024"
+	exit_code=1
+	exit 1
+    fi
+}
+
 validate_build_opts()
 {
     local opts="$1"
@@ -680,6 +712,7 @@ local-ssd
 local-ssd-nvme
 log
 machtype:
+max-shards:
 mkfs-config:
 modules:
 monitor-timeout:
@@ -1224,6 +1257,17 @@ while (( $# >= 1 )); do
 		exit 1
 	    fi
 	    NO_REGION_SHARD="yes"
+	    ;;
+	--max-shards) shift
+	    supported_flavors gce
+	    if test -z "$RUN_ON_LTM"; then
+		echo 1>&2 "The --max-shards option only works with LTM."
+		echo 1>&2 "Use \"gce-xfstests ltm\" to send a command to the ltm."
+		exit_code=1
+		exit 1
+	    fi
+	    validate_max_shards "$1" "--max-shards"
+	    MAX_SHARDS="$1"
 	    ;;
 	--aio) shift
 	    supported_flavors kvm

@@ -283,6 +283,7 @@ if test "$1" = "--no-action" ; then
 fi
 
 unset TESTRUNID
+unset MAX_SHARDS
 case "$1" in
     ls|ls-instances)
 	if test "$2" = "--gce"

@@ -13,6 +13,7 @@ offline tests:
 * curl-relay/test_ssh_curl.py
 * ltm-info/test_ltm_info.py
 * ltm-serial/test_gce_logger.py
+* ltm-sharding/test_max_shards.py
 * shared-bucket/test_shared_bucket.py
 * test-times/test_test_times.py
 * xunit/test_xunit_reporting.py
@@ -85,6 +86,12 @@ parsing, `--raw`, version-skew fallbacks, 80-column formatting, and the
 structured `GCE-XFSTESTS-EVENT: v1` serial console markers, kernel flavor
 propagation, metadata throttling, `runtests.sh` phase markers, and
 `--stall-gate` / `--no-per-test-timeout` CLI validation and serialization.
+
+## ltm-sharding
+
+`ltm-sharding/test_max_shards.py` runs offline tests for `--max-shards`
+CLI validation, `gce-ltm-funcs` JSON integer serialization, non-LTM/KCS/KVM
+rejection, stray `MAX_SHARDS` environment isolation, and bash completion.
 
 ## test-times
 

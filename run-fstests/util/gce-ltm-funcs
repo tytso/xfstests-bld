@@ -120,9 +120,16 @@ function send_to_ltm() {
 	    return $?
 	fi
     else
+	if test -n "${MAX_SHARDS:-}"; then
+	    if [[ ! "$MAX_SHARDS" =~ ^[1-9][0-9]*$ ]] || (( ${#MAX_SHARDS} > 4 || MAX_SHARDS > 1024 )); then
+		echo 1>&2 "Invalid MAX_SHARDS '$MAX_SHARDS': expected integer between 1 and 1024"
+		return 1
+	    fi
+	fi
 	payload=$(jq -cn \
 	    --arg orig_cmdline "$cmd_to_send" \
 	    --arg no_region_shard "${NO_REGION_SHARD:-}" \
+	    --arg max_shards "${MAX_SHARDS:-}" \
 	    --arg bucket_subdir "${BUCKET_SUBDIR:-}" \
 	    --arg gs_kernel "${GS_KERNEL:-}" \
 	    --arg has_report_email "${GCE_REPORT_EMAIL+x}" \
@@ -148,6 +155,7 @@ function send_to_ltm() {
 	    --arg test_run_id "${TESTRUNID:-}" \
 	    '({}
 	      + (if $no_region_shard != "" then {no_region_shard: true} else {} end)
+	      + (if $max_shards != "" then {max_shards: ($max_shards | tonumber)} else {} end)
 	      + (if $bucket_subdir != "" then {bucket_subdir: $bucket_subdir} else {} end)
 	      + (if $gs_kernel != "" then {gs_kernel: $gs_kernel} else {} end)
 	      + (if $has_report_email != "" then {report_email: $report_email} else {} end)

@@ -472,6 +472,13 @@ Then the LTM server will launch these tests in parallel and monitor each test VM
 
 > **_NOTE:_** Some command line arguments takes no affect with LTM., including `--instance-name, --gce-zone, --hooks` and more.
 
+### Shard placement and `--max-shards`
+
+By default, LTM inspects each requested configuration's VM resource requirements (machine type, CPU/memory sizing, disk/SSD/local-SSD, Spot, DAX/pmem, and Filestore) and packs shards across available GCE regions within project and regional quotas:
+
+* **`--no-region-shard`**: Restricts shard VMs to the single local `$GCE_ZONE` instead of sharding across regions.
+* **`--max-shards <N>`**: Caps the total number of shard VMs created for the LTM test run (`1..1024`; default uncapped, bounded by config count and available GCE quota). Applies to both multi-region sharding and `--no-region-shard`, and is preserved automatically across `--commit`, `--watch`, and `--bisect-good`/`--bisect-bad` runs. When `N` is smaller than the number of requested configs, configs with identical VM resource requirements are distributed round-robin across the available shards. Because configs with different VM requirements (for example, standard configs and `dax` or `filestore` configs) are never merged onto the same VM, specifying `--max-shards` smaller than the number of distinct VM requirement classes returns an error.
+
 ### Shard monitoring, per-test timeouts, and `--stall-gate`
 
 LTM polls each test VM every 30 seconds, streaming the serial console for unthrottled test-start and lifecycle markers emitted by `gce-logger` (`GCE-XFSTESTS-EVENT: v1`) as well as Linux kernel crash/stall signatures (while `gce-logger` continues writing rate-limited instance `"status"` metadata so `gce-xfstests ls -l` works on standalone VMs and older LTM servers remain compatible):

@@ -31,7 +31,7 @@ _xfstests_bld_completions() {
 	--config --disable-serial --email --enable-serial --fail-email \
 	--gce-disk-spec --gce-network --gce-zone --gs-bucket --hooks \
 	--image-family --image-project --instance-name --junit-email \
-	--local-ssd --local-ssd-nvme --modules \
+	--local-ssd --local-ssd-nvme --max-shards --modules \
 	--no-per-test-timeout --no-preemptible --no-spot-fallback --no-spot --no-region-shard \
 	--no-vm-timeout --pmem-device --pts-size --preemptible --spot \
 	--spot-fallback --stall-gate --repo \
