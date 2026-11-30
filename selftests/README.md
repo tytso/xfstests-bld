@@ -12,7 +12,9 @@ offline tests:
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
 * ltm-info/test_ltm_info.py
+* ltm-serial/test_gce_logger.py
 * shared-bucket/test_shared_bucket.py
+* test-times/test_test_times.py
 * xunit/test_xunit_reporting.py
 
 These self-test scripts should be run out of the top-level directory
@@ -76,3 +78,18 @@ Neither suite requires GCP access or built kernels.  See
 for `gce-xfstests ltm-info` (`run-fstests/util/gce-ltm-info`, CLI option
 parsing, `--raw`, version-skew fallbacks, 80-column formatting, and the
 `get-results` bare LTM test ID fallback).
+
+## ltm-serial
+
+`ltm-serial/test_gce_logger.py` runs offline tests for `gce-logger`
+structured `GCE-XFSTESTS-EVENT: v1` serial console markers, kernel flavor
+propagation, metadata throttling, `runtests.sh` phase markers, and
+`--stall-gate` / `--no-per-test-timeout` CLI validation and serialization.
+
+## test-times
+
+`test-times/test_test_times.py` runs offline tests for
+`detect_kernel_flavor`, `update_test_times` (`to-check-time` rounding and
+`merge-ewma` (`alpha = 0.25`) updates), legacy `check-time.tar.gz`
+migration, soak/stress upload guards, and GCS `--if-generation-match` CAS
+retries.

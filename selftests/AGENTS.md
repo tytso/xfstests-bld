@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `shared-bucket/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `ltm-info/`, `ltm-serial/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -71,4 +71,10 @@ Offline self-test suite for xUnit helper scripts, summary generation, `runtests.
 - **Prerequisites**: Python 3 (stdlib only) and `bash`. No GCP credentials, VMs, root privileges, or network access required.
 - **Usage**: `python3 selftests/xunit/test_xunit_reporting.py -v`
 - **Behavior**: Exercises `add_error_xunit` (`--message`, `--type`, `--skipped`, `--empty`, default `hostname`/`timestamp` metadata), `gen_results_summary.py` (`setup` error/skip, `aborted`, defensive `None` handling, `Totals:` and `report.failed`), `get_one_fs_config` return-code disambiguation, `runtests.sh` failure/skip paths and exit-code hardening, and `gce-shutdown` behavior on `abort`, `manual stop`/powerbtn with partial `result.xml`, and `Timeout`.
+
+### 8. ltm-serial/test_gce_logger.py
+Offline self-test suite for `gce-logger` structured serial console events, `runtests.sh` GCE phase markers, and `--stall-gate` / `--no-per-test-timeout` CLI validation and LTM JSON request serialization.
+
+### 9. test-times/test_test_times.py
+Offline self-test suite for `detect_kernel_flavor`, `update_test_times` (`to-check-time` and `merge-ewma`), legacy `check-time.tar.gz` seeding, soak/stress guards, and GCS `--if-generation-match` CAS retry uploads.
 

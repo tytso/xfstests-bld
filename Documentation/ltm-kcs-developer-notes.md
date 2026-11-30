@@ -246,13 +246,25 @@ single `GS_BUCKET`:
   `project/$GCE_PROJECT/` if present, else falls back to the root config
   with `GCE_PROJECT` forced to the metadata-server value.
 
-## Testing the curl relays locally
+## Shard serial console monitoring and EWMA `test-times/`
 
-Offline loopback self-test suites are located in
+LTM's `ShardWorker` ([ltm/shard.go](../test-appliance/files/usr/local/lib/gce-server/ltm/shard.go)) polls each running VM every 30 seconds (with random per-shard initial jitter) and incrementally scans raw `GetSerialPortOutput` chunks through `SerialScanner` ([ltm/serial.go](../test-appliance/files/usr/local/lib/gce-server/ltm/serial.go)):
+
+* **Structured console events**: `gce-logger` appends single-line `GCE-XFSTESTS-EVENT: v1 kind={test,status} ts=<epoch> cfg=<cfg> flavor=<flavor> [test=<name> progress=<pct>] | <HH:MM> <status>` records to `/dev/console` while preserving its 1/minute `gce-add-metadata` writes. Once a shard sees a `v1` console event, LTM treats serial events as authoritative (tracking `lastMetaStatus` separately to prevent metadata ping-pong) and uses the runtime `flavor=` field (`""`, `kasan`, `lockdep`, `kasan+lockdep` detected by `detect_kernel_flavor` in `gce-funcs`). Older appliance images automatically fall back to GCE metadata `"status"` plus `/dev/kmsg` `run fstests` lines.
+* **Kernel anomalies & `--stall-gate`**: `SerialScanner` detects panics, hung tasks, soft/hard lockups, RCU stalls, workqueue lockups, and fatal Oops/BUG/GPF lines (while deliberately ignoring `WARNING:`, `BUG: MAX_LOCKDEP_*`, non-fatal debug checks, and OOM kills). Non-panic anomalies use `--stall-gate` (default `3m`; `0` triggers an immediate `ResetVM()`), while `Kernel panic - not syncing:` waits up to `5m` (`defaultPanicRebootGrace`) so `kernel.panic=60` can self-reboot cleanly. Boot-loop and stuck-test circuit breakers abort shards after 3 consecutive panics/resets without test progress or 5 consecutive incidents on the exact same `(cfg, test, progress)` tuple. Detected anomalies set `sawKernelAnomaly` (preserving `.serial`), populate `ShardInfo.LastAnomaly`, and are logged under `monitor events:` in `ltm-info`.
+* **Per-config, flavor-aware EWMA `test-times/`**: Before `./check`, `runtests.sh` fetches `gs://$GS_BUCKET/test-times/<fs>.<tc>[.<flavor>]` (migrating once from legacy `check-time.tar.gz` only when `flavor` is empty) and runs `update_test_times to-check-time` to emit rounded integers for `./check`. After `./check` (skipping soak/stress runs), `runtests.sh` folds only passing real tests from `results.xml` into the floating-point EWMA (`alpha = 0.25`) using `update_test_times merge-ewma` and uploads with `gcloud storage cp --if-generation-match` CAS retries. LTM's `TestTimeStore` ([ltm/testtimes.go](../test-appliance/files/usr/local/lib/gce-server/ltm/testtimes.go)) pre-warms expected durations for the run's configs, lazily loads runtime-observed flavors, and computes clamped per-test timeouts exposed in `ShardInfo.Timeout`.
+
+## Testing LTM, KCS, and offline suites locally
+
+Run all offline Python and Go (`go vet` + `go test -race`) suites in one command without touching real GCP or GCS resources:
+
+        ./selftests/run-all-offline-tests -v
+
+Individual curl-relay loopback suites are located in
 [selftests/curl-relay/](../selftests/curl-relay/README.md) and exercise
 the `run_gce_curl` shell hooks, `gce-gcs-curl` + `gce-gcs-relay`, and
 `gce-ssh-curl` (including against a local unprivileged `sshd` when
-OpenSSH is installed) without touching real GCP or GCS resources:
+OpenSSH is installed):
 
         ./selftests/curl-relay/test_gcs_relay.py
         ./selftests/curl-relay/test_ssh_curl.py

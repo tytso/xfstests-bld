@@ -177,5 +177,71 @@ class TestGceLoggerConsoleEvents(unittest.TestCase):
         self.assertIn('test -n "$RUN_ON_GCE" && "$GCE_LOGGER" "post-test cleanup"', src)
 
 
+class TestParseCliStallGateAndNoPerTestTimeout(unittest.TestCase):
+    def _run_validate_stall_gate(self, value: str) -> subprocess.CompletedProcess:
+        parse_cli = REPO_ROOT / "run-fstests" / "util" / "parse_cli"
+        # Extract and run validate_stall_gate directly from parse_cli without
+        # triggering top-level argument parsing.
+        script = (
+            "set -e\n"
+            f"eval \"$(sed -n '/^validate_stall_gate()/,/^}}/p' '{parse_cli}')\"\n"
+            'validate_stall_gate "$1" "--stall-gate"\n'
+        )
+        return subprocess.run(
+            ["bash", "-c", script, "_", value],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_validate_stall_gate_accepts_valid_durations(self):
+        for val in ("0", "0s", "90", "180", "1.5", "30s", "3m", "1h", "1m30s", "1.5m"):
+            with self.subTest(val=val):
+                res = self._run_validate_stall_gate(val)
+                self.assertEqual(res.returncode, 0, f"{val!r} rejected: {res.stderr}")
+
+    def test_validate_stall_gate_rejects_invalid_durations(self):
+        for val in ("", "-1", "-5s", "10ms", "10us", "2d", "3w", "abc", "3m ", "1m\n"):
+            with self.subTest(val=val):
+                res = self._run_validate_stall_gate(val)
+                self.assertNotEqual(res.returncode, 0, f"{val!r} unexpectedly accepted")
+
+    def test_gce_ltm_funcs_serializes_stall_gate_zero_and_no_per_test_timeout(self):
+        ltm_funcs = REPO_ROOT / "run-fstests" / "util" / "gce-ltm-funcs"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / ".ltm_instance_testproj").write_text("GCE_LTM_EXT_IP=127.0.0.1\n", encoding="utf-8")
+            (t / ".ltm_cookie_testproj").write_text("a.testproj.gce-xfstests\n", encoding="utf-8")
+            out_json = t / "payload.json"
+            script = (
+                "set -e\n"
+                f"DIR='{t}'\n"
+                "GCE_PROJECT=testproj\n"
+                f"source '{ltm_funcs}'\n"
+                "ltm_post_json() {\n"
+                "  while test $# -gt 0; do\n"
+                "    if test \"$1\" = \"-d\"; then printf '%s' \"$2\" > '"
+                + str(out_json)
+                + "'; fi\n"
+                "    shift\n"
+                "  done\n"
+                "  return 0\n"
+                "}\n"
+                "STALL_GATE=0\n"
+                "NO_PER_TEST_TIMEOUT=yes\n"
+                "MONITOR_TIMEOUT=45m\n"
+                "send_to_ltm 'gce-xfstests ltm -c ext4/4k smoke'\n"
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            if res.returncode != 0:
+                self.fail(f"gce-ltm-funcs test failed: {res.stderr}\n{res.stdout}")
+            import json
+
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            opts = payload.get("options", {})
+            self.assertEqual(opts.get("stall_gate"), "0")
+            self.assertIs(opts.get("no_per_test_timeout"), True)
+            self.assertEqual(opts.get("monitor_timeout"), "45m")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -125,8 +125,9 @@ configs="ext4/4k,ext4/1k"
 declare -a test_ids
 for runs_flag in "${runs_flags[@]}"; do
     for test_set in "${test_sets[@]}"; do
-	# selftest/005 reboots itself - right now LTM cannot detect this,
-	# so monitor timeout must be long enough to allow for reboot
+	# selftest/005 triggers a kernel panic that self-reboots (LTM detects
+	# the panic on serial console and allows a 5m self-reboot grace);
+	# --monitor-timeout 10m bounds selftest/006 hangs.
 	echo gce-xfstests ltm -c $configs $runs_flag \
 	    --arch $ARCH --monitor-timeout 10m --kernel \
 	    "$GS_KERNEL" --note selftest $test_set
