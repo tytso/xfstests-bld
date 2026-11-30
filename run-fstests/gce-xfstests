@@ -485,7 +485,7 @@ case "$1" in
 	echo $KERNEL_VERSION
 	exit 0
 	;;
-    get-kernel-info) shift
+    get-kernel-info|describe-kernel) shift
 	get_kernel_file_info "$1"
 	echo KERNEL_ARCH="$KERNEL_ARCH"
 	echo KERNEL_VERSION="$KERNEL_VERSION"
