@@ -129,6 +129,8 @@ print_help ()
 	echo "			  yourself, and set GCE_IMAGE_PROJECT to your own project."
 	echo "			  See documentation for details."
 	echo "	ltm		- Send the command to the LTM."
+	echo "	ltm-info	- Display running LTM tests, watches, and bisections"
+	echo "			  ([-l|--long] [ID...] | --raw)"
     fi
     exit 1
 }

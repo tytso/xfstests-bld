@@ -472,9 +472,29 @@ Then the LTM server will launch these tests in parallel and monitor the status o
 
 > **_NOTE:_** Some command line arguments takes no affect with LTM., including `--instance-name, --gce-zone, --hooks` and more.
 
-When LTM server is running, the following command queries for LTM running status, and prints a json response with active sharders, watchers and bisectors info.
+When the LTM server is running, the following command queries the LTM
+running status and prints a compact 80-column summary grouped under
+`Tests:`, `Git branch watches:`, and `Bisections:` showing each job's
+test ID, kernel version, and overall completion percentage:
 
-      	gce-xfstests ltm-info
+        gce-xfstests ltm-info [-l|--long] [ID...]
+        gce-xfstests ltm-info --raw
+
+* By default, `gce-xfstests ltm-info` displays one line per
+  user-initiated test, git branch watch, and bisection (child test runs
+  owned by an active watch or bisection are summarized on their parent's
+  line rather than listed separately).
+* With `-l` (or `--long`), each entry is followed by its test specifier
+  and per-shard status (`id`, `cfg`, `vm_status`, and time since last
+  update); for watches and bisections, `-l` shows only the currently
+  running test job and its shards (if any).
+* Passing one or more job IDs filters the output to those jobs.  With
+  `-l <ID>`, a git branch watch shows its full recent test history and a
+  bisection shows its boundary commits and full step log (with each
+  step's test ID, result, and commit subject so individual results can
+  be fetched with `gce-xfstests get-results <test_id>`).
+* Passing `--raw` prints the raw JSON document returned by the LTM
+  `/status` endpoint.
 
 > **_UPGRADE NOTE:_** Before launching LTM or KCS with the latest
 > pre-built test appliance image, LTM users must update to the latest

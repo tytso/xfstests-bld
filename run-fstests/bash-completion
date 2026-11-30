@@ -115,6 +115,10 @@ _xfstests_bld_completions() {
                         COMPREPLY=( $(compgen -W "${upload_opts}" -- ${cur}) )
                         return 0
                         ;;
+                    ltm-info)
+                        COMPREPLY=( $(compgen -W "-l --long --raw -h --help" -- ${cur}) )
+                        return 0
+                        ;;
                 esac
             fi
 

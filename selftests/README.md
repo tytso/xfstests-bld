@@ -11,6 +11,7 @@ offline tests:
 * run-all-offline-tests
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
+* ltm-info/test_ltm_info.py
 * shared-bucket/test_shared_bucket.py
 * xunit/test_xunit_reporting.py
 
@@ -68,3 +69,10 @@ fakes of `ssh` and LTM/KCS (plus a local OpenSSH `sshd` when installed).
 
 Neither suite requires GCP access or built kernels.  See
 [curl-relay/README.md](curl-relay/README.md) for options and details.
+
+## ltm-info
+
+`ltm-info/test_ltm_info.py` runs offline unit and CLI integration tests
+for `gce-xfstests ltm-info` (`run-fstests/util/gce-ltm-info`, CLI option
+parsing, `--raw`, version-skew fallbacks, 80-column formatting, and the
+`get-results` bare LTM test ID fallback).
