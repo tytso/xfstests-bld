@@ -48,6 +48,8 @@ type ShardWorker struct {
 	vmTermInterval time.Duration
 	seenRunning    bool
 	testsStarted   bool
+	done           bool
+	maxPercent     int
 	shutdownReason string
 
 	resultsInspected  bool
@@ -192,9 +194,17 @@ func (shard *ShardWorker) setStatusAndResult(status string, res server.ResultTyp
 	shard.mu.Unlock()
 }
 
+func (shard *ShardWorker) markDone() {
+	shard.mu.Lock()
+	shard.done = true
+	shard.maxPercent = 100
+	shard.mu.Unlock()
+}
+
 // Run issues the gce-xfstests command to launch a test VM and monitor its running status.
 func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer shard.markDone()
 	defer shard.exit()
 
 	shard.log.WithField("shardInfo", shard.Info()).Debug("Starting shard")
@@ -428,6 +438,9 @@ func (shard *ShardWorker) applyInstanceMetadata(metadata *compute.Metadata, log 
 			}
 			if isTestRunningStatus(*metaData.Value) {
 				shard.testsStarted = true
+			}
+			if p := shardPercent(shard.config, *metaData.Value, shard.done); p > shard.maxPercent {
+				shard.maxPercent = p
 			}
 			shard.mu.Unlock()
 		case "shutdown_reason":
@@ -676,7 +689,14 @@ func (shard *ShardWorker) Info() server.ShardInfo {
 	status := shard.vmStatus
 	start := shard.vmtestStart
 	result := shard.testResult
+	done := shard.done
+	maxPct := shard.maxPercent
 	shard.mu.RUnlock()
+
+	pct := shardPercent(shard.config, status, done)
+	if maxPct > pct {
+		pct = maxPct
+	}
 
 	return server.ShardInfo{
 		ID:          shard.shardID,
@@ -684,6 +704,8 @@ func (shard *ShardWorker) Info() server.ShardInfo {
 		Zone:        shard.zone,
 		MachineType: shard.req.MachineType,
 		Status:      status,
+		State:       shardState(status, done),
+		Percent:     pct,
 		Time:        time.Since(start).Round(time.Second).String(),
 		Result:      result.String(),
 	}

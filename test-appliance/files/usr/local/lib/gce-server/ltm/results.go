@@ -5,7 +5,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"thunk.org/gce-server/util/server"
 )
 
 type xmlProperty struct {
@@ -80,6 +83,97 @@ func isTestRunningStatus(status string) bool {
 	}
 	rest := strings.Join(fields[2:], " ")
 	return rest == "already run"
+}
+
+// shardPercent computes the 0-100 completion percentage of a shard from its
+// assigned comma-separated config list, GCE "status" metadata value, and done
+// flag.  When done is true, it always returns 100 regardless of vmStatus.
+func shardPercent(config string, vmStatus string, done bool) int {
+	if done {
+		return 100
+	}
+	fields := strings.Fields(vmStatus)
+	if len(fields) < 4 || !strings.Contains(fields[1], "/") {
+		return 0
+	}
+
+	configs := assignedConfigs(config)
+	n := len(configs)
+	idx := -1
+	for i, c := range configs {
+		if c == fields[1] {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || n == 0 {
+		idx = 0
+		n = 1
+	}
+
+	rest := strings.Join(fields[2:], " ")
+	if rest == "already run" {
+		return (idx + 1) * 100 / n
+	}
+	if fields[2] == "--%" {
+		return idx * 100 / n
+	}
+	if !strings.HasSuffix(fields[2], "%") {
+		return 0
+	}
+	p, err := strconv.Atoi(strings.TrimSuffix(fields[2], "%"))
+	if err != nil {
+		return 0
+	}
+	if p < 0 {
+		p = 0
+	} else if p > 100 {
+		p = 100
+	}
+	return (idx*100 + p) / n
+}
+
+// shardState maps shard lifecycle fields onto a compact state label.
+func shardState(vmStatus string, done bool) string {
+	if done {
+		return "done"
+	}
+	switch vmStatus {
+	case "", "waiting for launch":
+		return "pending"
+	case "launching":
+		return "launching"
+	default:
+		return "running"
+	}
+}
+
+// sharderPercent computes the overall 0-100 completion percentage of a sharder
+// as the config-weighted mean of its shards' percentages.
+func sharderPercent(shards []server.ShardInfo) int {
+	if len(shards) == 0 {
+		return 0
+	}
+	weightedSum := 0
+	totalWeight := 0
+	for _, s := range shards {
+		w := len(assignedConfigs(s.Config))
+		if w == 0 {
+			w = 1
+		}
+		p := s.Percent
+		if p < 0 {
+			p = 0
+		} else if p > 100 {
+			p = 100
+		}
+		weightedSum += p * w
+		totalWeight += w
+	}
+	if totalWeight == 0 {
+		return 0
+	}
+	return weightedSum / totalWeight
 }
 
 func parseResultsXML(path string) ([]xmlTestSuite, error) {

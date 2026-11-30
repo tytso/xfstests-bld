@@ -542,6 +542,7 @@ func (sharder *ShardScheduler) Info() server.SharderInfo {
 	for _, shard := range sharder.shards {
 		info.ShardInfo = append(info.ShardInfo, shard.Info())
 	}
+	info.Percent = sharderPercent(info.ShardInfo)
 
 	return info
 }

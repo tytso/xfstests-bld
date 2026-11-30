@@ -930,3 +930,123 @@ func TestLaunchFailureAndResetTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestShardPercentAndState(t *testing.T) {
+	cases := []struct {
+		name     string
+		config   string
+		status   string
+		done     bool
+		wantPct  int
+		wantStat string
+	}{
+		{"empty", "ext4/4k", "", false, 0, "pending"},
+		{"waiting", "ext4/4k", "waiting for launch", false, 0, "pending"},
+		{"launching", "ext4/4k", "launching", false, 0, "launching"},
+		{"disk_setup", "ext4/4k", "14:22 disk setup", false, 0, "running"},
+		{"terminated", "ext4/4k", "terminated", false, 0, "running"},
+		{"single_dash_pct", "ext4/4k", "14:22 ext4/4k --% generic/001", false, 0, "running"},
+		{"single_0_pct", "ext4/4k", "14:22 ext4/4k 0% generic/001", false, 0, "running"},
+		{"single_42_pct", "ext4/4k", "14:22 ext4/4k 42% generic/475", false, 42, "running"},
+		{"single_100_pct", "ext4/4k", "14:22 ext4/4k 100% generic/999", false, 100, "running"},
+		{"single_already_run", "ext4/4k", "14:22 ext4/4k already run", false, 100, "running"},
+		{"multi_first_half", "ext4/4k,ext4/1k", "14:22 ext4/4k 50% generic/013", false, 25, "running"},
+		{"multi_first_already_run", "ext4/4k,ext4/1k", "14:22 ext4/4k already run", false, 50, "running"},
+		{"multi_second_dash", "ext4/4k,ext4/1k", "14:22 ext4/1k --% generic/001", false, 50, "running"},
+		{"multi_second_half", "ext4/4k,ext4/1k", "14:22 ext4/1k 50% generic/475", false, 75, "running"},
+		{"multi_third_full", "ext4/4k,ext4/1k,ext4/encrypt", "14:22 ext4/encrypt 100% generic/999", false, 100, "running"},
+		{"unknown_cfg_fallback", "ext4/4k,ext4/1k", "14:22 ext4:overlay/small 60% overlay/001", false, 60, "running"},
+		{"clamped_over_100", "ext4/4k", "14:22 ext4/4k 150% generic/001", false, 100, "running"},
+		{"non_numeric_pct", "ext4/4k", "14:22 ext4/4k xx% generic/001", false, 0, "running"},
+		{"done_overrides_launching", "ext4/4k", "failed to launch", true, 100, "done"},
+		{"done_overrides_running", "ext4/4k", "14:22 ext4/4k 30% generic/001", true, 100, "done"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shardPercent(tc.config, tc.status, tc.done); got != tc.wantPct {
+				t.Errorf("shardPercent(%q, %q, %v) = %d, want %d", tc.config, tc.status, tc.done, got, tc.wantPct)
+			}
+			if got := shardState(tc.status, tc.done); got != tc.wantStat {
+				t.Errorf("shardState(%q, %v) = %q, want %q", tc.status, tc.done, got, tc.wantStat)
+			}
+		})
+	}
+}
+
+func TestSharderPercentAndMonotonicShardWorker(t *testing.T) {
+	if got := sharderPercent(nil); got != 0 {
+		t.Fatalf("sharderPercent(nil) = %d, want 0", got)
+	}
+
+	// Equal single-config shards: (0 + 62 + 100) / 3 = 54.
+	got := sharderPercent([]server.ShardInfo{
+		{Config: "ext4/4k", Percent: 0},
+		{Config: "ext4/1k", Percent: 62},
+		{Config: "ext4/encrypt", Percent: 100},
+	})
+	if got != 54 {
+		t.Fatalf("equal-weight sharderPercent = %d, want 54", got)
+	}
+
+	// Weighted multi-config shards: (50*3 + 100*1) / 4 = 62.
+	got = sharderPercent([]server.ShardInfo{
+		{Config: "ext4/4k,ext4/1k,ext4/encrypt", Percent: 50},
+		{Config: "xfs/4k", Percent: 100},
+	})
+	if got != 62 {
+		t.Fatalf("weighted sharderPercent = %d, want 62", got)
+	}
+
+	// Monotonic high-water mark across VM reset / status regression.
+	sharder := &ShardScheduler{
+		testID:        "pct-test",
+		origCmd:       "-c ext4/4k,ext4/1k -g quick",
+		kernelVersion: "6.14.0",
+	}
+	shardA := &ShardWorker{
+		sharder:     sharder,
+		shardID:     "aa",
+		config:      "ext4/4k",
+		vmStatus:    "launching",
+		vmtestStart: time.Now(),
+	}
+	shardB := &ShardWorker{
+		sharder:     sharder,
+		shardID:     "ab",
+		config:      "ext4/1k",
+		vmStatus:    "launching",
+		vmtestStart: time.Now(),
+	}
+	sharder.shards = []*ShardWorker{shardA, shardB}
+
+	if info := sharder.Info(); info.Percent != 0 {
+		t.Fatalf("initial sharder.Info().Percent = %d, want 0", info.Percent)
+	}
+
+	s1 := "14:22 ext4/4k 60% generic/475"
+	shardA.applyInstanceMetadata(&compute.Metadata{
+		Items: []*compute.MetadataItems{{Key: "status", Value: &s1}},
+	}, nil)
+	if info := shardA.Info(); info.Percent != 60 || info.State != "running" {
+		t.Fatalf("after 60%%: got percent=%d state=%q, want 60 running", info.Percent, info.State)
+	}
+
+	// Simulate VM reset returning to disk setup: percent must not regress.
+	sReset := "14:30 disk setup"
+	shardA.applyInstanceMetadata(&compute.Metadata{
+		Items: []*compute.MetadataItems{{Key: "status", Value: &sReset}},
+	}, nil)
+	if info := shardA.Info(); info.Percent != 60 {
+		t.Fatalf("after reset to disk setup: got percent=%d, want 60", info.Percent)
+	}
+
+	// Simulate completing shard B while shard A is at 60%: overall = (60+100)/2 = 80%.
+	shardB.markDone()
+	if info := shardB.Info(); info.Percent != 100 || info.State != "done" {
+		t.Fatalf("after markDone: got percent=%d state=%q, want 100 done", info.Percent, info.State)
+	}
+	if info := sharder.Info(); info.Percent != 80 {
+		t.Fatalf("sharder.Info().Percent = %d, want 80", info.Percent)
+	}
+}

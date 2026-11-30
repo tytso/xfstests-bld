@@ -20,6 +20,7 @@ type SharderInfo struct {
 	KernelVersion string      `json:"kernel_version"`
 	KernelArch    string      `json:"kernel_arch"`
 	NumShards     int         `json:"num_shards"`
+	Percent       int         `json:"percent"`
 	Result        string      `json:"test_result"`
 	ShardInfo     []ShardInfo `json:"shards"`
 }
@@ -47,6 +48,8 @@ type ShardInfo struct {
 	Zone        string `json:"zone"`
 	MachineType string `json:"machine_type,omitempty"`
 	Status      string `json:"vm_status"`
+	State       string `json:"state"`
+	Percent     int    `json:"percent"`
 	Time        string `json:"since_update"`
 	Result      string `json:"test_result"`
 }
