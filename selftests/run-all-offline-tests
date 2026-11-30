@@ -1,0 +1,303 @@
+#!/bin/bash
+#
+# Run all offline self-tests in xfstests-bld that do not require connecting
+# to external services (such as GCE, GCS, or remote Git repositories).
+#
+# Suites discovered and run:
+#   - Python offline suites matching selftests/*/test_*.py
+#   - Go gce-server modules under test-appliance/files/usr/local/lib/gce-server/
+#     (go vet + go test)
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+GCE_SERVER_DIR="$REPO_DIR/test-appliance/files/usr/local/lib/gce-server"
+
+VERBOSE=0
+FAIL_FAST=0
+LIST_ONLY=0
+RUN_PYTHON=1
+RUN_GO=1
+GO_VET=1
+GO_RACE=1
+GO_NOCACHE=0
+FILTERS=()
+
+TMP_GOCACHE=""
+cleanup() {
+    if test -n "$TMP_GOCACHE" && test -d "$TMP_GOCACHE"; then
+        rm -rf "$TMP_GOCACHE"
+    fi
+}
+trap cleanup EXIT
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS] [SUITE...]
+
+Run all offline test suites in xfstests-bld without accessing GCE or other
+external network services.
+
+Options:
+  -h, --help       Show this help message and exit
+  -l, --list       List discovered offline test suites and exit
+  -v, --verbose    Enable verbose output from each test suite
+  -f, --fail-fast  Stop immediately after the first failing suite
+      --no-python  Skip Python offline selftest suites
+      --no-go      Skip Go gce-server module tests
+      --no-vet     Skip 'go vet' before 'go test'
+      --no-race    Do not pass '-race' to 'go test'
+      --no-cache   Pass '-count=1' to 'go test' to bypass Go's test cache
+
+If one or more SUITE arguments are given, only suites whose name contains
+at least one of the given substrings are run (use --list to see names).
+EOF
+}
+
+while test $# -gt 0; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -l|--list)
+            LIST_ONLY=1
+            ;;
+        -v|--verbose)
+            VERBOSE=1
+            ;;
+        -f|--fail-fast)
+            FAIL_FAST=1
+            ;;
+        --no-python)
+            RUN_PYTHON=0
+            ;;
+        --no-go)
+            RUN_GO=0
+            ;;
+        --no-vet)
+            GO_VET=0
+            ;;
+        --no-race)
+            GO_RACE=0
+            ;;
+        --no-cache)
+            GO_NOCACHE=1
+            ;;
+        --)
+            shift
+            while test $# -gt 0; do
+                FILTERS+=("$1")
+                shift
+            done
+            break
+            ;;
+        -*)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            FILTERS+=("$1")
+            ;;
+    esac
+    shift
+done
+
+# Discover offline suites in deterministic order.
+SUITE_NAMES=()
+SUITE_KINDS=()
+SUITE_PATHS=()
+
+if test "$RUN_PYTHON" -eq 1; then
+    while IFS= read -r py_test; do
+        test -n "$py_test" || continue
+        rel="${py_test#"$SCRIPT_DIR"/}"
+        SUITE_NAMES+=("$rel")
+        SUITE_KINDS+=("python")
+        SUITE_PATHS+=("$py_test")
+    done < <(find "$SCRIPT_DIR" -mindepth 2 -maxdepth 2 -type f -name 'test_*.py' | LC_ALL=C sort)
+fi
+
+if test "$RUN_GO" -eq 1 && test -d "$GCE_SERVER_DIR"; then
+    go_mods=()
+    # Run util first since kcs and ltm depend on it via replace directives.
+    if test -f "$GCE_SERVER_DIR/util/go.mod"; then
+        go_mods+=("util")
+    fi
+    while IFS= read -r mod_file; do
+        test -n "$mod_file" || continue
+        mod_dir="$(dirname "$mod_file")"
+        mod_name="$(basename "$mod_dir")"
+        if test "$mod_name" != "util"; then
+            go_mods+=("$mod_name")
+        fi
+    done < <(find "$GCE_SERVER_DIR" -mindepth 2 -maxdepth 2 -type f -name 'go.mod' | LC_ALL=C sort)
+
+    for mod_name in "${go_mods[@]}"; do
+        SUITE_NAMES+=("gce-server/$mod_name")
+        SUITE_KINDS+=("go")
+        SUITE_PATHS+=("$GCE_SERVER_DIR/$mod_name")
+    done
+fi
+
+matches_filter() {
+    local name="$1"
+    if test "${#FILTERS[@]}" -eq 0; then
+        return 0
+    fi
+    local f
+    for f in "${FILTERS[@]}"; do
+        if [[ "$name" == *"$f"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+SELECTED_INDICES=()
+for i in "${!SUITE_NAMES[@]}"; do
+    if matches_filter "${SUITE_NAMES[$i]}"; then
+        SELECTED_INDICES+=("$i")
+    fi
+done
+
+if test "${#SELECTED_INDICES[@]}" -eq 0; then
+    echo "No offline test suites matched." >&2
+    exit 2
+fi
+
+if test "$LIST_ONLY" -eq 1; then
+    for i in "${SELECTED_INDICES[@]}"; do
+        echo "${SUITE_NAMES[$i]}"
+    done
+    exit 0
+fi
+
+# Enforce offline Go execution and ensure GOCACHE is writable (e.g. inside
+# restricted sandboxes or read-only home directories).
+GO_READY=0
+prepare_go() {
+    if test "$GO_READY" -eq 1; then
+        return 0
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+        echo "ERROR: 'go' not found in PATH (install Go or pass --no-go)" >&2
+        return 1
+    fi
+    export GOPROXY="${GOPROXY:-off}"
+    export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
+    if test -z "${GOCACHE:-}"; then
+        local default_gocache
+        default_gocache="$(go env GOCACHE 2>/dev/null || true)"
+        if test -z "$default_gocache" || ! mkdir -p "$default_gocache" 2>/dev/null || test ! -w "$default_gocache"; then
+            TMP_GOCACHE="$(mktemp -d "${TMPDIR:-/tmp}/xfstests-gocache.XXXXXX")"
+            export GOCACHE="$TMP_GOCACHE"
+        fi
+    fi
+    if test "$GO_RACE" -eq 1; then
+        if test "$(go env CGO_ENABLED 2>/dev/null || echo 0)" != "1"; then
+            echo "NOTE: CGO_ENABLED!=1; running Go tests without -race" >&2
+            GO_RACE=0
+        fi
+    fi
+    GO_READY=1
+    return 0
+}
+
+run_python_suite() {
+    local script="$1"
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "ERROR: 'python3' not found in PATH (install Python 3 or pass --no-python)" >&2
+        return 1
+    fi
+    local args=()
+    if test "$VERBOSE" -eq 1; then
+        args+=("-v")
+    fi
+    python3 "$script" "${args[@]}"
+}
+
+run_go_suite() {
+    local mod_dir="$1"
+    prepare_go || return 1
+
+    if test "$GO_VET" -eq 1; then
+        echo "+ (cd $mod_dir && go vet -mod=readonly ./...)"
+        (cd "$mod_dir" && go vet -mod=readonly ./...) || return $?
+    fi
+
+    local test_args=("-mod=readonly")
+    if test "$GO_RACE" -eq 1; then
+        test_args+=("-race")
+    fi
+    if test "$GO_NOCACHE" -eq 1; then
+        test_args+=("-count=1")
+    fi
+    if test "$VERBOSE" -eq 1; then
+        test_args+=("-v")
+    fi
+    test_args+=("./...")
+
+    echo "+ (cd $mod_dir && go test ${test_args[*]})"
+    (cd "$mod_dir" && go test "${test_args[@]}")
+}
+
+RESULT_NAMES=()
+RESULT_STATUS=()
+RESULT_ELAPSED=()
+PASSED=0
+FAILED=0
+TOTAL_START="$SECONDS"
+
+for i in "${SELECTED_INDICES[@]}"; do
+    name="${SUITE_NAMES[$i]}"
+    kind="${SUITE_KINDS[$i]}"
+    path="${SUITE_PATHS[$i]}"
+
+    echo "========================================"
+    echo "Running offline suite: $name"
+    echo "========================================"
+
+    suite_start="$SECONDS"
+    rc=0
+    case "$kind" in
+        python)
+            run_python_suite "$path" || rc=$?
+            ;;
+        go)
+            run_go_suite "$path" || rc=$?
+            ;;
+    esac
+    elapsed=$((SECONDS - suite_start))
+
+    RESULT_NAMES+=("$name")
+    RESULT_ELAPSED+=("$elapsed")
+    if test "$rc" -eq 0; then
+        RESULT_STATUS+=("PASS")
+        PASSED=$((PASSED + 1))
+    else
+        RESULT_STATUS+=("FAIL")
+        FAILED=$((FAILED + 1))
+        if test "$FAIL_FAST" -eq 1; then
+            break
+        fi
+    fi
+done
+
+TOTAL_ELAPSED=$((SECONDS - TOTAL_START))
+
+echo ""
+echo "========================================"
+echo "Offline test summary:"
+for i in "${!RESULT_NAMES[@]}"; do
+    printf "  %-4s  %-40s (%ds)\n" \
+        "${RESULT_STATUS[$i]}" "${RESULT_NAMES[$i]}" "${RESULT_ELAPSED[$i]}"
+done
+echo "----------------------------------------"
+printf "%d passed, %d failed (%d run) in %ds\n" \
+    "$PASSED" "$FAILED" "${#RESULT_NAMES[@]}" "$TOTAL_ELAPSED"
+echo "========================================"
+
+test "$FAILED" -eq 0

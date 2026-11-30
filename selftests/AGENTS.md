@@ -15,7 +15,12 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), plus standalone offline suites under `curl-relay/` and `shared-bucket/`:
+The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `shared-bucket/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+
+### 0. run-all-offline-tests
+Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
+- **Discovery**: Automatically runs every `selftests/*/test_*.py` Python suite and every Go module under `test-appliance/files/usr/local/lib/gce-server/` (`util`, `kcs`, `ltm`, via `go vet -mod=readonly ./...` and `go test -mod=readonly -race ./...` with `GOPROXY=off` and `GOTOOLCHAIN=local`).
+- **Usage**: Can be invoked from any working directory. Supports `-l`/`--list`, `-v`/`--verbose`, `-f`/`--fail-fast`, `--no-python`, `--no-go`, `--no-vet`, `--no-race`, `--no-cache`, and optional positional suite-name substring filters.
 
 ### 1. build-kernel
 Tests the kernel build infrastructure (`install-kconfig` and `kbuild`).
@@ -57,9 +62,9 @@ Offline loopback self-test suite for `GCE_CURL` and `run-fstests/util/gce-ssh-cu
 
 ### 6. shared-bucket/test_shared_bucket.py
 Offline self-test suite for multi-project shared GCS bucket scoping across client (`run-fstests/`) and test appliance (`test-appliance/files/usr/local/lib/`) scripts.
-- **Prerequisites**: Python 3 (stdlib only), `bash`, `curl`, `jq`, `openssl`, and `git` (with `origin/master` present for version-skew checks). No GCP credentials, bucket, VMs, or external network access required.
-- **Usage**: Can be invoked from any working directory (auto-detects the repo root relative to itself, or accepts `--repo PATH`). Supports `--list`, `-k SUBSTRING`, `-v`, and `--keep`.
-- **Behavior**: Starts an in-process GCE metadata server and local `fake_gcloud.py` modeling both Flat and Hierarchical Namespace (HNS) GCS buckets (including persistent empty HNS folders, `ls` vs. `rsync` empty-folder semantics, and VM service account IAM enforcement). Exercises `origin/master` vs. current client/appliance plain test VM skew in both directions, mixed old/new clients, byte-identical root preservation and mirror creation on in-place upgrade, metadata and root-read failure fallbacks, two-project isolation across Flat and HNS buckets, `roles/storage.objectUser` bucket IAM provisioning, empty-bucket setup races, Step 2/Step 3 appliance fallbacks, domain-scoped and invalid `GCE_PROJECT` values, and `ltm-batch`/`ltm-rc`/`stop-ltm` execution and migration.
+- **Prerequisites**: Python 3 (stdlib only), `bash`, `curl`, `jq`, `openssl`, and `git` (with commit `1471b22ddb5d` present in history for version-skew checks, overrideable via `--old-ref`). No GCP credentials, bucket, VMs, or external network access required.
+- **Usage**: Can be invoked from any working directory (auto-detects the repo root relative to itself, or accepts `--repo PATH`). Supports `--list`, `-k SUBSTRING`, `-v`, `--keep`, and `--old-ref REF`.
+- **Behavior**: Starts an in-process GCE metadata server and local `fake_gcloud.py` modeling both Flat and Hierarchical Namespace (HNS) GCS buckets (including persistent empty HNS folders, `ls` vs. `rsync` empty-folder semantics, and VM service account IAM enforcement). Exercises pre-shared-bucket (`1471b22ddb5d`) vs. current client/appliance plain test VM skew in both directions, mixed old/new clients, byte-identical root preservation and mirror creation on in-place upgrade, metadata and root-read failure fallbacks, two-project isolation across Flat and HNS buckets, `roles/storage.objectUser` bucket IAM provisioning, empty-bucket setup races, Step 2/Step 3 appliance fallbacks, domain-scoped and invalid `GCE_PROJECT` values, and `ltm-batch`/`ltm-rc`/`stop-ltm` execution and migration.
 
 ### 7. xunit/test_xunit_reporting.py
 Offline self-test suite for xUnit helper scripts, summary generation, `runtests.sh` config error/skip paths, and `gce-shutdown` manual abort/timeout handling.

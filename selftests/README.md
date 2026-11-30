@@ -2,16 +2,30 @@
 
 This directory contains self-tests for xfstests-bld.  There are
 currently three main build/runtime self-test scripts (which generally
-should be run in order), plus two standalone offline curl-relay suites:
+should be run in order), standalone offline suites, and a runner for all
+offline tests:
 
 * build-kernel
 * appliance
 * ltm-kcs
+* run-all-offline-tests
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
+* shared-bucket/test_shared_bucket.py
+* xunit/test_xunit_reporting.py
 
 These self-test scripts should be run out of the top-level directory
 of xfstests-bld or the alternatively, the self-tests directory.
+
+## run-all-offline-tests
+
+Runs every offline test suite that does not require GCE, GCP credentials,
+or external network access: all Python suites matching
+`selftests/*/test_*.py` plus `go vet` and `go test` across the Go modules
+under `test-appliance/files/usr/local/lib/gce-server/` (`util`, `kcs`,
+`ltm`).  Supports `--list`, `-v`/`--verbose`, `-f`/`--fail-fast`,
+`--no-python`, `--no-go`, `--no-vet`, `--no-race`, `--no-cache`, and
+optional positional substring filters.
 
 ## build-kernel
 
