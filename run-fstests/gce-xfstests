@@ -198,25 +198,73 @@ get_gce_zone_disk()
 }
 
 function get_machtype_file() {
-    if [ ! -r $GCE_MACHTYPE_FILE ] ||
-       [[ $(find "$GCE_MACHTYPE_FILE" -mtime +28 -print 2> /dev/null) ]]; then
-	local NEW_GCE_MACHTYPE_FILE=$GCE_CACHE_DIR/machtype_file.$$
+    local force_refresh=""
+    if test "${1:-}" = "--force" ; then
+	force_refresh="yes"
+    fi
 
+    if test -z "$force_refresh" &&
+       [ -r "$GCE_MACHTYPE_FILE" ] &&
+       [[ ! $(find "$GCE_MACHTYPE_FILE" -mtime +28 -print 2> /dev/null) ]]; then
+	return 0
+    fi
+
+    local NEW_GCE_MACHTYPE_FILE="$GCE_CACHE_DIR/machtype_file.$$"
+    local gs_machtype=""
+    local from_gcs=""
+
+    if test -n "$GS_BUCKET" ; then
+	gs_machtype="gs://$GS_BUCKET/machtype-file"
+    fi
+
+    if test -z "$force_refresh" && test -n "$gs_machtype" ; then
+	local gs_mtime_str gs_mtime now
+	gs_mtime_str=$(run_gcloud_always storage objects describe \
+	    --format="value(update_time)" "$gs_machtype" 2>/dev/null)
+	if test -n "$gs_mtime_str" ; then
+	    gs_mtime=$(date -d "$gs_mtime_str" +%s 2>/dev/null)
+	    if test -z "$gs_mtime" && command -v python3 >/dev/null 2>&1 ; then
+		gs_mtime=$(python3 -c '
+import datetime, re, sys
+s = re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", sys.argv[1].strip())
+if s.endswith("Z"):
+    s = s[:-1] + "+00:00"
+print(int(datetime.datetime.fromisoformat(s).timestamp()))
+' "$gs_mtime_str" 2>/dev/null)
+	    fi
+	    now=$(date +%s)
+	    if [[ "$gs_mtime" =~ ^[0-9]+$ ]] &&
+	       test "$((now - gs_mtime))" -lt $((28 * 86400)) ; then
+		if gcs_cp_always "$gs_machtype" "$NEW_GCE_MACHTYPE_FILE" >/dev/null 2>&1 &&
+		   test -s "$NEW_GCE_MACHTYPE_FILE" ; then
+		    touch -d "@$gs_mtime" "$NEW_GCE_MACHTYPE_FILE" 2>/dev/null || true
+		    from_gcs="yes"
+		else
+		    rm -f "$NEW_GCE_MACHTYPE_FILE"
+		fi
+	    fi
+	fi
+    fi
+
+    if test -z "$from_gcs" ; then
 	run_gcloud_always compute machine-types list | sed -e 1d | \
 	    awk '{print $1, $2, $3, int(0.5 + ($4 * 1024))}' > \
-		$NEW_GCE_MACHTYPE_FILE
-    else
-	return
+		"$NEW_GCE_MACHTYPE_FILE"
+	if test ! -s "$NEW_GCE_MACHTYPE_FILE" ; then
+	    rm -f "$NEW_GCE_MACHTYPE_FILE"
+	    return 1
+	fi
+	if test -z "$NO_ACTION" && test -n "$gs_machtype" ; then
+	    gcs_cp_always "$NEW_GCE_MACHTYPE_FILE" "$gs_machtype" >/dev/null 2>&1 || true
+	fi
     fi
-    if test ! -s "$NEW_GCE_MACHTYPE_FILE" ; then
-	rm -f "$NEW_GCE_MACHTYPE_FILE"
-	return
-    fi
-    if [ ! -r $GCE_MACHTYPE_FILE ] ||
+
+    if test -n "$force_refresh" ||
+       [ ! -r "$GCE_MACHTYPE_FILE" ] ||
        [[ $(find "$GCE_MACHTYPE_FILE" -mtime +28 -print 2> /dev/null) ]]; then
-	mv $NEW_GCE_MACHTYPE_FILE $GCE_MACHTYPE_FILE
+	mv "$NEW_GCE_MACHTYPE_FILE" "$GCE_MACHTYPE_FILE"
     else
-	rm $NEW_GCE_MACHTYPE_FILE
+	rm -f "$NEW_GCE_MACHTYPE_FILE"
     fi
 }
 
@@ -736,15 +784,22 @@ case "$1" in
 	exit $?
 	;;
     refresh-machtype-file)
-	rm -f $GCE_MACHTYPE_FILE
-	get_machtype_file
-	echo "Refreshed $GCE_MACHTYPE_FILE"
-	exit 0
+	if get_machtype_file --force ; then
+	    echo "Refreshed $GCE_MACHTYPE_FILE"
+	    exit 0
+	else
+	    echo "Failed to refresh $GCE_MACHTYPE_FILE" >&2
+	    exit 1
+	fi
 	;;
     cache-machtype-file)
-	get_machtype_file
-	echo "$GCE_MACHTYPE_FILE is cached"
-	exit 0
+	if get_machtype_file ; then
+	    echo "$GCE_MACHTYPE_FILE is cached"
+	    exit 0
+	else
+	    echo "Failed to cache $GCE_MACHTYPE_FILE" >&2
+	    exit 1
+	fi
 	;;
     ltm)
 	shift

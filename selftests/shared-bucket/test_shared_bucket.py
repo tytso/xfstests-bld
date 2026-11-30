@@ -1685,6 +1685,104 @@ def ltm_launch_sets_and_repairs_kernel_metadata(h):
           % (update_calls,))
 
 
+@test
+def machtype_file_gcs_cache(h):
+    """get_machtype_file caches machtype-file in gs://BUCKET/machtype-file (28d TTL)"""
+    h.create_bucket("bkt", project="proj-a")
+
+    def mt_list_calls():
+        return [
+            c["argv"] for c in h.gcloud_calls()
+            if "machine-types" in c["argv"] and "list" in c["argv"]
+        ]
+
+    # 1. Cold local cache and no GCS copy -> computes via gcloud and uploads to GCS.
+    cli1 = h.make_client(project="proj-a", bucket="bkt", version="new")
+    mt_path1 = os.path.join(cli1["home"], ".cache", "gce-xfstests",
+                            "machtype_file")
+    h.clear_gcloud_log()
+    rc, out, err = h.run_client(cli1, ["cache-machtype-file"])
+    check(rc == 0, "cold cache-machtype-file failed:\n%s\n%s" % (out, err))
+    check(len(mt_list_calls()) == 1,
+          "expected 1 machine-types list on cold cache, got %r"
+          % (mt_list_calls(),))
+    check(os.path.isfile(mt_path1), "local machtype_file not created")
+    with open(mt_path1, "rb") as f:
+        local1 = f.read()
+    gs_data = h.get_gs_object("bkt", "machtype-file")
+    check(gs_data == local1 and b"e2-standard-2 us-central1-c 2 8192" in gs_data,
+          "uploaded gs://bkt/machtype-file mismatch: %r" % (gs_data,))
+    check(h.get_gs_writes("bkt", "machtype-file") == 1,
+          "expected 1 write to gs://bkt/machtype-file")
+
+    # 2. Fresh client (simulating fresh LTM boot) with fresh (<28d) GCS copy ->
+    # downloads from GCS without running 'gcloud compute machine-types list'.
+    five_days_ago = int(time.time()) - 5 * 86400
+    st = h.load_state()
+    st["buckets"]["bkt"]["objects"]["machtype-file"]["update_time"] = (
+        time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(five_days_ago))
+    )
+    h.save_state()
+
+    cli2 = h.make_client(project="proj-a", bucket="bkt", version="new")
+    mt_path2 = os.path.join(cli2["home"], ".cache", "gce-xfstests",
+                            "machtype_file")
+    h.clear_gcloud_log()
+    rc, out, err = h.run_client(cli2, ["cache-machtype-file"])
+    check(rc == 0, "GCS-cached cache-machtype-file failed:\n%s\n%s"
+          % (out, err))
+    check(len(mt_list_calls()) == 0,
+          "should not call machine-types list when GCS copy is fresh: %r"
+          % (mt_list_calls(),))
+    with open(mt_path2, "rb") as f:
+        check(f.read() == gs_data, "downloaded machtype_file content mismatch")
+    check(h.get_gs_writes("bkt", "machtype-file") == 1,
+          "should not re-upload GCS copy when downloaded from GCS")
+    mtime2 = int(os.stat(mt_path2).st_mtime)
+    check(abs(mtime2 - five_days_ago) <= 2,
+          "local mtime %d did not preserve GCS mtime %d"
+          % (mtime2, five_days_ago))
+
+    # 3. Stale (>28d) local cache + fresh (<28d) GCS copy -> uses GCS copy.
+    thirty_days_ago = int(time.time()) - 30 * 86400
+    with open(mt_path1, "wb") as f:
+        f.write(b"stale-local-data\n")
+    os.utime(mt_path1, (thirty_days_ago, thirty_days_ago))
+    h.clear_gcloud_log()
+    rc, out, err = h.run_client(cli1, ["cache-machtype-file"])
+    check(rc == 0, "stale-local cache-machtype-file failed:\n%s\n%s"
+          % (out, err))
+    check(len(mt_list_calls()) == 0,
+          "should not call machine-types list when GCS copy is still fresh")
+    with open(mt_path1, "rb") as f:
+        check(f.read() == gs_data, "stale local cache was not replaced from GCS")
+
+    # 4. Stale (>28d) local cache + stale (>28d) GCS copy -> recalculates & uploads.
+    st = h.load_state()
+    st["buckets"]["bkt"]["objects"]["machtype-file"]["update_time"] = (
+        time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(thirty_days_ago))
+    )
+    h.save_state()
+    os.utime(mt_path1, (thirty_days_ago, thirty_days_ago))
+    h.clear_gcloud_log()
+    rc, out, err = h.run_client(cli1, ["cache-machtype-file"])
+    check(rc == 0, "stale-both cache-machtype-file failed:\n%s\n%s"
+          % (out, err))
+    check(len(mt_list_calls()) == 1,
+          "expected 1 machine-types list when both local and GCS are >28d old")
+    check(h.get_gs_writes("bkt", "machtype-file") == 2,
+          "expected recalculated machtype-file to be uploaded to GCS")
+
+    # 5. refresh-machtype-file forces recalculation & GCS upload even when fresh.
+    h.clear_gcloud_log()
+    rc, out, err = h.run_client(cli1, ["refresh-machtype-file"])
+    check(rc == 0, "refresh-machtype-file failed:\n%s\n%s" % (out, err))
+    check(len(mt_list_calls()) == 1,
+          "refresh-machtype-file must call machine-types list even when fresh")
+    check(h.get_gs_writes("bkt", "machtype-file") == 3,
+          "refresh-machtype-file must upload new copy to gs://bkt/machtype-file")
+
+
 def main():
     global verbose
     ap = argparse.ArgumentParser(description=__doc__)

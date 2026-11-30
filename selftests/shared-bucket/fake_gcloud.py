@@ -167,6 +167,7 @@ def put_object(binfo, obj_name, data, caller_sa, caller_proj,
         "data_b64": base64.b64encode(data).decode("ascii"),
         "md5": md5_b64(data),
         "writes": writes,
+        "update_time": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime()),
     }
     if custom_fields is not None:
         entry["custom_fields"] = dict(custom_fields)
@@ -336,19 +337,29 @@ def handle_storage(state, args, flags, bool_flags, caller_sa, caller_proj):
             obj = binfo["objects"][oname]
             cf = (obj["custom_fields"] if "custom_fields" in obj
                   else {"arch": "amd64", "ver": "6.12.0"})
+            update_time = (obj.get("update_time") or
+                           time.strftime("%Y-%m-%dT%H:%M:%S+0000",
+                                         time.gmtime()))
+            payload = {
+                "bucket": bname,
+                "md5_hash": obj["md5"],
+                "name": oname,
+                "storage_url": "gs://%s/%s" % (bname, oname),
+                "update_time": update_time,
+            }
+            if cf:
+                payload["custom_fields"] = cf
             fmt = last_flag(flags, "format")
             if fmt == "json":
-                payload = {
-                    "bucket": bname,
-                    "md5_hash": obj["md5"],
-                    "name": oname,
-                    "storage_url": "gs://%s/%s" % (bname, oname),
-                }
-                if cf:
-                    payload["custom_fields"] = cf
                 print(json.dumps(payload, indent=2))
+            elif fmt and fmt.startswith("value(") and fmt.endswith(")"):
+                cols = [c.strip() for c in fmt[6:-1].split(",")]
+                print("\t".join(str(payload.get(c, "")) for c in cols))
             else:
-                lines = ["name: %s" % oname]
+                lines = [
+                    "name: %s" % oname,
+                    "update_time: %s" % update_time,
+                ]
                 if cf:
                     lines.append("custom_fields:")
                     for k, v in sorted(cf.items()):
