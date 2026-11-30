@@ -181,6 +181,39 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, interna
 	check.Panic(err, log, "Failed to send the response")
 }
 
+// enrichBisectorProgress blends each bisector's bisect step count with the
+// completion percentage of its currently running child sharder (if any).
+func enrichBisectorProgress(bisectors []server.BisectorInfo, sharders []server.SharderInfo) {
+	sharderPct := make(map[string]int, len(sharders))
+	for _, s := range sharders {
+		sharderPct[s.ID] = s.Percent
+	}
+	for i := range bisectors {
+		b := &bisectors[i]
+		if b.StepsLeft != nil && *b.StepsLeft >= 0 {
+			total := b.StepsDone + 1 + *b.StepsLeft
+			cur := 0
+			if b.CurrentTestID != "" {
+				if pct, ok := sharderPct[b.CurrentTestID]; ok {
+					cur = pct
+					if cur < 0 {
+						cur = 0
+					} else if cur > 100 {
+						cur = 100
+					}
+				}
+			}
+			p := (b.StepsDone*100 + cur) / total
+			b.Percent = &p
+		} else if b.StepsDone == 0 && (b.CurrentTestID != "" || len(b.Tests) > 0 || b.Percent != nil) {
+			p := 0
+			b.Percent = &p
+		} else {
+			b.Percent = nil
+		}
+	}
+}
+
 // status is the endpoint for querying running status.
 // It calls KCS to collect building and bisector status.
 func status(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry) {
@@ -188,9 +221,11 @@ func status(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry) {
 	log.Info("generating running status info")
 
 	KCSStatus := server.InternalQuery(log)
+	sharders := SharderStatus()
+	enrichBisectorProgress(KCSStatus.Bisectors, sharders)
 
 	response := server.StatusResponse{
-		Sharders:  SharderStatus(),
+		Sharders:  sharders,
 		Watchers:  WatcherStatus(),
 		Bisectors: KCSStatus.Bisectors,
 	}

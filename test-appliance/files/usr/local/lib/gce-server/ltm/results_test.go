@@ -1050,3 +1050,43 @@ func TestSharderPercentAndMonotonicShardWorker(t *testing.T) {
 		t.Fatalf("sharder.Info().Percent = %d, want 80", info.Percent)
 	}
 }
+
+func intPtr(v int) *int { return &v }
+
+func TestEnrichBisectorProgress(t *testing.T) {
+	sharders := []server.SharderInfo{
+		{ID: "b5-aaaa1111", Percent: 50},
+		{ID: "b5-bbbb2222", Percent: 100},
+		{ID: "b5-cccc3333", Percent: 25},
+	}
+
+	bisectors := []server.BisectorInfo{
+		// Step 1 of 5 (done=0, left=4), child at 50% -> (0 + 50) / 5 = 10%.
+		{ID: "b1", CurrentTestID: "b5-aaaa1111", StepsDone: 0, StepsLeft: intPtr(4)},
+		// Step 1 of 5, still building (no child sharder) -> 0%.
+		{ID: "b2", CurrentTestID: "b2-missing", StepsDone: 0, StepsLeft: intPtr(4)},
+		// Step 2 of 5 (done=1, left=3), child at 100% -> (100 + 100) / 5 = 40%.
+		{ID: "b3", CurrentTestID: "b5-bbbb2222", StepsDone: 1, StepsLeft: intPtr(3)},
+		// Step 5 of 5 (done=4, left=0), child at 25% -> (400 + 25) / 5 = 85%.
+		{ID: "b4", CurrentTestID: "b5-cccc3333", StepsDone: 4, StepsLeft: intPtr(0)},
+		// Merge-base check / initializing on new KCS (StepsLeft nil, done=0, current set) -> 0%.
+		{ID: "b5", CurrentTestID: "b5-mergebase", StepsDone: 0, StepsLeft: nil},
+		// Old KCS without StepsLeft/CurrentTestID/Tests/Percent -> nil (rendered as "?").
+		{ID: "b6", StepsDone: 0, StepsLeft: nil},
+	}
+
+	enrichBisectorProgress(bisectors, sharders)
+
+	want := []*int{intPtr(10), intPtr(0), intPtr(40), intPtr(85), intPtr(0), nil}
+	for i, b := range bisectors {
+		if want[i] == nil {
+			if b.Percent != nil {
+				t.Errorf("%s: got Percent=%d, want nil", b.ID, *b.Percent)
+			}
+			continue
+		}
+		if b.Percent == nil || *b.Percent != *want[i] {
+			t.Errorf("%s: got Percent=%v, want %d", b.ID, b.Percent, *want[i])
+		}
+	}
+}

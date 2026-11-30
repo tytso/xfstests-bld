@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -338,6 +339,30 @@ func (repo *Repository) GetCommit(writer io.Writer) (string, error) {
 	return strings.TrimRight(output, "\r\n"), nil
 }
 
+// GetCommitSubject returns the single-line commit subject of HEAD.
+func (repo *Repository) GetCommitSubject(writer io.Writer) (string, error) {
+	unlock, err := acquireSharedRepoLock()
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	repo.gitMu.RLock()
+	defer repo.gitMu.RUnlock()
+	if !check.DirExists(repo.dir) {
+		return "", fmt.Errorf("directory %s does not exist", repo.dir)
+	}
+
+	cmd := exec.Command("git", "show", "-s", "--format=%s", "HEAD")
+	output, err := check.Output(cmd, repo.dir, check.EmptyEnv, writer)
+	if err != nil {
+		writer.Write([]byte(output))
+		return "", err
+	}
+
+	return strings.TrimRight(output, "\r\n"), nil
+}
+
 // Checkout fetches from upstream and checkout to a commit hash.
 func (repo *Repository) Checkout(commit string, writer io.Writer) error {
 	if err := check.ValidateGitRef(commit); err != nil {
@@ -407,9 +432,25 @@ func (repo *Repository) Valid(revision string, writer io.Writer) (bool, error) {
 	return true, nil
 }
 
+var bisectStepsRe = regexp.MustCompile(`\(roughly ([0-9]+) steps?\)`)
+
 func isBisectFinished(output string) bool {
 	return strings.Contains(output, "is the first bad commit") ||
 		strings.Contains(output, "is the first 'bad' commit")
+}
+
+// parseBisectStepsLeft extracts git's "(roughly N steps)" estimate from the
+// stdout of git bisect start/good/bad/skip.
+func parseBisectStepsLeft(output string) (int, bool) {
+	m := bisectStepsRe.FindStringSubmatch(output)
+	if len(m) != 2 {
+		return -1, false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n < 0 {
+		return -1, false
+	}
+	return n, true
 }
 
 /*
@@ -417,49 +458,50 @@ BisectStart starts a git bisect on a repository.
 
 It uses badCommit and goodCommits to narrow down the search path.
 Current head is used if badCommit is empty, and throws error if
-goodCommits is empty. It returns true if git bisect has ended.
+goodCommits is empty. It returns whether git bisect has ended and git's
+estimated number of steps remaining after the current commit (-1 if unknown).
 
 `git bisect start <bad> <good> [<good-2>...]` command fails silently
 if <bad> is a branch, so we expand it explicitly.
 */
-func (repo *Repository) BisectStart(badCommit string, goodCommits []string, writer io.Writer) (bool, error) {
+func (repo *Repository) BisectStart(badCommit string, goodCommits []string, writer io.Writer) (bool, int, error) {
 	if len(goodCommits) == 0 {
-		return false, fmt.Errorf("No good commits provided")
+		return false, -1, fmt.Errorf("No good commits provided")
 	}
 	if badCommit == "" {
 		badCommit = "HEAD"
 	}
 	if err := check.ValidateGitRef(badCommit); err != nil {
-		return false, fmt.Errorf("invalid bad commit: %w", err)
+		return false, -1, fmt.Errorf("invalid bad commit: %w", err)
 	}
 	for _, g := range goodCommits {
 		if err := check.ValidateGitRef(g); err != nil {
-			return false, fmt.Errorf("invalid good commit %q: %w", g, err)
+			return false, -1, fmt.Errorf("invalid good commit %q: %w", g, err)
 		}
 	}
 
 	unlock, err := acquireSharedRepoLock()
 	if err != nil {
-		return false, err
+		return false, -1, err
 	}
 	defer unlock()
 
 	repo.gitMu.Lock()
 	defer repo.gitMu.Unlock()
 	if !check.DirExists(repo.dir) {
-		return false, fmt.Errorf("directory %s does not exist", repo.dir)
+		return false, -1, fmt.Errorf("directory %s does not exist", repo.dir)
 	}
 
 	cmd := exec.Command("git", "bisect", "start")
 	err = check.Run(cmd, repo.dir, check.EmptyEnv, writer, writer)
 	if err != nil {
-		return false, err
+		return false, -1, err
 	}
 
 	cmd = exec.Command("git", "bisect", "bad", badCommit)
 	err = check.Run(cmd, repo.dir, check.EmptyEnv, writer, writer)
 	if err != nil {
-		return false, err
+		return false, -1, err
 	}
 
 	args := []string{"bisect", "good"}
@@ -469,30 +511,34 @@ func (repo *Repository) BisectStart(badCommit string, goodCommits []string, writ
 	output, err := check.Output(cmd, repo.dir, check.EmptyEnv, writer)
 	if err != nil {
 		writer.Write([]byte(output))
-		return false, err
+		return false, -1, err
 	}
 
 	if isBisectFinished(output) {
-		return true, nil
+		return true, 0, nil
+	}
+	if steps, ok := parseBisectStepsLeft(output); ok {
+		return false, steps, nil
 	}
 
-	return false, nil
+	return false, -1, nil
 }
 
 // BisectStep tells git bisect whether the current version is good or not
 // and proceeds to the next step.
-// It returns true if git bisect has ended.
-func (repo *Repository) BisectStep(testResult server.ResultType, writer io.Writer) (bool, error) {
+// It returns whether git bisect has ended and git's estimated number of
+// steps remaining after the current commit (-1 if unknown).
+func (repo *Repository) BisectStep(testResult server.ResultType, writer io.Writer) (bool, int, error) {
 	unlock, err := acquireSharedRepoLock()
 	if err != nil {
-		return false, err
+		return false, -1, err
 	}
 	defer unlock()
 
 	repo.gitMu.Lock()
 	defer repo.gitMu.Unlock()
 	if !check.DirExists(repo.dir) {
-		return false, fmt.Errorf("directory %s does not exist", repo.dir)
+		return false, -1, fmt.Errorf("directory %s does not exist", repo.dir)
 	}
 	var step string
 	switch testResult {
@@ -507,20 +553,23 @@ func (repo *Repository) BisectStep(testResult server.ResultType, writer io.Write
 	case server.Error:
 		step = "skip"
 	default:
-		return false, fmt.Errorf("unexpect test result value")
+		return false, -1, fmt.Errorf("unexpect test result value")
 	}
 
 	cmd := exec.Command("git", "bisect", step)
 	output, err := check.Output(cmd, repo.dir, check.EmptyEnv, writer)
 	if err != nil {
 		writer.Write([]byte(output))
-		return false, err
+		return false, -1, err
 	}
 	if isBisectFinished(output) {
-		return true, nil
+		return true, 0, nil
+	}
+	if steps, ok := parseBisectStepsLeft(output); ok {
+		return false, steps, nil
 	}
 
-	return false, nil
+	return false, -1, nil
 }
 
 // BisectLog returns bisect log output.

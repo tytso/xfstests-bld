@@ -34,18 +34,24 @@ type GitBisector struct {
 	reportReceiver string
 	testRequest    server.TaskRequest
 	testHistory    []string
+	stepHistory    []server.TestInfo
 
-	repo        *git.Repository
-	opMu        sync.Mutex
-	stateMu     sync.RWMutex
-	finished    bool
-	cleaned     bool
-	activeOps   int
-	badCommit   string
-	goodCommits []string
-	lastActive  time.Time
-	done        chan struct{}
-	cleanOnce   sync.Once
+	repo           *git.Repository
+	opMu           sync.Mutex
+	stateMu        sync.RWMutex
+	finished       bool
+	cleaned        bool
+	activeOps      int
+	badCommit      string
+	goodCommits    []string
+	currentTestID  string
+	currentCommit  string
+	stepsDone      int
+	stepsLeft      int
+	stepsLeftKnown bool
+	lastActive     time.Time
+	done           chan struct{}
+	cleanOnce      sync.Once
 
 	logDir     string
 	resultsDir string
@@ -175,6 +181,7 @@ func NewGitBisector(c server.TaskRequest, testID string) (*GitBisector, error) {
 		reportReceiver: c.Options.ReportEmail,
 		testRequest:    c,
 		testHistory:    []string{},
+		stepHistory:    []server.TestInfo{},
 
 		repo:        repo,
 		finished:    false,
@@ -263,13 +270,32 @@ func (bisector *GitBisector) Start() {
 		check.Panic(err, bisector.log, "Failed to validate goodCommit")
 	}
 
-	finished, err := bisector.repo.BisectStart(badCommit, goodCommits, w)
+	finished, stepsLeft, err := bisector.repo.BisectStart(badCommit, goodCommits, w)
 	check.Panic(err, bisector.log, "Failed to start bisect")
 
 	bisector.stateMu.Lock()
 	bisector.badCommit = badCommit
 	bisector.goodCommits = goodCommits
 	bisector.finished = finished
+	if stepsLeft >= 0 {
+		bisector.stepsLeft = stepsLeft
+		bisector.stepsLeftKnown = true
+	} else {
+		bisector.stepsLeft = 0
+		bisector.stepsLeftKnown = false
+	}
+	bisector.stateMu.Unlock()
+}
+
+func (bisector *GitBisector) recordStepResult(testResult server.ResultType) {
+	bisector.stateMu.Lock()
+	if n := len(bisector.stepHistory); n > 0 {
+		last := &bisector.stepHistory[n-1]
+		if last.Status == "building" || last.Status == "running" {
+			last.Status = testResult.String()
+			last.UpdateTime = time.Now().Format(time.Stamp)
+		}
+	}
 	bisector.stateMu.Unlock()
 }
 
@@ -283,14 +309,26 @@ func (bisector *GitBisector) Step(testResult server.ResultType) {
 	bisector.stateMu.RUnlock()
 
 	if !alreadyFinished {
+		bisector.recordStepResult(testResult)
+
 		w := bisector.log.WithField("cmd", "bisectStep").Writer()
 		defer w.Close()
 
-		finished, err := bisector.repo.BisectStep(testResult, w)
+		finished, stepsLeft, err := bisector.repo.BisectStep(testResult, w)
 		check.Panic(err, bisector.log, "Failed to perform a bisect step")
 
 		bisector.stateMu.Lock()
 		bisector.finished = finished
+		if testResult != server.Error {
+			bisector.stepsDone++
+		}
+		if stepsLeft >= 0 {
+			bisector.stepsLeft = stepsLeft
+			bisector.stepsLeftKnown = true
+		} else {
+			bisector.stepsLeft = 0
+			bisector.stepsLeftKnown = false
+		}
 		bisector.stateMu.Unlock()
 	}
 }
@@ -476,6 +514,15 @@ func (bisector *GitBisector) Build() server.ResultType {
 	if len(shortCommit) > 8 {
 		shortCommit = shortCommit[:8]
 	}
+	shortCommit12 := commit
+	if len(shortCommit12) > 12 {
+		shortCommit12 = shortCommit12[:12]
+	}
+	subject, subjErr := bisector.repo.GetCommitSubject(os.Stdout)
+	if subjErr != nil {
+		bisector.log.WithError(subjErr).Debug("Failed to get commit subject")
+		subject = ""
+	}
 	newTestID := bisector.testID + "-" + shortCommit
 
 	gsPath := fmt.Sprintf("gs://%s/kernels/bzImage-%s-onerun.deb", bisector.gsBucket, newTestID)
@@ -487,6 +534,15 @@ func (bisector *GitBisector) Build() server.ResultType {
 
 	bisector.stateMu.Lock()
 	bisector.testHistory = append(bisector.testHistory, newTestID)
+	bisector.currentTestID = newTestID
+	bisector.currentCommit = commit
+	bisector.stepHistory = append(bisector.stepHistory, server.TestInfo{
+		TestID:     newTestID,
+		Commit:     shortCommit12,
+		Subject:    subject,
+		UpdateTime: time.Now().Format(time.Stamp),
+		Status:     "building",
+	})
 	bisector.stateMu.Unlock()
 
 	buildLog := bisector.logDir + newTestID + ".build"
@@ -495,13 +551,27 @@ func (bisector *GitBisector) Build() server.ResultType {
 	kbuildOpts := bisector.testRequest.Options.KbuildOpts
 	arch := bisector.testRequest.Options.Arch
 
+	markRunning := func() {
+		bisector.stateMu.Lock()
+		if n := len(bisector.stepHistory); n > 0 && bisector.stepHistory[n-1].TestID == newTestID {
+			bisector.stepHistory[n-1].Status = "running"
+			bisector.stepHistory[n-1].UpdateTime = time.Now().Format(time.Stamp)
+		}
+		bisector.stateMu.Unlock()
+	}
+
 	if logging.MOCK {
-		return MockRunBuild(bisector.repo, bisector.gsBucket, gsPath, gsConfig, kConfigOpts, kbuildOpts, arch, newTestID, buildLog, bisector.log)
+		res := MockRunBuild(bisector.repo, bisector.gsBucket, gsPath, gsConfig, kConfigOpts, kbuildOpts, arch, newTestID, buildLog, bisector.log)
+		if res == server.DefaultResult {
+			markRunning()
+		}
+		return res
 	}
 	err := RunBuild(bisector.repo, bisector.gsBucket, gsPath, gsConfig, kConfigOpts, kbuildOpts, arch, newTestID, buildLog)
 	if !check.NoError(err, bisector.log, "Failed to build and upload kernel, skip commit") {
 		return server.Error
 	}
+	markRunning()
 	return server.DefaultResult
 }
 
@@ -572,8 +642,28 @@ func (bisector *GitBisector) Info() server.BisectorInfo {
 	badCommit := bisector.badCommit
 	goodCommits := make([]string, len(bisector.goodCommits))
 	copy(goodCommits, bisector.goodCommits)
+	currentTestID := bisector.currentTestID
+	currentCommit := bisector.currentCommit
+	stepsDone := bisector.stepsDone
+	stepsLeft := bisector.stepsLeft
+	stepsLeftKnown := bisector.stepsLeftKnown
+	testsCopy := make([]server.TestInfo, len(bisector.stepHistory))
+	copy(testsCopy, bisector.stepHistory)
 	lastActive := bisector.lastActive
 	bisector.stateMu.RUnlock()
+
+	var stepsLeftPtr *int
+	var percentPtr *int
+	if stepsLeftKnown {
+		sl := stepsLeft
+		stepsLeftPtr = &sl
+		total := stepsDone + 1 + stepsLeft
+		p := (stepsDone * 100) / total
+		percentPtr = &p
+	} else if stepsDone == 0 {
+		p := 0
+		percentPtr = &p
+	}
 
 	var repoURL string
 	if bisector.testRequest.Options != nil {
@@ -581,13 +671,19 @@ func (bisector *GitBisector) Info() server.BisectorInfo {
 	}
 
 	return server.BisectorInfo{
-		ID:          bisector.testID,
-		Command:     bisector.origCmd,
-		Repo:        repoURL,
-		BadCommit:   badCommit,
-		GoodCommits: goodCommits,
-		LastActive:  time.Since(lastActive).Round(time.Second).String(),
-		Log:         resultLines,
+		ID:            bisector.testID,
+		Command:       bisector.origCmd,
+		Repo:          repoURL,
+		BadCommit:     badCommit,
+		GoodCommits:   goodCommits,
+		CurrentTestID: currentTestID,
+		CurrentCommit: currentCommit,
+		StepsDone:     stepsDone,
+		StepsLeft:     stepsLeftPtr,
+		Percent:       percentPtr,
+		Tests:         testsCopy,
+		LastActive:    time.Since(lastActive).Round(time.Second).String(),
+		Log:           resultLines,
 	}
 }
 

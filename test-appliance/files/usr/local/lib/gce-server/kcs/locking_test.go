@@ -389,3 +389,65 @@ func TestBisectFailReceiverPrefersReportFailEmail(t *testing.T) {
 		t.Fatalf("expected fallback to ReportEmail, got %q", got)
 	}
 }
+
+func TestBisectorInfoProgressAndHistoryCopy(t *testing.T) {
+	b := newTestBisector(t, "20261128120000", time.Now())
+	defer b.Clean()
+
+	// Freshly initialized bisector without known steps_left reports 0% and nil StepsLeft.
+	info0 := b.Info()
+	if info0.StepsLeft != nil {
+		t.Fatalf("expected nil StepsLeft before BisectStart, got %d", *info0.StepsLeft)
+	}
+	if info0.Percent == nil || *info0.Percent != 0 {
+		t.Fatalf("expected 0%% while initializing, got %v", info0.Percent)
+	}
+
+	// Simulate two completed decisive steps with 2 remaining after the current step (total 5).
+	b.stateMu.Lock()
+	b.currentTestID = "20261128120000-9f8e7d6c"
+	b.currentCommit = "9f8e7d6c5b4a3210fedcba9876543210abcdef12"
+	b.stepsDone = 2
+	b.stepsLeft = 2
+	b.stepsLeftKnown = true
+	b.stepHistory = []server.TestInfo{
+		{TestID: "20261128120000-11111111", Commit: "111111111111", Subject: "commit 1", Status: "pass"},
+		{TestID: "20261128120000-22222222", Commit: "222222222222", Subject: "commit 2", Status: "fail"},
+		{TestID: "20261128120000-9f8e7d6c", Commit: "9f8e7d6c5b4a", Subject: "commit 3", Status: "running"},
+	}
+	b.stateMu.Unlock()
+
+	info := b.Info()
+	if info.CurrentTestID != "20261128120000-9f8e7d6c" {
+		t.Fatalf("CurrentTestID = %q", info.CurrentTestID)
+	}
+	if info.StepsDone != 2 {
+		t.Fatalf("StepsDone = %d, want 2", info.StepsDone)
+	}
+	if info.StepsLeft == nil || *info.StepsLeft != 2 {
+		t.Fatalf("StepsLeft = %v, want 2", info.StepsLeft)
+	}
+	if info.Percent == nil || *info.Percent != 40 {
+		t.Fatalf("Percent = %v, want 40", info.Percent)
+	}
+	if len(info.Tests) != 3 || info.Tests[2].Subject != "commit 3" {
+		t.Fatalf("unexpected Tests: %+v", info.Tests)
+	}
+
+	// Mutating returned Tests slice must not leak back into GitBisector.
+	info.Tests[0].Status = "mutated"
+	if got := b.Info().Tests[0].Status; got != "pass" {
+		t.Fatalf("Tests slice mutation leaked into GitBisector: %q", got)
+	}
+
+	// recordStepResult updates only the active building/running step.
+	b.recordStepResult(server.Error)
+	if got := b.Info().Tests[2].Status; got != "error" {
+		t.Fatalf("recordStepResult(Error) left status %q, want error", got)
+	}
+	// Calling recordStepResult again must not overwrite an already-resolved step.
+	b.recordStepResult(server.Pass)
+	if got := b.Info().Tests[2].Status; got != "error" {
+		t.Fatalf("second recordStepResult overwrote resolved status with %q", got)
+	}
+}

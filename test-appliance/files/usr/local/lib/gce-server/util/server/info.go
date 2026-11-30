@@ -71,10 +71,11 @@ func (s ShardInfo) String() string {
 	)
 }
 
-// TestInfo stores the info about one test for watcher.
+// TestInfo stores the info about one test for watcher or bisector.
 type TestInfo struct {
 	TestID     string `json:"test_id"`
 	Commit     string `json:"commit"`
+	Subject    string `json:"subject,omitempty"`
 	UpdateTime string `json:"update_time"`
 	Status     string `json:"status"`
 }
@@ -118,13 +119,19 @@ func (w WatcherInfo) String() string {
 
 // BisectorInfo exports bisector info.
 type BisectorInfo struct {
-	ID          string   `json:"id"`
-	Command     string   `json:"command"`
-	Repo        string   `json:"repo"`
-	BadCommit   string   `json:"bad_commit"`
-	GoodCommits []string `json:"good_commits"`
-	LastActive  string   `json:"last_active"`
-	Log         []string `json:"log"`
+	ID            string     `json:"id"`
+	Command       string     `json:"command"`
+	Repo          string     `json:"repo"`
+	BadCommit     string     `json:"bad_commit"`
+	GoodCommits   []string   `json:"good_commits"`
+	CurrentTestID string     `json:"current_test_id,omitempty"`
+	CurrentCommit string     `json:"current_commit,omitempty"`
+	StepsDone     int        `json:"steps_done"`
+	StepsLeft     *int       `json:"steps_left,omitempty"`
+	Percent       *int       `json:"percent,omitempty"`
+	Tests         []TestInfo `json:"tests,omitempty"`
+	LastActive    string     `json:"last_active"`
+	Log           []string   `json:"log"`
 }
 
 func (b BisectorInfo) String() string {

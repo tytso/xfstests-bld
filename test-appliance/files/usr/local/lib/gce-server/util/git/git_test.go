@@ -369,17 +369,26 @@ func TestRepositoryConcurrentCloneBisectIsolationAndFlock(t *testing.T) {
 		}()
 	}
 
-	done, err := bisectRepo.BisectStart(commits[3], []string{commits[0]}, io.Discard)
+	done, stepsLeft, err := bisectRepo.BisectStart(commits[3], []string{commits[0]}, io.Discard)
 	if err != nil {
 		t.Fatalf("BisectStart failed: %v", err)
+	}
+	if !done && stepsLeft < 0 {
+		t.Fatalf("expected non-negative stepsLeft from BisectStart, got %d", stepsLeft)
+	}
+	if subj, err := bisectRepo.GetCommitSubject(io.Discard); err != nil || !strings.HasPrefix(subj, "commit ") {
+		t.Fatalf("GetCommitSubject = (%q, %v), want commit subject", subj, err)
 	}
 	for steps := 0; !done; steps++ {
 		if steps > 10 {
 			t.Fatal("BisectStep did not converge within 10 steps")
 		}
-		done, err = bisectRepo.BisectStep(server.Fail, io.Discard)
+		done, stepsLeft, err = bisectRepo.BisectStep(server.Fail, io.Discard)
 		if err != nil {
 			t.Fatalf("BisectStep failed: %v", err)
+		}
+		if done && stepsLeft != 0 {
+			t.Fatalf("expected stepsLeft=0 when done, got %d", stepsLeft)
 		}
 	}
 	if err := bisectRepo.BisectReset(io.Discard); err != nil {
@@ -395,10 +404,10 @@ func TestRepositoryConcurrentCloneBisectIsolationAndFlock(t *testing.T) {
 		if _, err := bisectRepo.Valid(badRef, io.Discard); err == nil {
 			t.Fatalf("expected Valid(%q) to fail", badRef)
 		}
-		if _, err := bisectRepo.BisectStart(badRef, []string{commits[0]}, io.Discard); err == nil {
+		if _, _, err := bisectRepo.BisectStart(badRef, []string{commits[0]}, io.Discard); err == nil {
 			t.Fatalf("expected BisectStart(bad=%q) to fail", badRef)
 		}
-		if _, err := bisectRepo.BisectStart(commits[1], []string{badRef}, io.Discard); err == nil {
+		if _, _, err := bisectRepo.BisectStart(commits[1], []string{badRef}, io.Discard); err == nil {
 			t.Fatalf("expected BisectStart(good=%q) to fail", badRef)
 		}
 	}
@@ -452,5 +461,26 @@ func TestRepositoryConcurrentCloneBisectIsolationAndFlock(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for GetCommit after releasing exclusive lock")
+	}
+}
+
+func TestParseBisectStepsLeft(t *testing.T) {
+	cases := []struct {
+		output string
+		want   int
+		wantOK bool
+	}{
+		{"Bisecting: 7 revisions left to test after this (roughly 3 steps)\n[abc] msg\n", 3, true},
+		{"Bisecting: 1 revision left to test after this (roughly 1 step)\n[abc] msg\n", 1, true},
+		{"Bisecting: 0 revisions left to test after this (roughly 0 steps)\n[abc] msg\n", 0, true},
+		{"Bisecting: a merge base must be tested\n[abc] merge base\n", -1, false},
+		{"There are only 'skip'ped commits left to test.\n", -1, false},
+		{"", -1, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseBisectStepsLeft(tc.output)
+		if got != tc.want || ok != tc.wantOK {
+			t.Errorf("parseBisectStepsLeft(%q) = (%d, %v), want (%d, %v)", tc.output, got, ok, tc.want, tc.wantOK)
+		}
 	}
 }
