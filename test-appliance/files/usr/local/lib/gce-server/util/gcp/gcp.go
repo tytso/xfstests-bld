@@ -9,6 +9,7 @@ Files included in this package:
 package gcp
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -481,6 +482,15 @@ func (gce *Service) ReadObject(gsPath string, maxBytes int64) ([]byte, error) {
 		return data, nil
 	}
 	return io.ReadAll(r)
+}
+
+// ErrObjectNotExist is re-exported so callers outside util/gcp do not need
+// a direct dependency on cloud.google.com/go/storage.
+var ErrObjectNotExist = storage.ErrObjectNotExist
+
+// IsObjectNotExist reports whether err indicates a missing GCS object.
+func IsObjectNotExist(err error) bool {
+	return err != nil && errors.Is(err, storage.ErrObjectNotExist)
 }
 
 // NotFound returns true if err is 404 not found.
