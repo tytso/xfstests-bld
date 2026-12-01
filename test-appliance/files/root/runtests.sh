@@ -489,16 +489,24 @@ do
 	    tests_regexp="^($tests_regexp|shared|generic|perf|selftest)"
 	    ./check -n $FSTESTSET 2> /tmp/tests-to-run.stderr > /tmp/tests-to-run
 	    ret="$?"
-	    echo "Exit status $ret" >> /tmp/tests-to-run.stderr
 	    if test "$ret" -gt 0 ; then
+		check_reason=$(cat /tmp/tests-to-run /tmp/tests-to-run.stderr | \
+		    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' | \
+		    tail -n 1)
+		echo "Exit status $ret" >> /tmp/tests-to-run.stderr
 		echo "Failed to run ./check -n $FSTESTSET"
 		cat /tmp/tests-to-run /tmp/tests-to-run.stderr > /tmp/tests-to-run.debug
 		cp /tmp/tests-to-run.debug "$RESULT_BASE/tests-to-run.debug"
 		cat /tmp/tests-to-run.debug
 		clear_pool_devs
-		record_config_error "./check -n $FSTESTSET failed (exit status $ret)"
+		if test -n "$check_reason" ; then
+		    record_config_error "./check -n $FSTESTSET failed (exit status $ret): $check_reason"
+		else
+		    record_config_error "./check -n $FSTESTSET failed (exit status $ret)"
+		fi
 		continue
 	    fi
+	    echo "Exit status $ret" >> /tmp/tests-to-run.stderr
 	    sed -e '1,/^$/d' -e '/^$/d' < /tmp/tests-to-run | \
 		grep -E "$tests_regexp" | \
 		sort > "$RESULT_BASE/tests-to-run"

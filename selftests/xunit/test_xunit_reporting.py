@@ -322,7 +322,11 @@ class TestApplianceScriptsOffline(unittest.TestCase):
             'if test "$1" = "-n"; then\n'
             '    shift\n'
             '    if echo "$*" | grep -q "bogus"; then\n'
-            '        echo "Group \\"bogus\\" is empty or not defined?" >&2\n'
+            '        if test -n "$STUB_CHECK_FATAL_STDOUT"; then\n'
+            '            echo "Group \\"bogus\\" is empty or not defined?"\n'
+            '        else\n'
+            '            echo "Group \\"bogus\\" is empty or not defined?" >&2\n'
+            '        fi\n'
             '        exit 1\n'
             '    fi\n'
             '    echo "SECTION       -- default"\n'
@@ -425,17 +429,23 @@ class TestApplianceScriptsOffline(unittest.TestCase):
             self.assertIn("RC5=1 ERR5=Unknown configuration ext4/doesnotexist", out)
 
     def test_runtests_bogus_group_and_unknown_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            sb = self._build_sandbox(Path(tmp))
-            sb["env"]["FSTESTCFG"] = "ext4/4k"
-            sb["env"]["FSTESTSET"] = "-g bogus"
-            res = subprocess.run(["bash", str(RUNTESTS_SH)], env=sb["env"], capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual((sb["ret_dir"] / "exit_code").read_text().strip(), "1")
-            self.assertTrue((sb["results"] / "report.failed").exists())
-            rep = (sb["results"] / "report").read_text()
-            self.assertIn("ext4/4k: config did not run: ./check -n -g bogus failed (exit status 1)", rep)
-            self.assertTrue((sb["results"] / "ext4" / "results-4k" / "tests-to-run.debug").exists())
+        for stream_mode, extra_env in (("stderr", {}), ("stdout", {"STUB_CHECK_FATAL_STDOUT": "1"})):
+            with self.subTest(stream=stream_mode), tempfile.TemporaryDirectory() as tmp:
+                sb = self._build_sandbox(Path(tmp))
+                sb["env"]["FSTESTCFG"] = "ext4/4k"
+                sb["env"]["FSTESTSET"] = "-g bogus"
+                sb["env"].update(extra_env)
+                res = subprocess.run(["bash", str(RUNTESTS_SH)], env=sb["env"], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual((sb["ret_dir"] / "exit_code").read_text().strip(), "1")
+                self.assertTrue((sb["results"] / "report.failed").exists())
+                rep = (sb["results"] / "report").read_text()
+                self.assertIn(
+                    'ext4/4k: config did not run: ./check -n -g bogus failed (exit status 1): '
+                    'Group "bogus" is empty or not defined?',
+                    rep,
+                )
+                self.assertTrue((sb["results"] / "ext4" / "results-4k" / "tests-to-run.debug").exists())
 
     def test_runtests_device_mkfs_filestore_and_check_no_xml_errors(self):
         cases = [
