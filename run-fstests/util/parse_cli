@@ -12,6 +12,9 @@ fi
 ORIG_CMDLINE_B64=$(echo -n "$ORIG_CMDLINE" | sed -e "s/^ //" | base64 $nowrap)
 TESTRUNID=
 MAX_SHARDS=
+NO_GROUP_CHECK=
+GROUP_ARGS=()
+XGROUP_ARGS=()
 
 ourtmp=$(mktemp --tmpdir --directory xfstests-cli.XXXXXXXX)
 done_cleanup=false
@@ -69,6 +72,8 @@ print_help ()
     fi
     echo "	-x group	- Exclude group of tests from running"
     echo "	-X test		- Exclude test from running"
+    echo "	--no-group-check"
+    echo "			- Skip checking -g/-x group names against known groups"
     echo "	--kernel file	- Boot the specified kernel"
     if flavor_in gce ; then
 	echo "	--arch arch	- Specify the architecture to run on"
@@ -167,6 +172,231 @@ validate_test_name()
 		exit 1
 		;;
 	esac
+    fi
+}
+
+append_group_arg()
+{
+    local flag="$1"
+    local raw="$2"
+    local rest="$raw"
+    local item has_more
+
+    if test -z "$raw" ; then
+	echo 1>&2 "Invalid $flag argument '': group name must not be empty"
+	exit_code=1
+	exit 1
+    fi
+    while true ; do
+	if [[ "$rest" == *,* ]] ; then
+	    item="${rest%%,*}"
+	    rest="${rest#*,}"
+	    has_more=1
+	else
+	    item="$rest"
+	    has_more=0
+	fi
+	if test -z "$item" ; then
+	    echo 1>&2 "Invalid $flag argument '$raw': empty group name in list"
+	    exit_code=1
+	    exit 1
+	fi
+	if test "$flag" = "-g" ; then
+	    GROUP_ARGS+=("$item")
+	else
+	    XGROUP_ARGS+=("$item")
+	fi
+	FSTESTSET="$FSTESTSET,$flag,$item"
+	if test "$has_more" -eq 0 ; then
+	    break
+	fi
+    done
+}
+
+validate_group_syntax()
+{
+    local flag="$1"
+    local name="$2"
+    local LC_ALL=C
+    local re='^[A-Za-z0-9][A-Za-z0-9_.+-]*(/[A-Za-z0-9][A-Za-z0-9_.+-]*)?$'
+
+    case "$name" in
+	*$'\n'*|*$'\r'*)
+	    echo 1>&2 "Invalid $flag group name: must not contain newlines"
+	    exit_code=1
+	    exit 1
+	    ;;
+    esac
+    if [[ ! "$name" =~ $re ]] ; then
+	echo 1>&2 "Invalid $flag group name '$name': expected <group> or <dir>/<group> using [A-Za-z0-9_.+-]"
+	exit_code=1
+	exit 1
+    fi
+}
+
+validate_group_names()
+{
+    local item
+    local -a check_items=()
+    local -a local_tests_dirs=()
+    local shipped="$DIR/util/xfstests-groups"
+    local gen="$DIR/util/gen-group-index"
+    local have_index=0
+    local td items_str
+
+    if (( ${#GROUP_ARGS[@]} == 0 && ${#XGROUP_ARGS[@]} == 0 )) ; then
+	return 0
+    fi
+
+    for item in "${GROUP_ARGS[@]}" ; do
+	validate_group_syntax "-g" "$item"
+	check_items+=("-g:$item")
+    done
+    for item in "${XGROUP_ARGS[@]}" ; do
+	validate_group_syntax "-x" "$item"
+	check_items+=("-x:$item")
+    done
+
+    if test -n "$NO_GROUP_CHECK" -o -n "$DO_BLKTESTS" \
+	    -o -n "$RUN_ON_LTM" -o -n "$RUN_ON_KCS" ; then
+	return 0
+    fi
+
+    if test -f "$shipped" ; then
+	have_index=1
+    fi
+    if test -x "$gen" ; then
+	for td in \
+	    "$DIR/../test-appliance/files/root/xfstests/tests" \
+	    "$DIR/../fstests-bld/xfstests/tests" ; do
+	    if test -d "$td" ; then
+		local_tests_dirs+=("$td")
+		have_index=1
+	    fi
+	done
+    fi
+
+    if test "$have_index" -eq 0 ; then
+	return 0
+    fi
+
+    items_str="${check_items[*]}"
+
+    if ! {
+	if test -f "$shipped" ; then
+	    cat "$shipped"
+	fi
+	if (( ${#local_tests_dirs[@]} > 0 )) ; then
+	    "$gen" --no-header "${local_tests_dirs[@]}"
+	fi
+    } | LC_ALL=C awk -v items_str="$items_str" '
+    function lev(a, b,    la, lb, i, j, cost, prev, cur, d, tmp) {
+	la = length(a); lb = length(b)
+	if (la == 0) return lb
+	if (lb == 0) return la
+	d = la - lb; if (d < 0) d = -d
+	if (d > 2) return d
+	for (j = 0; j <= lb; j++) prev[j] = j
+	for (i = 1; i <= la; i++) {
+	    cur[0] = i
+	    for (j = 1; j <= lb; j++) {
+		cost = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+		d = prev[j] + 1
+		tmp = cur[j - 1] + 1
+		if (tmp < d) d = tmp
+		tmp = prev[j - 1] + cost
+		if (tmp < d) d = tmp
+		cur[j] = d
+	    }
+	    for (j = 0; j <= lb; j++) prev[j] = cur[j]
+	}
+	return prev[lb]
+    }
+    function suggest(target, scope_dir,    maxd, cand, d, n, i, j, td, tc, out, lim) {
+	maxd = (length(target) < 5) ? 1 : 2
+	n = 0
+	for (cand in known_group) {
+	    if (scope_dir != "" && !((cand SUBSEP scope_dir) in group_dir)) continue
+	    d = lev(target, cand)
+	    if (d > 0 && d <= maxd) {
+		n++
+		sdist[n] = d
+		sname[n] = (scope_dir != "" ? scope_dir "/" cand : cand)
+	    }
+	}
+	for (i = 2; i <= n; i++) {
+	    td = sdist[i]; tc = sname[i]
+	    j = i - 1
+	    while (j >= 1 && (sdist[j] > td || (sdist[j] == td && sname[j] > tc))) {
+		sdist[j + 1] = sdist[j]
+		sname[j + 1] = sname[j]
+		j--
+	    }
+	    sdist[j + 1] = td
+	    sname[j + 1] = tc
+	}
+	lim = (n < 3) ? n : 3
+	out = ""
+	for (i = 1; i <= lim; i++) {
+	    out = (out == "" ? sname[i] : out ", " sname[i])
+	}
+	return out
+    }
+    {
+	sub(/#.*/, "")
+	if (NF < 1) next
+	n_entries++
+	known_group[$1] = 1
+	for (i = 2; i <= NF; i++) {
+	    group_dir[$1, $i] = 1
+	    known_dir[$i] = 1
+	}
+    }
+    END {
+	if (n_entries == 0) exit 0
+	known_group["all"] = 1
+	n_items = split(items_str, items, " ")
+	failed = 0
+	for (k = 1; k <= n_items; k++) {
+	    if (items[k] == "") continue
+	    colon = index(items[k], ":")
+	    flag = substr(items[k], 1, colon - 1)
+	    name = substr(items[k], colon + 1)
+	    kind = (flag == "-x") ? "exclude group" : "group"
+	    slash = index(name, "/")
+	    if (slash > 0) {
+		dir = substr(name, 1, slash - 1)
+		grp = substr(name, slash + 1)
+		if ((grp SUBSEP dir) in group_dir) continue
+		if (!(dir in known_dir)) {
+		    printf "Invalid xfstests %s name: %s (unknown test directory '\''%s'\'')\n", kind, name, dir
+		} else {
+		    printf "Invalid xfstests %s name: %s (no test in tests/%s is in group '\''%s'\'')\n", kind, name, dir, grp
+		    sug = suggest(grp, dir)
+		    if (sug != "") {
+			printf "Did you mean: %s?\n", sug
+		    }
+		}
+		failed = 1
+	    } else {
+		if (name in known_group) continue
+		printf "Invalid xfstests %s name: %s\n", kind, name
+		sug = suggest(name, "")
+		if (sug != "") {
+		    printf "Did you mean: %s?\n", sug
+		}
+		failed = 1
+	    }
+	}
+	if (failed) {
+	    print "Known groups are listed in run-fstests/util/xfstests-groups."
+	    print "If your xfstests is newer than that list, use --no-group-check."
+	    exit 1
+	}
+    }
+    ' >&2 ; then
+	exit_code=1
+	exit 1
     fi
 }
 
@@ -727,6 +957,7 @@ no-action
 no-archive
 no-collapse
 no-email
+no-group-check
 no-insert
 no-junit-email
 no-log
@@ -821,10 +1052,10 @@ while (( $# >= 1 )); do
 	    EXPLICIT_RAM=yes
 	    ;;
 	-g) shift
-	    FSTESTSET="$FSTESTSET,-g,$1"
+	    append_group_arg -g "$1"
 	    ;;
 	-x) shift
-	    FSTESTSET="$FSTESTSET,-x,$1"
+	    append_group_arg -x "$1"
 	    ;;
 	-h|--help|help)
 	    print_help
@@ -1363,6 +1594,9 @@ while (( $# >= 1 )); do
 	    supported_flavors gce
 	    NO_PER_TEST_TIMEOUT=yes
 	    ;;
+	--no-group-check)
+	    NO_GROUP_CHECK=yes
+	    ;;
 	--stall-gate) shift
 	    supported_flavors gce
 	    validate_stall_gate "$1" "--stall-gate"
@@ -1510,6 +1744,8 @@ EOF
     esac
     shift
 done
+
+validate_group_names
 
 if test -n "$DO_SMOKE" ; then
     SOAK_DURATION=3m

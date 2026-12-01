@@ -17,7 +17,7 @@ _xfstests_bld_completions() {
 	--help --i386 --install-kconfig --install-kconfig-opts \
 	--kernel --kernel-arch --kbuild --kbuild-opts --kconfig-opts \
 	--machtype --mkfs-config --monitor-timeout --nfssrv --note \
-	--no-action --no-collapse --no-insert --no-zero \
+	--no-action --no-collapse --no-group-check --no-insert --no-zero \
 	--no-punch --primary_fstype --skip-kernel-arch-probe \
 	--soak-duration --update-files --update-xfstests \
 	--update-xfstests-tar"
@@ -139,8 +139,12 @@ _xfstests_bld_completions() {
                     return 0
                     ;;
                 -g|-x)
-                    local groups="auto quick smoke"
-                    COMPREPLY=( $(compgen -W "${groups}" -- ${cur}) )
+                    local groups_file="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/util/xfstests-groups"
+                    local groups="auto quick smoketest"
+                    if [[ -f "${groups_file}" ]]; then
+                        groups=$(awk '!/^#/ && NF {print $1}' "${groups_file}")
+                    fi
+                    COMPREPLY=( $(compgen -W "${groups}" -- "${cur}") )
                     return 0
                     ;;
                 --arch)

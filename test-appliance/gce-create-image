@@ -269,10 +269,12 @@ cp ../run-fstests/util/gce-launch-kcs	$kvm_xfs_dir/util/
 cp ../run-fstests/util/gce-launch-ltm	$kvm_xfs_dir/util/
 cp ../run-fstests/util/gce-ltm-funcs	$kvm_xfs_dir/util/
 cp ../run-fstests/util/gce-setup-cert	$kvm_xfs_dir/util/
+cp ../run-fstests/util/gen-group-index	$kvm_xfs_dir/util/
 cp ../run-fstests/util/get-config		$kvm_xfs_dir/util/
 cp ../run-fstests/util/kernel-magic		$kvm_xfs_dir/util/
 cp ../run-fstests/util/parse_cli		$kvm_xfs_dir/util/
 cp ../run-fstests/util/parse_opt_funcs	$kvm_xfs_dir/util/
+cp ../run-fstests/util/xfstests-groups	$kvm_xfs_dir/util/
 cp ../run-fstests/config.gce		$kvm_xfs_dir/
 cp ../run-fstests/gce-xfstests		$kvm_xfs_dir/
 cp ../run-fstests/get-results		$kvm_xfs_dir/
