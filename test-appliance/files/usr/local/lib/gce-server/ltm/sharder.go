@@ -296,6 +296,9 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 		sharder.log.WithField("MaxShards", sharder.maxShards).Info("Using max_shards cap")
 	}
 
+	if !parser.HasGroupIndex() {
+		log.Warn("No xfstests group.list files found; skipping server-side group name validation")
+	}
 	sharder.validArgs, sharder.configs, err = getConfigs(sharder.origCmd)
 	if err != nil {
 		log.WithError(err).Error("Failed to parse config from origCmd")

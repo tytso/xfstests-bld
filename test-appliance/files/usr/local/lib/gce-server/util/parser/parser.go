@@ -18,6 +18,17 @@ const primaryFS = "ext4"
 
 var xfsPath = "/root"
 
+// SetXfsPath overrides the root path used to locate fs configs and xfstests
+// group.list files, returning a function that restores the previous value.
+// Intended for tests.
+func SetXfsPath(path string) func() {
+	prev := xfsPath
+	xfsPath = path
+	return func() {
+		xfsPath = prev
+	}
+}
+
 var invalidBools = []string{
 	"ltm",
 	"--no-region-shard",
@@ -82,12 +93,23 @@ func Cmd(cmdLine string) ([]string, map[string][]string, error) {
 	if err := validateResourceArgs(validArgs); err != nil {
 		return []string{}, make(map[string][]string), err
 	}
-	return processConfigs(validArgs)
+	if err := validateGroupArgsSyntax(validArgs); err != nil {
+		return []string{}, make(map[string][]string), err
+	}
+	newArgs, configs, err := processConfigs(validArgs)
+	if err != nil {
+		return newArgs, configs, err
+	}
+	if err := validateGroupArgs(newArgs, configs); err != nil {
+		return []string{}, make(map[string][]string), err
+	}
+	return newArgs, configs, nil
 }
 
 // ValidateCmdLine validates that a decoded command line contains well-formed
-// "-c" configuration arguments and resource sizing flags ("-n", "-r",
-// "--machtype") without requiring /root/fs to exist on disk.
+// "-c" configuration arguments, resource sizing flags ("-n", "-r",
+// "--machtype"), and "-g"/"-x" group syntax without requiring /root/fs or
+// /root/xfstests to exist on disk.
 func ValidateCmdLine(cmdLine string) error {
 	if strings.ContainsAny(cmdLine, "\x00\r\n") {
 		return fmt.Errorf("cmdline must not contain NUL or newline characters")
@@ -96,6 +118,9 @@ func ValidateCmdLine(cmdLine string) error {
 	validArgs, _ := sanitizeCmd(args)
 	validArgs = expandAliases(validArgs)
 	if err := validateResourceArgs(validArgs); err != nil {
+		return err
+	}
+	if err := validateGroupArgsSyntax(validArgs); err != nil {
 		return err
 	}
 	_, configArgs, err := extractConfigArgs(validArgs)

@@ -190,6 +190,10 @@ func TestParseTaskRequestCmdLineValidation(t *testing.T) {
 		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -n 0 smoke")),
 		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -r -8g smoke")),
 		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k --machtype ../evil smoke")),
+		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -g")),
+		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -g -bad")),
+		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -g a=b")),
+		base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k -g quick -x bad;group")),
 		base64.StdEncoding.EncodeToString([]byte("ltm\x00smoke")),
 		base64.StdEncoding.EncodeToString([]byte("ltm smoke\n--evil")),
 	}
