@@ -322,8 +322,15 @@ class TestApplianceScriptsOffline(unittest.TestCase):
             'if test "$1" = "-n"; then\n'
             '    shift\n'
             '    if echo "$*" | grep -q "bogus"; then\n'
+            '        if test -n "$STUB_CHECK_FATAL_HEADERS"; then\n'
+            '            echo "SECTION       -- default"\n'
+            '            echo "FSTYP         -- ext4"\n'
+            '        fi\n'
             '        if test -n "$STUB_CHECK_FATAL_STDOUT"; then\n'
             '            echo "Group \\"bogus\\" is empty or not defined?"\n'
+            '            if test -n "$STUB_CHECK_STDERR_NOISE"; then\n'
+            '                echo "$STUB_CHECK_STDERR_NOISE" >&2\n'
+            '            fi\n'
             '        else\n'
             '            echo "Group \\"bogus\\" is empty or not defined?" >&2\n'
             '        fi\n'
@@ -429,7 +436,19 @@ class TestApplianceScriptsOffline(unittest.TestCase):
             self.assertIn("RC5=1 ERR5=Unknown configuration ext4/doesnotexist", out)
 
     def test_runtests_bogus_group_and_unknown_config(self):
-        for stream_mode, extra_env in (("stderr", {}), ("stdout", {"STUB_CHECK_FATAL_STDOUT": "1"})):
+        cases = (
+            ("stderr", {}),
+            ("stdout", {"STUB_CHECK_FATAL_STDOUT": "1"}),
+            (
+                "stdout_with_stderr_noise",
+                {
+                    "STUB_CHECK_FATAL_STDOUT": "1",
+                    "STUB_CHECK_STDERR_NOISE": "tput: No value for $TERM and no -T specified",
+                },
+            ),
+            ("headers_with_stderr", {"STUB_CHECK_FATAL_HEADERS": "1"}),
+        )
+        for stream_mode, extra_env in cases:
             with self.subTest(stream=stream_mode), tempfile.TemporaryDirectory() as tmp:
                 sb = self._build_sandbox(Path(tmp))
                 sb["env"]["FSTESTCFG"] = "ext4/4k"

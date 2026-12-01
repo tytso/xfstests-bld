@@ -490,9 +490,14 @@ do
 	    ./check -n $FSTESTSET 2> /tmp/tests-to-run.stderr > /tmp/tests-to-run
 	    ret="$?"
 	    if test "$ret" -gt 0 ; then
-		check_reason=$(cat /tmp/tests-to-run /tmp/tests-to-run.stderr | \
-		    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' | \
-		    tail -n 1)
+		check_reason=$(sed -E -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+		    -e '/^$/d' \
+		    -e '/^(SECTION|RECREATING|FSTYP|PLATFORM|MKFS_OPTIONS|MOUNT_OPTIONS)[[:space:]]+--/d' \
+		    /tmp/tests-to-run | tail -n 1)
+		if test -z "$check_reason" ; then
+		    check_reason=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+			-e '/^$/d' /tmp/tests-to-run.stderr | tail -n 1)
+		fi
 		echo "Exit status $ret" >> /tmp/tests-to-run.stderr
 		echo "Failed to run ./check -n $FSTESTSET"
 		cat /tmp/tests-to-run /tmp/tests-to-run.stderr > /tmp/tests-to-run.debug

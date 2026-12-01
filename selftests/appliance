@@ -91,7 +91,8 @@ build_appliance ()
     BOGUS_LOGFILE="$DIR/run-fstests/logs/log.bogus.$DATECODE"
     $NO_ACTION rm -f "$BOGUS_LOGFILE"
     if test -z "$NO_ACTION" ; then
-	if kvm-xfstests --arch $ARCH -c ext4/4k -g bogus_nonexistent_group \
+	if kvm-xfstests --arch $ARCH -c ext4/4k --no-group-check \
+	       -g bogus_nonexistent_group \
 	       --kernel $KERNEL --testrunid bogus.$DATECODE ; then
 	    echo "kvm-xfstests bogus group unexpectedly exited 0.  See $BOGUS_LOGFILE for more details"
 	    exit 1
@@ -100,13 +101,14 @@ build_appliance ()
 	    echo "Failed to find logfile $BOGUS_LOGFILE"
 	    exit 1
 	fi
-	if ! grep -q "CONFIG ERROR (ext4/4k): ./check -n" "$BOGUS_LOGFILE" ; then
-	    echo "kvm-xfstests bogus group did not report config error.  See $BOGUS_LOGFILE for more details"
+	if ! grep -q 'CONFIG ERROR (ext4/4k): ./check -n .*Group "bogus_nonexistent_group" is empty or not defined?' "$BOGUS_LOGFILE" ; then
+	    echo "kvm-xfstests bogus group did not report config error with reason.  See $BOGUS_LOGFILE for more details"
 	    exit 1
 	fi
 	rm -f "$BOGUS_LOGFILE"
     else
-	$NO_ACTION kvm-xfstests --arch $ARCH -c ext4/4k -g bogus_nonexistent_group \
+	$NO_ACTION kvm-xfstests --arch $ARCH -c ext4/4k --no-group-check \
+		   -g bogus_nonexistent_group \
 		   --kernel $KERNEL --testrunid bogus.$DATECODE
     fi
 }
