@@ -50,6 +50,19 @@ _xfstests_bld_completions() {
     local cmd="${COMP_WORDS[0]}"
     cmd="${cmd##*/}" # Strip path
 
+    local flavor=""
+    case "${cmd}" in
+        *gce-xfstests*)
+            flavor=gce
+            ;;
+        *kvm-xfstests*|*qemu-xfstests*)
+            flavor=kvm
+            ;;
+        *android-xfstests*)
+            flavor=android
+            ;;
+    esac
+
     case "${cmd}" in
         get-results)
             COMPREPLY=( $(compgen -W "--summary -s --failures -F" -- ${cur}) )
@@ -68,91 +81,133 @@ _xfstests_bld_completions() {
             fi
             ;;
         *)
-            # Specific completions for gce-xfstests sub-commands
-            if [[ ${cmd} == "gce-xfstests" ]]; then
-                # Options for sub-commands which only complete when the
-                # current word starts with '-', so that option arguments
-                # (e.g., --arch) still get completed below.
-                local subcmd_opts=""
+            # A sub-command is only recognized as the first argument,
+            # although gce-xfstests allows --no-action to precede it.
+            local subcmds="" subcmd_aliases="" subcmd="" subcmd_idx=1
+            local subcmd_opts=""
 
-                case "${COMP_WORDS[1]}" in
-                    ls|ls-instances)
-                        COMPREPLY=( $(compgen -W "--gce" -- ${cur}) )
-                        return 0
-                        ;;
-                    rm|rm-instances|abort|abort-instances)
-                        COMPREPLY=( $(compgen -W "--wait" -- ${cur}) )
-                        return 0
-                        ;;
-                    rm-disks|rm-disk)
-                        COMPREPLY=( $(compgen -W "--zone" -- ${cur}) )
-                        return 0
-                        ;;
-                    ls-images)
-                        COMPREPLY=( $(compgen -W "--project --image-project" -- ${cur}) )
-                        return 0
-                        ;;
-                    rm-images)
-                        COMPREPLY=( $(compgen -W "--project" -- ${cur}) )
-                        return 0
-                        ;;
-                    ls-results|ls-gcs)
-                        COMPREPLY=( $(compgen -W "--all -a --bucket-subdir" -- ${cur}) )
-                        return 0
-                        ;;
-                    rm-results|rm-gcs)
-                        COMPREPLY=( $(compgen -W "--bucket-subdir" -- ${cur}) )
-                        return 0
-                        ;;
-                    get-results)
-                        local get_res_opts="--bucket-subdir --checksum -c --syslog --unpack --unpack-dir --summary -s --failures -F --no-cache"
-                        COMPREPLY=( $(compgen -W "${get_res_opts}" -- ${cur}) )
-                        return 0
-                        ;;
-                    ssh)
-                        COMPREPLY=( $(compgen -W "--user -u --" -- ${cur}) )
-                        return 0
-                        ;;
-                    serial)
-                        COMPREPLY=( $(compgen -W "--port" -- ${cur}) )
-                        return 0
-                        ;;
-                    upload-kernel)
-                        local upload_opts="--no-action --arch --arm64 --i386 --kernel --gs-bucket"
-                        COMPREPLY=( $(compgen -W "${upload_opts}" -- ${cur}) )
-                        return 0
-                        ;;
-                    ltm-info)
-                        COMPREPLY=( $(compgen -W "-l --long --raw -h --help" -- ${cur}) )
-                        return 0
-                        ;;
-                    setup)
+            case "${flavor}" in
+                gce)
+                    subcmds="${gce_commands}"
+                    # Short forms which are recognized but not offered
+                    subcmd_aliases="ls rm abort start stop"
+                    if [[ ${COMP_WORDS[1]} == "--no-action" ]] ; then
+                        subcmd_idx=2
+                    fi
+                    ;;
+                kvm|android)
+                    subcmds="${kvm_commands}"
+                    ;;
+            esac
+
+            if (( COMP_CWORD > subcmd_idx )) &&
+               [[ -n ${COMP_WORDS[subcmd_idx]} ]] &&
+               [[ " ${subcmds} ${subcmd_aliases} " == *" ${COMP_WORDS[subcmd_idx]} "* ]] ; then
+                subcmd="${COMP_WORDS[subcmd_idx]}"
+            fi
+
+            case "${subcmd}" in
+                ltm|kcs|ltm-batch-cmd)
+                    # These are followed by the arguments for a test
+                    # run, which are completed below.
+                    subcmd=""
+                    ;;
+                install-kconfig)
+                    subcmd_opts="${install_opts}"
+                    ;;
+                kbuild)
+                    subcmd_opts="${kbuild_opts}"
+                    ;;
+                setup)
+                    if [[ ${flavor} == gce ]] ; then
                         subcmd_opts="--regenerate-ssl-cert"
+                    fi
+                    ;;
+                ls|ls-instances)
+                    subcmd_opts="--gce"
+                    ;;
+                rm|rm-instances|abort|abort-instances)
+                    subcmd_opts="--wait"
+                    ;;
+                rm-disks|rm-disk)
+                    subcmd_opts="--zone"
+                    ;;
+                ls-images)
+                    subcmd_opts="--project --image-project"
+                    ;;
+                rm-images)
+                    subcmd_opts="--project"
+                    ;;
+                ls-results|ls-gcs)
+                    subcmd_opts="--all -a --bucket-subdir"
+                    ;;
+                rm-results|rm-gcs)
+                    subcmd_opts="--bucket-subdir"
+                    ;;
+                get-results)
+                    subcmd_opts="--bucket-subdir --checksum -c --syslog --unpack --unpack-dir --summary -s --failures -F --no-cache"
+                    ;;
+                ssh)
+                    subcmd_opts="--user -u --"
+                    ;;
+                serial)
+                    subcmd_opts="--port"
+                    ;;
+                upload-kernel)
+                    subcmd_opts="--no-action --arch --arm64 --i386 --kernel --gs-bucket"
+                    ;;
+                ltm-info)
+                    subcmd_opts="-l --long --raw -h --help"
+                    ;;
+                launch-ltm)
+                    subcmd_opts="-I --arch --image-family --image-project --oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa --skip-rc"
+                    ;;
+                launch-kcs)
+                    subcmd_opts="-I --arch --image-family --image-project --oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa"
+                    ;;
+                create-image)
+                    subcmd_opts="-I --add-package --arch --datecode --distro --phoronix"
+                    ;;
+                export-image)
+                    subcmd_opts="-D -F -I -o --debug --no-action --project --skip-uuid"
+                    ;;
+                import-image)
+                    subcmd_opts="-d -p -s --git-versions --no-action"
+                    ;;
+                copy-image)
+                    subcmd_opts="--account --arch --dest-family --dest-image --dest_project --no-action --src-family --src-image --src_project"
+                    ;;
+            esac
+
+            # All of the other sub-commands take their own arguments, so
+            # do not fall through to the completions for a test run.
+            if [[ -n ${subcmd} ]] ; then
+                case "${prev}" in
+                    --arch)
+                        COMPREPLY=( $(compgen -W "i386 amd64 arm64" -- "${cur}") )
+                        return 0
                         ;;
-                    launch-ltm)
-                        subcmd_opts="-I --arch --image-family --image-project --oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa --skip-rc"
+                    --kernel|--git-versions)
+                        COMPREPLY=( $(compgen -f -- "${cur}") )
+                        return 0
                         ;;
-                    launch-kcs)
-                        subcmd_opts="-I --arch --image-family --image-project --oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa"
-                        ;;
-                    create-image)
-                        subcmd_opts="-I --add-package --arch --datecode --distro --phoronix"
-                        ;;
-                    export-image)
-                        subcmd_opts="-D -F -I -o --debug --no-action --project --skip-uuid"
-                        ;;
-                    import-image)
-                        subcmd_opts="-d -p -s --git-versions --no-action"
-                        ;;
-                    copy-image)
-                        subcmd_opts="--account --arch --dest-family --dest-image --dest_project --no-action --src-family --src-image --src_project"
+                    --unpack-dir)
+                        COMPREPLY=( $(compgen -d -- "${cur}") )
+                        return 0
                         ;;
                 esac
 
-                if [[ -n ${subcmd_opts} && ${cur} == -* ]] ; then
-                    COMPREPLY=( $(compgen -W "${subcmd_opts}" -- ${cur}) )
-                    return 0
+                if [[ ${cur} != -* ]] ; then
+                    case "${subcmd}" in
+                        scp|ltm-batch|get-kernel-arch|get-kernel-version|get-kernel-info|describe-kernel)
+                            COMPREPLY=( $(compgen -f -- "${cur}") )
+                            return 0
+                            ;;
+                    esac
                 fi
+
+                COMPREPLY=( $(compgen -W "${subcmd_opts}" -- "${cur}") )
+                return 0
             fi
 
             case "${prev}" in
@@ -219,12 +274,9 @@ _xfstests_bld_completions() {
             local test_prefixes="btrfs/ ceph/ cifs/ ext4/ f2fs/ generic/ nfs/ ocfs2/ overlay/ perf/ shared/ udf/ xfs/ selftest/"
             local blktest_prefixes="block/ loop/ meta/ nbd/ nvme/ nvmeof-mp/ scsi/ srp/"
 
-            if [[ ${cmd} == *"gce-xfstests"* ]] ; then
-                all_commands="${all_commands} ${gce_commands}"
-            elif [[ ${cmd} == *"kvm-xfstests"* || ${cmd} == *"qemu-xfstests"* ]] ; then
-                all_commands="${all_commands} ${kvm_commands}"
-            elif [[ ${cmd} == *"android-xfstests"* ]] ; then
-                all_commands="${all_commands} ${kvm_commands}"
+            # Sub-commands are only valid as the first argument
+            if (( COMP_CWORD == subcmd_idx )) ; then
+                all_commands="${all_commands} ${subcmds}"
             fi
 
             COMPREPLY=( $(compgen -W "${all_commands} ${test_prefixes} ${blktest_prefixes}" -- ${cur}) )
