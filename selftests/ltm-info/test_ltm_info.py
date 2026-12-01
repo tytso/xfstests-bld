@@ -731,6 +731,186 @@ def adversarial_80_column_constraint():
 
 
 @test
+def long_mode_monitor_timeout_and_last_anomaly():
+    # 1. Both fields present, each alone, neither, and non-running states.
+    data = {
+        "sharders": [
+            {
+                "id": "20261201090000",
+                "command": "-c ext4/4k,ext4/1k,ext4/encrypt,ext4/nojournal,ext4/inline -g auto",
+                "kernel_version": "6.13.0-rc3",
+                "num_shards": 5,
+                "percent": 40,
+                "shards": [
+                    {
+                        "id": "aa",
+                        "cfg": "ext4/4k",
+                        "vm_status": "02:31 ext4/4k 62% generic/475",
+                        "state": "running",
+                        "percent": 62,
+                        "since_update": "42s",
+                        "monitor_timeout": "22m0s (exact)",
+                    },
+                    {
+                        "id": "ab",
+                        "cfg": "ext4/1k",
+                        "vm_status": "02:30 ext4/1k 80% generic/388",
+                        "state": "running",
+                        "percent": 80,
+                        "since_update": "1m15s",
+                        "monitor_timeout": "1h0m0s (monitor-timeout)",
+                        "last_anomaly": "hung_task on ext4/1k generic/388",
+                    },
+                    {
+                        "id": "ac",
+                        "cfg": "ext4/encrypt",
+                        "vm_status": "launching",
+                        "state": "launching",
+                        "percent": 0,
+                        "since_update": "3m05s",
+                        "monitor_timeout": "1h0m0s (monitor-timeout)",
+                    },
+                    {
+                        "id": "ad",
+                        "cfg": "ext4/nojournal",
+                        "vm_status": "02:32 ext4/nojournal 10% generic/001",
+                        "state": "running",
+                        "percent": 10,
+                        "since_update": "5s",
+                        "last_anomaly": "soft_lockup on ext4/nojournal generic/001",
+                    },
+                    {
+                        "id": "ae",
+                        "cfg": "ext4/inline",
+                        "vm_status": "done",
+                        "state": "done",
+                        "percent": 100,
+                        "since_update": "12s",
+                        "monitor_timeout": "15m0s",
+                    },
+                ],
+            }
+        ],
+        "watchers": [],
+        "bisectors": [],
+    }
+    rc, out, err = run_formatter(data, ["-l"])
+    check(rc == 0 and err == "", (rc, out, err))
+    assert_max_80_cols(out, "timeout_and_anomaly")
+    lines = out.splitlines()
+
+    aa_line = next(l for l in lines if l.startswith("  aa  "))
+    ab_idx = next(i for i, l in enumerate(lines) if l.startswith("  ab  "))
+    ac_line = next(l for l in lines if l.startswith("  ac  "))
+    ad_idx = next(i for i, l in enumerate(lines) if l.startswith("  ad  "))
+    ae_line = next(l for l in lines if l.startswith("  ae  "))
+
+    check(aa_line.endswith("42s/22m0s") and "(exact)" not in aa_line, aa_line)
+    check(lines[ab_idx].endswith("1m15s/1h0m0s") and "(monitor-timeout)" not in lines[ab_idx], lines[ab_idx])
+    check(lines[ab_idx + 1] == "      last anomaly: hung_task on ext4/1k generic/388", repr(lines[ab_idx + 1]))
+    # Launching shard must omit monitor_timeout.
+    check(ac_line.endswith("  3m05s") and "/" not in ac_line.rsplit(None, 1)[-1], ac_line)
+    # Anomaly alone without monitor_timeout.
+    check(lines[ad_idx].endswith("  5s") and "/" not in lines[ad_idx].rsplit(None, 1)[-1], lines[ad_idx])
+    check(lines[ad_idx + 1] == "      last anomaly: soft_lockup on ext4/nojournal generic/001", repr(lines[ad_idx + 1]))
+    # Done shard must omit monitor_timeout.
+    check(ae_line.endswith("  12s") and "/" not in ae_line.rsplit(None, 1)[-1], ae_line)
+
+    # Bare timeout without parenthetical source works on a running shard.
+    bare = {
+        "sharders": [
+            {
+                "id": "bare-timeout",
+                "command": "-c ext4/4k smoke",
+                "kernel_version": "6.13.0",
+                "percent": 10,
+                "shards": [
+                    {
+                        "id": "aa",
+                        "cfg": "ext4/4k",
+                        "vm_status": "02:31 ext4/4k 10% generic/001",
+                        "state": "running",
+                        "since_update": "8s",
+                        "monitor_timeout": "15m0s",
+                    }
+                ],
+            }
+        ],
+        "watchers": [],
+        "bisectors": [],
+    }
+    rc, out, err = run_formatter(bare, ["-l"])
+    check(rc == 0 and err == "" and "8s/15m0s" in out, (rc, out, err))
+
+
+@test
+def watcher_and_bisector_shards_show_timeout_and_anomaly():
+    data = sample_full_status()
+    # Add timeout and anomaly to the watcher child shard and bisector child shard.
+    data["sharders"][1]["shards"][0]["monitor_timeout"] = "18m0s (same-fs-fallback)"
+    data["sharders"][1]["shards"][0]["last_anomaly"] = "rcu_stall on ext4/4k generic/013"
+    data["sharders"][1]["shards"][1]["monitor_timeout"] = "1h0m0s (monitor-timeout)"
+    data["sharders"][2]["shards"][0]["monitor_timeout"] = "25m0s (exact)"
+    data["sharders"][2]["shards"][0]["last_anomaly"] = "panic on ext4/4k generic/475"
+
+    for args in (["-l"], ["-l", "ext4-dev"], ["-l", "20261128120000"]):
+        rc, out, err = run_formatter(data, args)
+        check(rc == 0 and err == "", (args, rc, out, err))
+        assert_max_80_cols(out, "nested %r" % (args,))
+        if args != ["-l", "20261128120000"]:
+            check("18s/18m0s" in out, out)
+            check("        last anomaly: rcu_stall on ext4/4k generic/013" in out, out)
+            # Launching shard under watcher omits timeout.
+            w_launch = next(l for l in out.splitlines() if l.startswith("    ab  "))
+            check(w_launch.endswith("  2m01s") and "/" not in w_launch.rsplit(None, 1)[-1], w_launch)
+        if args != ["-l", "ext4-dev"]:
+            check("42s/25m0s" in out, out)
+            check("        last anomaly: panic on ext4/4k generic/475" in out, out)
+
+
+@test
+def timeout_and_anomaly_80_cols_and_control_char_flattening():
+    data = {
+        "sharders": [
+            {
+                "id": "ctrl-and-long",
+                "command": "-c ext4/data_journal -g auto",
+                "kernel_version": "6.14.0",
+                "percent": 50,
+                "shards": [
+                    {
+                        "id": "shard001",
+                        "cfg": "ext4/data_journal,ext4/bigalloc_4k",
+                        "vm_status": "14:22 ext4/data_journal 75% generic/475 with very long extra status message",
+                        "state": "running",
+                        "since_update": "12h34m56s",
+                        "monitor_timeout": "24h0m0s (monitor-timeout)",
+                        "last_anomaly": "hung_task\x1b[31m on\r\next4/data_journal\tgeneric/475\x07\x9b0m " + "x" * 90,
+                    }
+                ],
+            }
+        ],
+        "watchers": [],
+        "bisectors": [],
+    }
+    rc, out, err = run_formatter(data, ["-l"])
+    check(rc == 0 and err == "", (rc, out, err))
+    assert_max_80_cols(out, "long_timeout_and_anomaly")
+    check("\x1b" not in out and "\x07" not in out and "\x9b" not in out and "\r" not in out, repr(out))
+    anom_lines = [l for l in out.splitlines() if "last anomaly:" in l]
+    check(len(anom_lines) == 1, anom_lines)
+    check(
+        anom_lines[0].startswith(
+            "            last anomaly: hung_task[31m on ext4/data_journal generic/4750m "
+        ),
+        repr(anom_lines[0]),
+    )
+    check(anom_lines[0].endswith("..."), repr(anom_lines[0]))
+    shard_line = next(l for l in out.splitlines() if l.startswith("  shard001"))
+    check("12h34m56s/24h0m0s" in shard_line, repr(shard_line))
+
+
+@test
 def error_handling():
     data = sample_full_status()
     rc, out, err = run_formatter(data, ["-l", "nonexistent"])

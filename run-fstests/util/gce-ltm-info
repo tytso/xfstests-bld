@@ -17,9 +17,10 @@ SUMMARY_ID_HARD_MAX = 56
 PCT_WIDTH = 4
 SHARD_CFG_MAX = 18
 SHARD_ID_MAX = 8
-SHARD_UPD_MAX = 16
+SHARD_UPD_MAX = 20
 
 BISECT_LOG_RE = re.compile(r"^# (bad|good|skip): \[([0-9a-fA-F]+)\]\s*(.*)$")
+CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def truncate(text, width):
@@ -33,7 +34,19 @@ def truncate(text, width):
 
 
 def clean_single_line(text):
-    return " ".join((text or "").split())
+    cleaned = CTRL_CHAR_RE.sub("", str(text or ""))
+    return " ".join(cleaned.split())
+
+
+def format_shard_timeout(raw):
+    text = clean_single_line(raw)
+    if not text:
+        return ""
+    # Drop trailing "(source)" label added by LTM ShardWorker.Info().
+    idx = text.find(" (")
+    if idx != -1 and text.endswith(")"):
+        return text[:idx].strip()
+    return text.split(" ", 1)[0]
 
 
 def normalize_kver(kver):
@@ -212,8 +225,14 @@ def format_shards(shards, indent):
         sid = truncate(clean_single_line(s.get("id") or ""), SHARD_ID_MAX)
         cfg = truncate(clean_single_line(s.get("cfg") or ""), SHARD_CFG_MAX)
         status = clean_single_line(s.get("vm_status") or "")
-        upd = truncate(clean_single_line(s.get("since_update") or ""), SHARD_UPD_MAX)
-        rows.append((sid, cfg, status, upd))
+        upd = clean_single_line(s.get("since_update") or "")
+        state = clean_single_line(s.get("state") or "")
+        timeout = format_shard_timeout(s.get("monitor_timeout"))
+        if state == "running" and upd and timeout:
+            upd = "%s/%s" % (upd, timeout)
+        upd = truncate(upd, SHARD_UPD_MAX)
+        anomaly = clean_single_line(s.get("last_anomaly") or "")
+        rows.append((sid, cfg, status, upd, anomaly))
 
     id_w = max(len(r[0]) for r in rows)
     cfg_w = max(len(r[1]) for r in rows)
@@ -221,14 +240,17 @@ def format_shards(shards, indent):
     fixed = len(indent) + id_w + 2 + cfg_w + 2 + 2 + upd_w
     max_status = max(1, MAX_COLS - fixed)
     status_w = min(max(len(r[2]) for r in rows), max_status)
+    anomaly_prefix = indent + " " * (id_w + 2) + "last anomaly: "
 
     lines = []
-    for sid, cfg, status, upd in rows:
+    for sid, cfg, status, upd, anomaly in rows:
         disp_status = truncate(status, max_status)
         lines.append(
             "%s%-*s  %-*s  %-*s  %*s"
             % (indent, id_w, sid, cfg_w, cfg, status_w, disp_status, upd_w, upd)
         )
+        if anomaly:
+            lines.append(truncate(anomaly_prefix + anomaly, MAX_COLS))
     return lines
 
 
