@@ -1,7 +1,8 @@
 # Bash completion for xfstests-bld scripts
 
 _xfstests_bld_completions() {
-    local cur prev opts commands gce_commands kvm_commands kbuild_opts install_opts
+    local cur prev commands gce_commands kvm_commands kbuild_opts install_opts
+    local short_opts long_opts android_long_opts kvm_long_opts gce_long_opts
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
