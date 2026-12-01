@@ -89,8 +89,10 @@ class TestGceLoggerConsoleEvents(unittest.TestCase):
                 t, flavor="kasan+lockdep"
             )
 
-            # Pre-config status event (cfg=-)
+            # Pre-config status event (cfg=-) must not create last-test-start.
             subprocess.run([str(GCE_LOGGER), "disk", "setup"], env=env, check=True)
+            start_file = result_base / "last-test-start"
+            self.assertFalse(start_file.exists())
 
             # Configure ext4/4k with 4 tests, repeat 1/1
             (run_dir / "fstest-config").write_text("ext4/4k\n", encoding="utf-8")
@@ -100,20 +102,32 @@ class TestGceLoggerConsoleEvents(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # First test: synchronous metadata update + console event
+            # First test: synchronous metadata update + console event + last-test-start
             subprocess.run(
                 [str(GCE_LOGGER), "run xfstest generic/001"], env=env, check=True
             )
+            first_start = start_file.read_text(encoding="utf-8").strip()
+            self.assertFalse((result_base / ".last-test-start.tmp").exists())
+
             # Second and third tests within same minute: metadata throttled,
-            # but console MUST receive every single event!
+            # but console MUST receive every single event and last-test-start updates.
             subprocess.run(
                 [str(GCE_LOGGER), "run xfstest generic/002"], env=env, check=True
             )
             subprocess.run(
                 [str(GCE_LOGGER), "run xfstest generic/003"], env=env, check=True
             )
+            third_start = start_file.read_text(encoding="utf-8").strip()
             subprocess.run(
                 [str(GCE_LOGGER), "post-test cleanup"], env=env, check=True
+            )
+            # Non-test status call must leave last-test-start untouched.
+            self.assertEqual(start_file.read_text(encoding="utf-8").strip(), third_start)
+            self.assertFalse((result_base / ".last-test-start.tmp").exists())
+            # completed must remain bare test names (one per line).
+            self.assertEqual(
+                (result_base / "completed").read_text(encoding="utf-8").splitlines(),
+                ["generic/001", "generic/002", "generic/003"],
             )
             # Allow any background metadata subshell to finish.
             time.sleep(0.1)
@@ -142,12 +156,59 @@ class TestGceLoggerConsoleEvents(unittest.TestCase):
                 r"^GCE-XFSTESTS-EVENT: v1 kind=status ts=[0-9]+ cfg=ext4/4k flavor=kasan\+lockdep \| [0-9]{2}:[0-9]{2} ext4/4k post-test cleanup$",
             )
 
+            # last-test-start timestamps must match the exact ts= emitted on the console.
+            m1 = re.search(r"\bts=([0-9]+)\b", lines[1])
+            m3 = re.search(r"\bts=([0-9]+)\b", lines[3])
+            self.assertIsNotNone(m1)
+            self.assertIsNotNone(m3)
+            self.assertEqual(first_start, f"generic/001 {m1.group(1)}")
+            self.assertEqual(third_start, f"generic/003 {m3.group(1)}")
+
             # Metadata was updated on disk setup and first test (synchronous),
             # then rate-limited for generic/002, generic/003, post-test cleanup.
             meta_lines = meta_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(meta_lines), 2, f"unexpected metadata lines: {meta_lines}")
             self.assertIn("disk setup", meta_lines[0])
             self.assertIn("generic/001", meta_lines[1])
+
+    def test_last_test_start_updates_on_fail_loop_and_handles_missing_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            env, run_dir, _, result_base, console, _, _ = self._setup_env(t, flavor="")
+            (run_dir / "fstest-config").write_text("ext4/4k\n", encoding="utf-8")
+            (result_base / "rpt_status").write_text("1/1\n", encoding="utf-8")
+            (result_base / "tests-to-run").write_text(
+                "generic/001\ngeneric/002\n", encoding="utf-8"
+            )
+
+            # Simulate -L fail-loop running generic/002 twice.
+            subprocess.run(
+                [str(GCE_LOGGER), "run xfstest generic/002"], env=env, check=True
+            )
+            subprocess.run(
+                [str(GCE_LOGGER), "run xfstest generic/002"], env=env, check=True
+            )
+            lines = console.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            # Deduplicated completed count must stay at 50%, not 100%.
+            self.assertIn("progress=50%", lines[1])
+            m2 = re.search(r"\bts=([0-9]+)\b", lines[1])
+            self.assertIsNotNone(m2)
+            self.assertEqual(
+                (result_base / "last-test-start").read_text(encoding="utf-8").strip(),
+                f"generic/002 {m2.group(1)}",
+            )
+
+            # Non-existent RESULT_BASE must not crash last-test-start write.
+            bad_env = env.copy()
+            bad_env["RESULT_BASE"] = str(t / "missing-result-base")
+            res = subprocess.run(
+                [str(GCE_LOGGER), "status only"],
+                env=bad_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_sanitizes_newlines_and_tolerates_unwritable_console(self):
         with tempfile.TemporaryDirectory() as tmp:

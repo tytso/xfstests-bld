@@ -37,17 +37,18 @@ function check_debug_results ()
 	local skip=0
 	local error=0
 	local total=0
+	local extra_args=()
 	case "$name" in
 	    selftest/001) total=$COUNT ;;
 	    selftest/002) total=$FAIL_COUNT; fail=$FAIL_COUNT ;;
 	    selftest/003) total=$FAIL_COUNT; fail=$FAIL_COUNT ;;
 	    selftest/004) total=$COUNT;      skip=$COUNT ;;
-	    selftest/005) total=$COUNT;      error=$COUNT ;;
-	    selftest/006) total=$COUNT;      error=$COUNT ;;
+	    selftest/005) total=$COUNT;      error=$COUNT; extra_args=(--min-time 1) ;;
+	    selftest/006) total=$COUNT;      error=$COUNT; extra_args=(--min-time 1) ;;
 	esac
 
 	python3 "$DIR/selftests/util/check_results.py" --fail $fail --skip $skip \
-		--error $error --total $total $results_dir $config $name
+		--error $error --total $total "${extra_args[@]}" $results_dir $config $name
 	if [ "$?" -ne 0 ]; then
 	    ret=1
 	fi
