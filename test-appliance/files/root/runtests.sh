@@ -542,6 +542,7 @@ do
 	    gce_run_hooks pre-xfstests $TC $j
 	    if test -n "$RUN_ONCE" ; then
 		last_test=
+		last_test_elapsed=0
 		if test -f "$RESULTS/preempted"
 		then
 		    rm -f "$RESULTS/preempted"
@@ -551,17 +552,22 @@ do
 			head -n -2 "$RESULT_BASE/completed" > /tmp/completed
 			mv /tmp/completed "$RESULT_BASE/completed"
 		    fi
+		    rm -f "$RESULT_BASE/last-test-start"
 		    last_test="preempted"
 		elif test -f "$RESULT_BASE/completed"
 		then
 		    last_test="$(tail -n 1 "$RESULT_BASE/completed")"
+		    if test -n "$last_test" ; then
+			last_test_elapsed="$(get_test_elapsed_time "$last_test" "$(get_boot_time)")"
+		    fi
 		else
 		    touch "$RESULT_BASE/completed"
 		fi
 		if test -n "$last_test"
 		then
-		    record_test_error "$last_test"
+		    record_test_error --time "$last_test_elapsed" "$last_test"
 		fi
+		rm -f "$RESULT_BASE/last-test-start"
 		test -x "$XFSTESTS_DIR/bin/syncfs" && "$XFSTESTS_DIR/bin/syncfs" "$RESULT_BASE"
 		sort "$RESULT_BASE/completed" > /tmp/completed
 		comm -23 "$RESULT_BASE/tests-to-run" /tmp/completed \
@@ -592,7 +598,7 @@ do
 	    fi
 	    test -n "$RUN_ON_GCE" && "$GCE_LOGGER" "post-test cleanup"
 	    gce_run_hooks post-xfstests $TC $j
-	    rm -f "$RESULT_BASE/completed"
+	    rm -f "$RESULT_BASE/completed" "$RESULT_BASE/last-test-start"
 	    umount "$TEST_DEV" >& /dev/null
 	    check_filesystem "$TEST_DEV" >& $RESULT_BASE/fsck.out
 	    if test $? -gt 0 ; then

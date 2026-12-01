@@ -24,6 +24,8 @@ then
 fi
 
 raw_msg=$(printf '%s' "$*" | tr '\r\n' '  ')
+ts=$(date +%s)
+hhmm=$(date -d "@$ts" +%H:%M 2>/dev/null || date +%H:%M)
 is_test=
 test_name=
 progress_str=
@@ -33,6 +35,14 @@ then
     is_test="y"
     test_name=$(printf '%s' "$status" | awk '{print $1}')
     echo "$status" >> "$RESULT_BASE/completed"
+    if test -n "$test_name" -a -n "${RESULT_BASE:-}" -a -d "$RESULT_BASE" ; then
+	if printf '%s %s\n' "$test_name" "$ts" > "$RESULT_BASE/.last-test-start.tmp" 2>/dev/null ; then
+	    mv -f "$RESULT_BASE/.last-test-start.tmp" "$RESULT_BASE/last-test-start" 2>/dev/null || \
+		rm -f "$RESULT_BASE/.last-test-start.tmp" 2>/dev/null || true
+	else
+	    rm -f "$RESULT_BASE/.last-test-start.tmp" 2>/dev/null || true
+	fi
+    fi
 
     if test ! -f "$RESULT_BASE/rpt_status" -o \
 		! -f "$RESULT_BASE/tests-to-run" -o \
@@ -55,7 +65,7 @@ then
     fi
     status="$progress_str $status"
 
-    # sync completed file
+    # sync completed and last-test-start files
     test -x "$SYNCFS_BIN" && "$SYNCFS_BIN" "$RESULT_BASE"
 fi
 
@@ -70,9 +80,6 @@ flavor=
 if type detect_kernel_flavor >/dev/null 2>&1 ; then
     flavor=$(detect_kernel_flavor 2>/dev/null | tr -d '\r\n' || true)
 fi
-
-ts=$(date +%s)
-hhmm=$(date -d "@$ts" +%H:%M 2>/dev/null || date +%H:%M)
 
 # Emit an unthrottled single-line structured event to the serial console so
 # the LTM can track every test start and phase change without metadata rate

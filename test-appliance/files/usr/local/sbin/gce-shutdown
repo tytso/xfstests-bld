@@ -79,6 +79,7 @@ shutdown_reason=
 if test "$reason" != "abort" -a -f "$RESULTS/runtests.log" -a \
     $(stat -c %s "$RESULTS/runtests.log") -gt 0
 then
+    shutdown_ts=$(date +%s)
     systemctl stop kvm-xfstests
     if test -n "$reason"
     then
@@ -126,7 +127,8 @@ then
 	fi
 	copy_xunit_results "$fsconfig"
 	if test -n "$last_test" -a -z "$last_test_in_result" ; then
-	    record_test_error "$last_test" "Test interrupted ($shutdown_reason)"
+	    last_test_elapsed="$(get_test_elapsed_time "$last_test" "$shutdown_ts")"
+	    record_test_error --time "$last_test_elapsed" "$last_test" "Test interrupted ($shutdown_reason)"
 	fi
 	if test "$shutdown_reason" = "Timeout" -o \
 		"$shutdown_reason" = "LTM detected test timeout" ; then

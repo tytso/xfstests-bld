@@ -1,12 +1,35 @@
 #!/usr/bin/python3
 import argparse
 from datetime import datetime
+import math
 import os
 import socket
 import sys
 from junitparser import JUnitXml, TestSuite, TestCase, Error, Skipped
 
 DEFAULT_ERROR_MESSAGE = 'Machine rebooted (crash or test timeout)'
+
+
+def parse_non_negative_time(value):
+    try:
+        ival = int(value)
+    except ValueError:
+        try:
+            fval = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                'time must be a non-negative finite number'
+            )
+        if not math.isfinite(fval) or fval < 0:
+            raise argparse.ArgumentTypeError(
+                'time must be a non-negative finite number'
+            )
+        return 0 if fval == 0 else fval
+    if ival < 0:
+        raise argparse.ArgumentTypeError(
+            'time must be a non-negative finite number'
+        )
+    return ival
 
 
 def sanitize_xml_text(text):
@@ -57,6 +80,9 @@ parser.add_argument('--skipped', action='store_true',
                     help='record a skipped testcase instead of an error testcase')
 parser.add_argument('--empty', action='store_true',
                     help='create a valid empty testsuite without adding a testcase')
+parser.add_argument('--time', dest='elapsed_time', type=parse_non_negative_time,
+                    default=0,
+                    help='elapsed time in seconds for test case (default: 0)')
 args = parser.parse_args()
 
 if not args.empty and (not args.testname or not args.classname):
@@ -70,7 +96,7 @@ else:
     tc = TestCase()
     tc.classname = args.classname
     tc.name = args.testname
-    tc.time = 0
+    tc.time = args.elapsed_time
     if args.skipped:
         msg = sanitize_xml_text(args.message) if args.message is not None else ''
         entry = Skipped(msg or None)

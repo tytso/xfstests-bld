@@ -4,6 +4,7 @@ RUN_DIR=${RUN_DIR:-/run}
 FS_CFG_ROOT=${FS_CFG_ROOT:-/root/fs}
 XFSTESTS_DIR=${XFSTESTS_DIR:-/root/xfstests}
 SYSFS_ROOT=${SYSFS_ROOT:-/sys}
+PROC_STAT=${PROC_STAT:-/proc/stat}
 BIN_DIR=${BIN_DIR:-/usr/local/bin}
 RETDIR=${RETDIR:-/tmp/retdir}
 MERGED_XML=${MERGED_XML:-/tmp/results.xml}
@@ -267,8 +268,53 @@ function copy_xunit_results()
     return $ret
 }
 
+function get_boot_time()
+{
+    local btime=""
+
+    if test -r "$PROC_STAT" ; then
+	btime=$(awk '/^btime / {print $2; exit}' "$PROC_STAT" 2>/dev/null)
+    fi
+    if [[ "$btime" =~ ^[0-9]+$ ]] ; then
+	echo "$btime"
+    else
+	date +%s
+    fi
+}
+
+function get_test_elapsed_time()
+{
+    local test_name="$1"
+    local end_ts="$2"
+    local start_file="$RESULT_BASE/last-test-start"
+    local saved_test="" saved_ts="" elapsed=0
+
+    if test -z "$test_name" -o -z "$RESULT_BASE" -o ! -r "$start_file" ; then
+	echo 0
+	return 0
+    fi
+    read -r saved_test saved_ts < "$start_file" || true
+    if test "$saved_test" != "$test_name" || \
+       ! [[ "$saved_ts" =~ ^[0-9]+$ ]] || \
+       ! [[ "$end_ts" =~ ^[0-9]+$ ]]
+    then
+	echo 0
+	return 0
+    fi
+    elapsed=$(( end_ts - saved_ts ))
+    if test "$elapsed" -lt 0 ; then
+	elapsed=0
+    fi
+    echo "$elapsed"
+}
+
 function record_test_error()
 {
+    local elapsed=""
+    if test "$1" = "--time" ; then
+	elapsed="$2"
+	shift 2
+    fi
     local failure="$1"
     local message="$2"
     local err_type="$3"
@@ -279,6 +325,9 @@ function record_test_error()
     fi
     if test -n "$err_type" ; then
 	extra_args+=(--type "$err_type")
+    fi
+    if [[ "$elapsed" =~ ^[0-9]+$ ]] ; then
+	extra_args+=(--time "$elapsed")
     fi
 
     mkdir -p "$RESULT_BASE"
