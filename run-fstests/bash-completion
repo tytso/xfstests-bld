@@ -8,7 +8,7 @@ _xfstests_bld_completions() {
 
     # Common commands for test scripts
     commands="smoke quick full syz launch shell maint pts phoronix ver"
-    gce_commands="ls-instances rm-instances abort-instances start-instance start-instances stop-instance stop-instances simulate-maintenance-event ls-disks ls-disk rm-disks rm-disk ls-images rm-images ls-results ls-gcs rm-results rm-gcs get-bucket get-project get-kernel-arch get-kernel-version get-kernel-info get-results setup ssh scp console enable-serial disable-serial describe-vm describe-image describe-kernel describe-disk serial create-image export-image import-image copy-image install-kconfig kbuild upload-kernel launch-ltm launch-kcs refresh-machtype-file cache-machtype-file ltm kcs ltm-info ltm-batch ltm-batch-cmd launch-dashboard stop-kcs stop-ltm"
+    gce_commands="ls-instances rm-instances abort-instances start-instance start-instances stop-instance stop-instances simulate-maintenance-event ls-disks ls-disk rm-disks rm-disk ls-images rm-images ls-results ls-gcs rm-results rm-gcs get-bucket get-project get-kernel-arch get-kernel-version get-kernel-info get-results setup ssh scp console enable-serial disable-serial describe-vm describe-image describe-kernel describe-disk serial create-image export-image import-image copy-image install-kconfig kbuild upload-kernel launch-ltm launch-kcs refresh-machtype-file cache-machtype-file ltm kcs ltm-info ltm-batch ltm-batch-cmd stop-kcs stop-ltm"
     kvm_commands="install-kconfig kbuild setup"
 
     # Options for test scripts
@@ -16,7 +16,7 @@ _xfstests_bld_completions() {
     long_opts="--arch --arm64 --blktests --fail-loop-count \
 	--help --i386 --install-kconfig --install-kconfig-opts \
 	--kernel --kernel-arch --kbuild --kbuild-opts --kconfig-opts \
-	--machtype --mkfs-config --monitor-timeout --nfssrv --note \
+	--machtype --mkfs-config --monitor-timeout --new-count --nfssrv --note \
 	--no-action --no-collapse --no-group-check --no-insert --no-zero \
 	--no-punch --primary_fstype --skip-kernel-arch-probe \
 	--soak-duration --update-files --update-xfstests \
@@ -32,6 +32,7 @@ _xfstests_bld_completions() {
 	--gce-disk-spec --gce-network --gce-zone --gs-bucket --hooks \
 	--image-family --image-project --instance-name --junit-email \
 	--local-ssd --local-ssd-nvme --max-shards --modules \
+	--no-email --no-junit-email \
 	--no-per-test-timeout --no-preemptible --no-spot-fallback --no-spot --no-region-shard \
 	--no-vm-timeout --pmem-device --pts-size --preemptible --spot \
 	--spot-fallback --stall-gate --repo \
@@ -68,6 +69,11 @@ _xfstests_bld_completions() {
         *)
             # Specific completions for gce-xfstests sub-commands
             if [[ ${cmd} == "gce-xfstests" ]]; then
+                # Options for sub-commands which only complete when the
+                # current word starts with '-', so that option arguments
+                # (e.g., --arch) still get completed below.
+                local subcmd_opts=""
+
                 case "${COMP_WORDS[1]}" in
                     ls|ls-instances)
                         COMPREPLY=( $(compgen -W "--gce" -- ${cur}) )
@@ -119,7 +125,33 @@ _xfstests_bld_completions() {
                         COMPREPLY=( $(compgen -W "-l --long --raw -h --help" -- ${cur}) )
                         return 0
                         ;;
+                    setup)
+                        subcmd_opts="--regenerate-ssl-cert"
+                        ;;
+                    launch-ltm)
+                        subcmd_opts="-I --arch --image-family --image-project --oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa --skip-rc"
+                        ;;
+                    launch-kcs)
+                        subcmd_opts="-I --arch --image-family --image-project --oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa"
+                        ;;
+                    create-image)
+                        subcmd_opts="-I --add-package --arch --datecode --distro --phoronix"
+                        ;;
+                    export-image)
+                        subcmd_opts="-D -F -I -o --debug --no-action --project --skip-uuid"
+                        ;;
+                    import-image)
+                        subcmd_opts="-d -p -s --git-versions --no-action"
+                        ;;
+                    copy-image)
+                        subcmd_opts="--account --arch --dest-family --dest-image --dest_project --no-action --src-family --src-image --src_project"
+                        ;;
                 esac
+
+                if [[ -n ${subcmd_opts} && ${cur} == -* ]] ; then
+                    COMPREPLY=( $(compgen -W "${subcmd_opts}" -- ${cur}) )
+                    return 0
+                fi
             fi
 
             case "${prev}" in
