@@ -9,6 +9,7 @@ offline tests:
 * appliance
 * ltm-kcs
 * run-all-offline-tests
+* bash-completion/test_bash_completion.py
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
 * group-check/test_group_check.py
@@ -59,6 +60,19 @@ gce-xfstests.
 ## ltm-kcs
 
 This test script will run self-tests for the LTM and KCS server.
+
+## bash-completion
+
+`bash-completion/test_bash_completion.py` runs offline tests for
+`run-fstests/bash-completion`.  It checks that the options, test
+commands, and sub-commands offered for `gce-xfstests`, `kvm-xfstests`,
+`qemu-xfstests`, and `android-xfstests` match the ones derived from
+`run-fstests/util/parse_cli` (the `getopt` option lists and the
+`supported_flavors` calls) and from the sub-command dispatch in each
+front-end script, so that adding an option or a sub-command without
+updating the completion script causes a test failure.  It also tests
+the completion of sub-command options and their arguments, of
+`-c <fs>/<cfg>` lists, and of `--config`.
 
 ## curl-relay
 

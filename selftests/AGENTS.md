@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `bash-completion/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -83,4 +83,9 @@ Offline self-test suite for `detect_kernel_flavor`, `update_test_times` (`to-che
 
 ### 11. group-check/test_group_check.py
 Offline self-test suite for `run-fstests/util/gen-group-index`, `run-fstests/util/xfstests-groups`, `parse_cli` `-g`/`-x` group validation and comma splitting across `kvm-xfstests` and `gce-xfstests` (direct and LTM), `--no-group-check`/`--blktests` bypasses, `mawk` compatibility, and bash completion.
+
+### 12. bash-completion/test_bash_completion.py
+Offline self-test suite for `run-fstests/bash-completion`.
+- **Prerequisites**: Python 3 (stdlib only) and `bash`. No GCP credentials, VMs, or network access required.
+- **Behavior**: Derives the per-flavor options and test commands from `run-fstests/util/parse_cli` (`shortopts`/`longopts` plus `supported_flavors` calls) and the sub-commands from the `case "$1" in` dispatch of `gce-xfstests`, `kvm-xfstests`, and `android-xfstests`, and requires the completions offered for each flavor to match exactly. **When adding an option, test command, or sub-command, update `run-fstests/bash-completion` or this suite fails.** Deliberate exceptions live in `GCE_ONLY_BY_CONVENTION` and `SUBCMDS_NOT_OFFERED` at the top of the test. Also covers sub-command options and option arguments, a leading `gce-xfstests --no-action`, `-c <fs>/<cfg>[,...]` (including the `default` alias and the no-`test-appliance` fallback), `--config`, and leaked shell variables.
 
