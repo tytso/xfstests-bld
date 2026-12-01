@@ -211,18 +211,30 @@ _xfstests_bld_completions() {
             fi
 
             case "${prev}" in
-                -c|--config)
+                -c)
+                    # A comma-separated list of file system configurations,
+                    # each of which is normally of the form <fs>/<cfg>
                     local fs_types="9p btrfs exfat ext2 ext3 ext4 f2fs hfs jfs local msdos nfs ntfs ntfs3 overlay reiserfs tmpfs ubifs udf vfat virtiofs xfs"
-                    if [[ ${cur} == */* ]]; then
-                        local fs="${cur%%/*}"
-                        local base_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/test-appliance/files/root/fs"
-                        if [[ -d "${base_dir}/${fs}/cfg" ]]; then
-                            local configs=$(ls "${base_dir}/${fs}/cfg" 2>/dev/null | grep -v '\.exclude$' | sed -e 's/\.list$//')
-                            COMPREPLY=( $(compgen -W "${configs}" -- "${cur#*/}") )
+                    local fs_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../test-appliance/files/root/fs"
+                    local list_prefix="" word="${cur}"
+
+                    if [[ ${cur} == *,* ]] ; then
+                        list_prefix="${cur%,*},"
+                        word="${cur##*,}"
+                    fi
+                    if [[ ${word} == */* ]]; then
+                        local fs="${word%%/*}" configs=""
+                        # <fs>/default is always valid, although it may be
+                        # an alias instead of a file in the cfg directory
+                        if [[ -d "${fs_dir}/${fs}/cfg" ]]; then
+                            configs=$( (echo default ; ls "${fs_dir}/${fs}/cfg" 2>/dev/null) | grep -v '\.exclude$' | sed -e 's/\.list$//' | sort -u)
+                        elif [[ ! -d "${fs_dir}" && " ${fs_types} " == *" ${fs} "* ]] ; then
+                            configs="default"
                         fi
+                        COMPREPLY=( $(compgen -P "${list_prefix}${fs}/" -W "${configs}" -- "${word#*/}") )
                         return 0
                     fi
-                    COMPREPLY=( $(compgen -W "${fs_types}" -S '/' -- ${cur}) )
+                    COMPREPLY=( $(compgen -P "${list_prefix}" -S '/' -W "${fs_types}" -- "${word}") )
                     compopt -o nospace
                     return 0
                     ;;
