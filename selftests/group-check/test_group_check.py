@@ -561,21 +561,55 @@ exit 0
         text = BASH_COMPLETION.read_text(encoding="utf-8")
         self.assertIn("--no-group-check", text)
 
-        script = (
-            f"source '{BASH_COMPLETION}'\n"
-            "COMP_WORDS=(gce-xfstests -g '')\n"
-            "COMP_CWORD=2\n"
-            "_xfstests_bld_completions\n"
-            "printf '%s\\n' \"${COMPREPLY[@]}\"\n"
-        )
-        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        words = set(res.stdout.splitlines())
-        self.assertIn("quick", words)
-        self.assertIn("auto", words)
-        self.assertIn("raid-stripe-tree", words)
-        self.assertIn("smoketest", words)
-        self.assertNotIn("smoke", words)
+        def run_complete(comp_path: Path, flag: str) -> list[str]:
+            script = (
+                f"source '{comp_path}'\n"
+                f"COMP_WORDS=(gce-xfstests {flag} '')\n"
+                "COMP_CWORD=2\n"
+                "_xfstests_bld_completions\n"
+                "printf '%s\\n' \"${COMPREPLY[@]}\"\n"
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.splitlines()
+
+        for flag in ("-g", "-x"):
+            with self.subTest(case="shipped", flag=flag):
+                raw_words = run_complete(BASH_COMPLETION, flag)
+                words = set(raw_words)
+                self.assertEqual(raw_words.count("all"), 1, "expected exactly one 'all' completion")
+                self.assertIn("quick", words)
+                self.assertIn("auto", words)
+                self.assertIn("raid-stripe-tree", words)
+                self.assertIn("smoketest", words)
+                self.assertNotIn("smoke", words)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            comp_copy = Path(tmp) / "bash-completion"
+            shutil.copy2(BASH_COMPLETION, comp_copy)
+
+            # Fallback when util/xfstests-groups is absent.
+            for flag in ("-g", "-x"):
+                with self.subTest(case="fallback", flag=flag):
+                    raw_words = run_complete(comp_copy, flag)
+                    self.assertEqual(raw_words.count("all"), 1)
+                    self.assertEqual(set(raw_words), {"all", "auto", "quick", "smoketest"})
+                    self.assertNotIn("smoke", raw_words)
+
+            # Index file present without 'all' still includes 'all' once.
+            util_dir = Path(tmp) / "util"
+            util_dir.mkdir()
+            (util_dir / "xfstests-groups").write_text(
+                "# header comment\n"
+                "auto generic\n"
+                "quick generic # inline comment\n",
+                encoding="utf-8",
+            )
+            for flag in ("-g", "-x"):
+                with self.subTest(case="index_without_all", flag=flag):
+                    raw_words = run_complete(comp_copy, flag)
+                    self.assertEqual(raw_words.count("all"), 1)
+                    self.assertEqual(set(raw_words), {"all", "auto", "quick"})
 
 
 if __name__ == "__main__":

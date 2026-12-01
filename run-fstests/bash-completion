@@ -140,9 +140,9 @@ _xfstests_bld_completions() {
                     ;;
                 -g|-x)
                     local groups_file="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/util/xfstests-groups"
-                    local groups="auto quick smoketest"
+                    local groups="all auto quick smoketest"
                     if [[ -f "${groups_file}" ]]; then
-                        groups=$(awk '!/^#/ && NF {print $1}' "${groups_file}")
+                        groups=$(awk '{sub(/#.*/, ""); if (NF) {print $1; if ($1 == "all") has_all=1}} END {if (!has_all) print "all"}' "${groups_file}")
                     fi
                     COMPREPLY=( $(compgen -W "${groups}" -- "${cur}") )
                     return 0
