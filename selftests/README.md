@@ -11,6 +11,7 @@ offline tests:
 * run-all-offline-tests
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
+* group-check/test_group_check.py
 * ltm-info/test_ltm_info.py
 * ltm-serial/test_gce_logger.py
 * ltm-sharding/test_max_shards.py
@@ -72,6 +73,15 @@ fakes of `ssh` and LTM/KCS (plus a local OpenSSH `sshd` when installed).
 
 Neither suite requires GCP access or built kernels.  See
 [curl-relay/README.md](curl-relay/README.md) for options and details.
+
+## group-check
+
+`group-check/test_group_check.py` runs offline tests for
+`run-fstests/util/gen-group-index`, the checked-in
+`run-fstests/util/xfstests-groups` index, client `-g`/`-x` syntax and
+group-name validation across `kvm-xfstests` and `gce-xfstests` (direct
+and LTM), comma-separated group splitting, `--no-group-check` and
+`--blktests` bypass rules, `mawk` compatibility, and bash completion.
 
 ## ltm-info
 

@@ -107,6 +107,14 @@ via one or more specific xfstests subtests (e.g., "generic/068").  The
 most common test groups you will use are "auto" which runs all of the
 tests that are suitable for use in an automated test run, and "quick"
 which runs a subset of the tests designed for a fast smoke test.
+Multiple groups can be passed as comma-separated lists (for example
+"-g quick,rw") or repeated "-g"/"-x" options, and directory-scoped
+groups such as "-g xfs/quick" are supported.  Group names given to
+"-g" and "-x" are checked before launching the VM against the union of
+`run-fstests/util/xfstests-groups` and any local built `xfstests/tests`
+tree; if your appliance image has a newer xfstests with a brand-new
+group name not yet in that list, pass `--no-group-check` to skip the
+name check (syntax validation still applies).
 
 For developer convenience, "kvm-xfstests smoke" is short-hand for
 "kvm-xfstests -c default -g smoketest --soak-duration 3m".  In

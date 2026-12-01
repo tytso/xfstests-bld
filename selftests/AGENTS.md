@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `ltm-info/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -80,4 +80,7 @@ Offline self-test suite for `--max-shards` CLI validation, LTM JSON integer seri
 
 ### 10. test-times/test_test_times.py
 Offline self-test suite for `detect_kernel_flavor`, `update_test_times` (`to-check-time` and `merge-ewma`), legacy `check-time.tar.gz` seeding, soak/stress guards, and GCS `--if-generation-match` CAS retry uploads.
+
+### 11. group-check/test_group_check.py
+Offline self-test suite for `run-fstests/util/gen-group-index`, `run-fstests/util/xfstests-groups`, `parse_cli` `-g`/`-x` group validation and comma splitting across `kvm-xfstests` and `gce-xfstests` (direct and LTM), `--no-group-check`/`--blktests` bypasses, `mawk` compatibility, and bash completion.
 

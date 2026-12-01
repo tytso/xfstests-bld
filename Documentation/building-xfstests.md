@@ -150,4 +150,9 @@ Briefly, these `make` targets do the following tasks:
   and installs them into the `bld` directory.
 * `make tarball` copies the files actually needed to run xfstests into
   the `xfstests` scratch directory, then creates `xfstests.tar.gz` by
-  running the `gen-tarball` script.
+  running the `gen-tarball` script.  If the newly built xfstests tree
+  defines any test groups missing from the checked-in client index
+  (`run-fstests/util/xfstests-groups`), `gen-tarball` prints a notice;
+  run `make update-groups` from the top-level `xfstests-bld` directory
+  to refresh the checked-in index before committing or releasing a new
+  appliance image.

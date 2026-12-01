@@ -368,6 +368,22 @@ As with kvm-xfstests, you can also use `gce-xfstests smoke` and
 system regression test.  The command `gce-xfstests help` will provide
 a quick summary of how tests can be run.
 
+Group names passed via `-g` and `-x` (including comma-separated lists
+such as `-g quick,rw` and directory-scoped names such as `-g xfs/quick`)
+are validated before a VM is launched.  On direct `gce-xfstests` runs,
+the client checks group names against the union of
+`run-fstests/util/xfstests-groups` and any local `xfstests/tests` tree.
+On `gce-xfstests ltm` runs, the client validates syntax only and leaves
+authoritative group checking to the LTM server, which validates `-g`
+and `-x` against its installed `/root/xfstests/tests/*/group.list`
+files — including rejecting `-g <group>` when `<group>` has no tests
+for one of the selected file systems (for example `-g balance -c
+ext4/4k`), and rejecting unknown configurations or groups before
+starting a git branch watcher or forwarding `--commit`/`--bisect`
+builds to KCS.  Use `--no-group-check` to skip the known-group check
+when running against a newer test appliance image that defines groups
+absent from the client checkout or LTM VM.
+
 The gce-xfstests command also has a few other commands, some of which
 are described below:
 
