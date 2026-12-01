@@ -1,45 +1,56 @@
 # Bash completion for xfstests-bld scripts
 
 _xfstests_bld_completions() {
-    local cur prev commands gce_commands kvm_commands kbuild_opts install_opts
-    local short_opts long_opts android_long_opts kvm_long_opts gce_long_opts
+    local cur prev commands kvm_run_commands gce_run_commands
+    local gce_commands kvm_commands android_commands kbuild_opts install_opts
+    local short_opts vm_short_opts kvm_short_opts
+    local long_opts vm_long_opts android_long_opts kvm_long_opts gce_long_opts
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    # Common commands for test scripts
-    commands="smoke quick full syz launch shell maint pts phoronix ver"
+    # Commands for starting a test run; some are specific to a flavor
+    commands="smoke quick full shell maint ver"
+    kvm_run_commands="syz"
+    gce_run_commands="launch pts phoronix"
+
+    # Sub-commands, which must be the first argument
     gce_commands="ls-instances rm-instances abort-instances start-instance start-instances stop-instance stop-instances simulate-maintenance-event ls-disks ls-disk rm-disks rm-disk ls-images rm-images ls-results ls-gcs rm-results rm-gcs get-bucket get-project get-kernel-arch get-kernel-version get-kernel-info get-results setup ssh scp console enable-serial disable-serial describe-vm describe-image describe-kernel describe-disk serial create-image export-image import-image copy-image install-kconfig kbuild upload-kernel launch-ltm launch-kcs refresh-machtype-file cache-machtype-file ltm kcs ltm-info ltm-batch ltm-batch-cmd stop-kcs stop-ltm"
     kvm_commands="install-kconfig kbuild setup"
+    android_commands="install-kconfig kbuild"
 
-    # Options for test scripts
-    short_opts="-a -c -C -g -h -I -m -n -N -o -O -r -v -x -X"
-    long_opts="--arch --arm64 --blktests --fail-loop-count \
-	--help --i386 --install-kconfig --install-kconfig-opts \
-	--kernel --kernel-arch --kbuild --kbuild-opts --kconfig-opts \
-	--machtype --mkfs-config --monitor-timeout --new-count --nfssrv --note \
-	--no-action --no-collapse --no-group-check --no-insert --no-zero \
+    # Options for starting a test run.  The options which are specific
+    # to a flavor need to match the calls to supported_flavors in
+    # util/parse_cli; the vm_* options are those which are supported by
+    # kvm-xfstests and gce-xfstests, but not by android-xfstests.
+    short_opts="-a -c -C -g -h -I -m -O -x -X"
+    vm_short_opts="-n -o -r -v"
+    kvm_short_opts="-N"
+    long_opts="--fail-loop-count --help --install-kconfig \
+	--install-kconfig-opts --kernel --kernel-arch --kbuild \
+	--kbuild-opts --mkfs-config --new-count --nfssrv --note \
+	--no-collapse --no-group-check --no-insert --no-zero \
 	--no-punch --primary_fstype --skip-kernel-arch-probe \
-	--soak-duration --update-files --update-xfstests \
-	--update-xfstests-tar"
+	--soak-duration"
+    vm_long_opts="--arch --arm64 --blktests --i386 --machtype --modules \
+	--no-action --stress-mem --stress-opts --testrunid \
+	--update-files --update-xfstests --update-xfstests-tar"
     android_long_opts="--log --no-log"
-    kvm_long_opts="--aio --archive --no-archive --numa --cache --cpu-type \
-	--initrd --kernel-build --log --no-log --modules --no-virtio-rng \
-	--numa --stress-mem --stress-opts --testrunid \
-	--virtfs-model --virtfs-scratch --virtfs-test --virtfs-type \
+    kvm_long_opts="--aio --archive --no-archive --cache --cpu-type \
+	--initrd --kernel-build --log --no-log --no-virtio-rng \
+	--numa --virtfs-model --virtfs-scratch --virtfs-test --virtfs-type \
 	--virtfs --virtiofsd"
     gce_long_opts="--bisect-bad --bisect-good --bucket-subdir --commit \
 	--config --disable-serial --email --enable-serial --fail-email \
 	--gce-disk-spec --gce-network --gce-zone --gs-bucket --hooks \
 	--image-family --image-project --instance-name --junit-email \
-	--local-ssd --local-ssd-nvme --max-shards --modules \
-	--no-email --no-junit-email \
+	--kconfig-opts --local-ssd --local-ssd-nvme --max-shards \
+	--monitor-timeout --no-email --no-junit-email \
 	--no-per-test-timeout --no-preemptible --no-spot-fallback --no-spot --no-region-shard \
 	--no-vm-timeout --pmem-device --pts-size --preemptible --spot \
 	--spot-fallback --stall-gate --repo \
 	--oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa \
-	--stress-mem --stress-opts --testrunid --unwatch \
-	--vm-timeout --watch --watch-skip-initial"
+	--unwatch --vm-timeout --watch --watch-skip-initial"
 
     # Options for kbuild
     kbuild_opts="--arch --arm64 --dpkg --no-dpkg --install-kconfig --install-kconfig-opts --oldconfig --get-build-dir --get-kbuild-config --get-kbuild-dir --i386 -32 --no-action --kunit --test -j"
@@ -95,8 +106,11 @@ _xfstests_bld_completions() {
                         subcmd_idx=2
                     fi
                     ;;
-                kvm|android)
+                kvm)
                     subcmds="${kvm_commands}"
+                    ;;
+                android)
+                    subcmds="${android_commands}"
                     ;;
             esac
 
@@ -266,23 +280,32 @@ _xfstests_bld_completions() {
                     ;;
             esac
 
-	    local all_long_opts="${long_opts}"
+            # Only offer what is supported by this flavor
+            local all_short_opts="${short_opts}"
+            local all_long_opts="${long_opts}"
+            local all_commands="${commands}"
 
-            if [[ ${cmd} == *"gce-xfstests"* ]] ; then
-               all_long_opts="${all_long_opts} ${gce_long_opts}"
-            elif [[ ${cmd} == *"kvm-xfstests"* || \
-		    ${cmd} == *"qemu-xfstests"* ]] ; then
-                all_long_opts="${all_long_opts} ${kvm_long_opts}"
-            elif [[ ${cmd} == *"android-xfstests"* ]] ; then
-                all_long_opts="${all_long_opts} ${android_long_opts}"
-            fi
+            case "${flavor}" in
+                gce)
+                    all_short_opts="${all_short_opts} ${vm_short_opts}"
+                    all_long_opts="${all_long_opts} ${vm_long_opts} ${gce_long_opts}"
+                    all_commands="${all_commands} ${gce_run_commands}"
+                    ;;
+                kvm)
+                    all_short_opts="${all_short_opts} ${vm_short_opts} ${kvm_short_opts}"
+                    all_long_opts="${all_long_opts} ${vm_long_opts} ${kvm_long_opts}"
+                    all_commands="${all_commands} ${kvm_run_commands}"
+                    ;;
+                android)
+                    all_long_opts="${all_long_opts} ${android_long_opts}"
+                    ;;
+            esac
 
             if [[ ${cur} == -* ]] ; then
-                COMPREPLY=( $(compgen -W "${short_opts} ${all_long_opts}" -- ${cur}) )
+                COMPREPLY=( $(compgen -W "${all_short_opts} ${all_long_opts}" -- "${cur}") )
                 return 0
             fi
 
-            local all_commands="${commands}"
             local test_prefixes="btrfs/ ceph/ cifs/ ext4/ f2fs/ generic/ nfs/ ocfs2/ overlay/ perf/ shared/ udf/ xfs/ selftest/"
             local blktest_prefixes="block/ loop/ meta/ nbd/ nvme/ nvmeof-mp/ scsi/ srp/"
 
