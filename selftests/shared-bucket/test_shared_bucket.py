@@ -357,6 +357,23 @@ class Harness:
                     out.append(json.loads(line))
         return out
 
+    def _copy_run_fstests(self, src_run, dst_run):
+        """Copy run-fstests without host runtime artifacts (disks/, logs/, dotfiles)."""
+        src_abs = os.path.abspath(src_run)
+
+        def _ignore(cur_dir, names):
+            ignored = {n for n in names if n.endswith("~") or n == "__pycache__"}
+            if os.path.abspath(cur_dir) == src_abs:
+                for n in names:
+                    if (n in ("disks", "logs")
+                            or n.startswith(".")
+                            or n.startswith("baseline.")
+                            or n.startswith("config-")):
+                        ignored.add(n)
+            return ignored
+
+        shutil.copytree(src_run, dst_run, symlinks=True, ignore=_ignore)
+
     def make_client(self, project="proj-a", bucket="test-bucket",
                     version="new", extra_cfg=""):
         """Create an isolated client environment ('new' or 'old')."""
@@ -369,8 +386,8 @@ class Harness:
         os.makedirs(ctmp, exist_ok=True)
 
         src_base = REPO if version == "new" else self.origin.root
-        shutil.copytree(os.path.join(src_base, "run-fstests"),
-                        os.path.join(croot, "run-fstests"), symlinks=True)
+        self._copy_run_fstests(os.path.join(src_base, "run-fstests"),
+                               os.path.join(croot, "run-fstests"))
         os.symlink(os.path.join(src_base, "kernel-build"),
                    os.path.join(croot, "kernel-build"))
 
@@ -490,10 +507,9 @@ class Harness:
             os.chmod(dp, os.stat(sp).st_mode)
 
         # Copy matching run-fstests into /root/xfstests_bld/run-fstests
-        shutil.copytree(
+        self._copy_run_fstests(
             os.path.join(src_base, "run-fstests"),
             os.path.join(vroot, "root", "xfstests_bld", "run-fstests"),
-            symlinks=True,
         )
         os.symlink(
             os.path.join(vroot, "root", "xfstests_bld", "run-fstests",

@@ -140,7 +140,9 @@ class TestEndToEndCliMaxShards(unittest.TestCase):
         (fake_root / "test-appliance").symlink_to(REPO_ROOT / "test-appliance")
 
         for entry in RUN_FSTESTS.iterdir():
-            if entry.name.startswith("."):
+            if (entry.name.startswith(".")
+                    or entry.name in ("disks", "logs")
+                    or entry.name.endswith("~")):
                 continue
             (fake_run / entry.name).symlink_to(entry)
 

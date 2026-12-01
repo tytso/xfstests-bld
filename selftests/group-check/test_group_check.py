@@ -265,7 +265,9 @@ class TestClientGroupValidation(unittest.TestCase):
                 (tests_root / fs_dir / "group.list").write_text(content, encoding="utf-8")
 
         for entry in RUN_FSTESTS.iterdir():
-            if entry.name.startswith("."):
+            if (entry.name.startswith(".")
+                    or entry.name in ("disks", "logs")
+                    or entry.name.endswith("~")):
                 continue
             (fake_run / entry.name).symlink_to(entry)
 
