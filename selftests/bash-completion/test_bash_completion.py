@@ -270,6 +270,17 @@ class TestSubCommands(unittest.TestCase):
                 self.assertNotIn("setup", offered)
                 self.assertNotIn("serial", offered)
 
+        # --raw is only accepted directly after ltm or kcs
+        for subcmd in ("ltm", "kcs"):
+            with self.subTest(raw_subcmd=subcmd):
+                self.assertEqual(complete("gce-xfstests", subcmd, "--ra"), ["--raw"])
+                self.assertEqual(complete("gce-xfstests", "--no-action", subcmd, "--ra"), ["--raw"])
+                self.assertEqual(complete("gce-xfstests", subcmd, "--raw", "--ra"), [])
+                self.assertEqual(complete("gce-xfstests", subcmd, "-c", "ext4/4k", "--ra"), [])
+                self.assertEqual(complete("gce-xfstests", subcmd, "--raw", "--com"), ["--commit"])
+        self.assertEqual(complete("gce-xfstests", "ltm-batch-cmd", "--ra"), [])
+        self.assertEqual(complete("gce-xfstests", "--ra"), [])
+
     def test_sub_commands_only_as_first_argument(self):
         offered = complete("gce-xfstests", "-c", "ext4/4k", "s")
         self.assertIn("smoke", offered)

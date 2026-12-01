@@ -440,7 +440,8 @@ def curl_default(env):
           "unexpected raw output: " + raw_out)
     # Second time around there is no login
     rc, out, err = env.bash(LTM_RUN, e)
-    check(rc == 0 and '"msg": "Launching tests"' in out, out)
+    check(rc == 0 and err == "" and
+          out == "Launching tests (test ID 20261120000000)\n", out + err)
     check([r["path"] for r in env.ltm_requests()] ==
           ["/login", "/status", "/status", "/gce-xfstests"], "unexpected requests")
     env.baseline_ltm = strip(env.ltm_requests())
@@ -448,7 +449,8 @@ def curl_default(env):
 
     env.reset()
     rc, out, err = env.bash(KCS_RUN, e)
-    check(rc == 0 and '"msg": "Launching tests"' in out, out + err)
+    check(rc == 0 and err == "" and
+          out == "Launching tests (test ID 20261120000000)\n", out + err)
     env.baseline_kcs = strip(env.ltm_requests())
     env.baseline_kcs_out = out
     check([r["path"] for r in env.baseline_kcs] ==
@@ -574,8 +576,9 @@ def wrong_password(env):
     relay = env.start_relay()
     rc, out2, err2 = env.bash("GCE_CURL=gce-gcs-curl\n" + bad)
     jar2 = open(jar_path).read() if os.path.exists(jar_path) else None
-    check("Login failed." in out1 and "rc=1" in out1, out1)
-    check(out1 == out2, "curl:\n%s\nrelay:\n%s" % (out1, out2))
+    check("Login failed." in err1 and "rc=1" in out1, out1 + err1)
+    check(out1 == out2 and err1 == err2,
+          "curl:\n%s%s\nrelay:\n%s%s" % (out1, err1, out2, err2))
     check(jar1 is None and jar2 is None,
           "cookie jar left behind: curl=%r relay=%r" % (jar1, jar2))
     env.stop(relay)
@@ -997,12 +1000,14 @@ def vm_isolation(env):
         kcs_cmd = base64.b64encode(b"for-kcs-only").decode()
         p_ltm = subprocess.Popen(
             [env.tools["bash"], "-c", env.prelude + "GCE_CURL=gce-gcs-curl\n"
-             ". $DIR/util/gce-ltm-funcs\nsend_to_ltm %s\n" % ltm_cmd],
+             ". $DIR/util/gce-ltm-funcs\nSUBMIT_FORMAT=raw send_to_ltm %s\n"
+             % ltm_cmd],
             env=env.env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p_kcs = subprocess.Popen(
             [env.tools["bash"], "-c", env.prelude + "GCE_CURL=gce-gcs-curl\n"
-             ". $DIR/util/gce-kcs-funcs\nsend_to_kcs %s\n" % kcs_cmd],
+             ". $DIR/util/gce-kcs-funcs\nSUBMIT_FORMAT=raw send_to_kcs %s\n"
+             % kcs_cmd],
             env=env.env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         o_ltm, e_ltm = p_ltm.communicate(timeout=60)
@@ -1178,7 +1183,8 @@ def parallel_requests(env):
         tag = base64.b64encode(("win-%d" % i).encode()).decode()
         proc = subprocess.Popen(
             [env.tools["bash"], "-c", env.prelude + "GCE_CURL=gce-gcs-curl\n"
-             ". $DIR/util/gce-ltm-funcs\nsend_to_ltm %s\n" % tag],
+             ". $DIR/util/gce-ltm-funcs\nSUBMIT_FORMAT=raw send_to_ltm %s\n"
+             % tag],
             env=be, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         windows.append((tag, proc))

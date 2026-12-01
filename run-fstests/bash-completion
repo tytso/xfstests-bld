@@ -95,7 +95,7 @@ _xfstests_bld_completions() {
             # A sub-command is only recognized as the first argument,
             # although gce-xfstests allows --no-action to precede it.
             local subcmds="" subcmd_aliases="" subcmd="" subcmd_idx=1
-            local subcmd_opts=""
+            local subcmd_opts="" extra_long_opts=""
 
             case "${flavor}" in
                 gce)
@@ -121,9 +121,17 @@ _xfstests_bld_completions() {
             fi
 
             case "${subcmd}" in
-                ltm|kcs|ltm-batch-cmd)
-                    # These are followed by the arguments for a test
-                    # run, which are completed below.
+                ltm|kcs)
+                    # --raw is only accepted directly after ltm or kcs;
+                    # the remaining arguments are completed as a test run.
+                    if (( COMP_CWORD == subcmd_idx + 1 )) ; then
+                        extra_long_opts="--raw"
+                    fi
+                    subcmd=""
+                    ;;
+                ltm-batch-cmd)
+                    # Followed by the arguments for a test run, which
+                    # are completed below.
                     subcmd=""
                     ;;
                 install-kconfig)
@@ -302,7 +310,7 @@ _xfstests_bld_completions() {
             esac
 
             if [[ ${cur} == -* ]] ; then
-                COMPREPLY=( $(compgen -W "${all_short_opts} ${all_long_opts}" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "${all_short_opts} ${all_long_opts} ${extra_long_opts}" -- "${cur}") )
                 return 0
             fi
 

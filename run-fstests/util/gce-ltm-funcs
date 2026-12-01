@@ -5,13 +5,8 @@
 LTM_HOSTNAME="a.${GCE_PROJECT//:/-}.gce-xfstests"
 function ltm_post_json() {
     local target_ip="${GCE_LTM_EXT_IP:-}"
-    local quiet=0
     local resp rc
 
-    if test "${1:-}" = "--quiet"; then
-	quiet=1
-	shift
-    fi
     LTM_POST_RESP=""
 
     if test -n "${GCE_LTM_INT_IP:-}"; then
@@ -27,27 +22,17 @@ function ltm_post_json() {
 	fi
 	return 1
     fi
-    if test "$quiet" -eq 1; then
-	if ! printf '%s\n' "$resp" | jq '.' >/dev/null ; then
-	    printf '%s\n' "$resp" >&2
-	    return 1
-	fi
-    else
-	if ! printf '%s\n' "$resp" | jq '.' ; then
-	    printf '%s\n' "$resp" >&2
-	    return 1
-	fi
+    if ! printf '%s\n' "$resp" | jq '.' >/dev/null ; then
+	printf '%s\n' "$resp" >&2
+	return 1
     fi
+    LTM_POST_RESP="$resp"
     if printf '%s\n' "$resp" | jq -e 'type == "object" and has("status") and (.status == false)' >/dev/null 2>&1 ; then
-	if test "$quiet" -eq 1; then
-	    printf '%s\n' "$resp" | jq '.' >&2
-	fi
 	if printf '%s\n' "$resp" | jq -e '.msg == "Login failed" or .msg == "Failed to retrieve user session"' >/dev/null 2>&1 ; then
 	    rm -f "$DIR/.ltm_cookie_$GCE_PROJECT"
 	fi
 	return 2
     fi
-    LTM_POST_RESP="$resp"
     return 0
 }
 
@@ -63,6 +48,67 @@ function ltm_post_failed() {
 	echo "instance with launch-ltm. This will recreate the"
 	echo ".ltm_instance_$GCE_PROJECT file."
     fi
+} >&2
+
+# Print the reply to an accepted request: a one-line summary, or the JSON
+# document itself if $1 is "raw".
+function ltm_print_reply() {
+    test -n "${LTM_POST_RESP:-}" || return 0
+    if test "${1:-}" = "raw"; then
+	printf '%s\n' "$LTM_POST_RESP" | jq '.'
+	return
+    fi
+    printf '%s\n' "$LTM_POST_RESP" | jq -r '
+	def clean: tostring | explode
+	    | map(select((. >= 32 and (. < 127 or . >= 160)) or . == 9 or . == 10))
+	    | implode;
+	(if type == "object" then (.msg // "") else "" end | clean) as $msg
+	| (if type == "object" then (.testID // "") else "" end | clean) as $id
+	| (if $msg == "" then "Request accepted" else $msg end)
+	| if $id == "" then . else "\(.) (test ID \($id))" end'
+}
+
+# Report a failed request on stderr.  $1 is "login" or "request", $2 is
+# the status from ltm_post_json, and $3 is "raw" or empty.
+function ltm_report_failure() {
+    local kind="$1"
+    local rc="$2"
+    local fmt="${3:-}"
+    local msg=""
+
+    if test "$rc" -eq 2 -a -n "${LTM_POST_RESP:-}"; then
+	if test "$kind" = "request" -a "$fmt" = "raw"; then
+	    printf '%s\n' "$LTM_POST_RESP" | jq '.'
+	fi
+	msg=$(printf '%s\n' "$LTM_POST_RESP" | jq -r '
+	    def clean: tostring | explode
+		| map(select((. >= 32 and (. < 127 or . >= 160)) or . == 9 or . == 10))
+		| implode;
+	    (if type == "object" then (.msg // "") else "" end) | clean')
+	if test "$kind" = "login"; then
+	    if test -n "$msg"; then
+		printf 'LTM login failed: %s\n' "$msg" >&2
+	    else
+		echo "Login failed." >&2
+	    fi
+	else
+	    if test -n "$msg"; then
+		printf 'LTM rejected the request: %s\n' "$msg" >&2
+	    else
+		echo "Request failed." >&2
+	    fi
+	fi
+	return
+    fi
+
+    if test "$kind" = "login"; then
+	echo "Login failed." >&2
+    else
+	echo "Request failed." >&2
+    fi
+    if test "$rc" -eq 1; then
+	ltm_post_failed
+    fi
 }
 
 function send_to_ltm() {
@@ -74,35 +120,21 @@ function send_to_ltm() {
     if test ! -f "$cookie_file" || ! grep -Fq "$LTM_HOSTNAME" "$cookie_file" 2>/dev/null
     then
 	login_payload=$(jq -cn --arg password "${GCE_LTM_PWD:-}" '{password: $password}')
-	if test -n "${LTM_INFO:-}"; then
-	    ltm_post_json --quiet -c "$cookie_file" -d "$login_payload" \
-		"https://$LTM_HOSTNAME/login"
-	else
-	    ltm_post_json -c "$cookie_file" -d "$login_payload" \
-		"https://$LTM_HOSTNAME/login"
-	fi
+	ltm_post_json -c "$cookie_file" -d "$login_payload" \
+	    "https://$LTM_HOSTNAME/login"
 	rc=$?
 	if test "$rc" -ne 0; then
 	    rm -f "$cookie_file"
-	    echo "Login failed."
-	    if test "$rc" -eq 1; then
-		ltm_post_failed
-	    fi
+	    ltm_report_failure login "$rc"
 	    return 1
-	fi
-	if test -z "${LTM_INFO:-}"; then
-	    echo
 	fi
     fi
 
     if test -n "${LTM_INFO:-}"; then
-	ltm_post_json --quiet -b "$cookie_file" "https://$LTM_HOSTNAME/status"
+	ltm_post_json -b "$cookie_file" "https://$LTM_HOSTNAME/status"
 	rc=$?
 	if test "$rc" -ne 0; then
-	    echo "Request failed."
-	    if test "$rc" -eq 1; then
-		ltm_post_failed
-	    fi
+	    ltm_report_failure request "$rc" "${LTM_INFO_FORMAT:-}"
 	    return 1
 	fi
 	local fmt="${LTM_INFO_FORMAT:-short}"
@@ -187,12 +219,9 @@ function send_to_ltm() {
 	    "https://$LTM_HOSTNAME/gce-xfstests"
 	rc=$?
 	if test "$rc" -ne 0; then
-	    echo "Request failed."
-	    if test "$rc" -eq 1; then
-		ltm_post_failed
-	    fi
+	    ltm_report_failure request "$rc" "${SUBMIT_FORMAT:-}"
 	    return 1
 	fi
-	echo
+	ltm_print_reply "${SUBMIT_FORMAT:-}"
     fi
 }

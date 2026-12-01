@@ -128,10 +128,10 @@ for runs_flag in "${runs_flags[@]}"; do
 	# selftest/005 triggers a kernel panic that self-reboots (LTM detects
 	# the panic on serial console and allows a 5m self-reboot grace);
 	# --monitor-timeout 10m bounds selftest/006 hangs.
-	echo gce-xfstests ltm -c $configs $runs_flag \
+	echo gce-xfstests ltm --raw -c $configs $runs_flag \
 	    --arch $ARCH --monitor-timeout 10m --kernel \
 	    "$GS_KERNEL" --note selftest $test_set
-	output=$($GCE_XFSTESTS ltm -c $configs $runs_flag \
+	output=$($GCE_XFSTESTS ltm --raw -c $configs $runs_flag \
 		 --arch $ARCH --monitor-timeout 10m --kernel \
 		 "$GS_KERNEL" --note selftest $test_set) &>> $DEBUG_OUTPUT
 	# TODO ^ right now, we need to grab output to get testrunid,
@@ -143,15 +143,13 @@ for runs_flag in "${runs_flags[@]}"; do
 	    exit 1
 	fi
 
-	testrunid_json=$(echo "$output" | jq .testID)
-	if [ $? -ne 0 ]; then
-	    echo "Error: could not retreive testrunid field"
+	testrunid=$(echo "$output" | jq -r '.testID // empty')
+	if [ $? -ne 0 -o -z "$testrunid" ]; then
+	    echo "Error: could not retrieve testrunid field"
 	    echo "$output"
 	    exit 1
 	fi
 
-	# remove quotation marks and get rid of potential empty testID from login
-	testrunid=$(echo "$testrunid_json" | sed 's/\"//g' | sed '/^[[:space:]]*$/d' )
 	test_ids+=("$testrunid")
     done
 done

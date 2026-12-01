@@ -7,6 +7,8 @@ function kcs_post_json() {
     local target_ip="${GCE_KCS_EXT_IP:-}"
     local resp rc
 
+    KCS_POST_RESP=""
+
     if test -n "${GCE_KCS_INT_IP:-}"; then
 	target_ip="$GCE_KCS_INT_IP"
     fi
@@ -20,10 +22,11 @@ function kcs_post_json() {
 	fi
 	return 1
     fi
-    if ! printf '%s\n' "$resp" | jq '.' ; then
+    if ! printf '%s\n' "$resp" | jq '.' >/dev/null ; then
 	printf '%s\n' "$resp" >&2
 	return 1
     fi
+    KCS_POST_RESP="$resp"
     if printf '%s\n' "$resp" | jq -e 'type == "object" and has("status") and (.status == false)' >/dev/null 2>&1 ; then
 	if printf '%s\n' "$resp" | jq -e '.msg == "Login failed" or .msg == "Failed to retrieve user session"' >/dev/null 2>&1 ; then
 	    rm -f "$DIR/.kcs_cookie_$GCE_PROJECT"
@@ -45,6 +48,67 @@ function kcs_post_failed() {
 	echo "instance with launch-kcs. This will recreate the"
 	echo ".kcs_instance_$GCE_PROJECT file."
     fi
+} >&2
+
+# Print the reply to an accepted request: a one-line summary, or the JSON
+# document itself if $1 is "raw".
+function kcs_print_reply() {
+    test -n "${KCS_POST_RESP:-}" || return 0
+    if test "${1:-}" = "raw"; then
+	printf '%s\n' "$KCS_POST_RESP" | jq '.'
+	return
+    fi
+    printf '%s\n' "$KCS_POST_RESP" | jq -r '
+	def clean: tostring | explode
+	    | map(select((. >= 32 and (. < 127 or . >= 160)) or . == 9 or . == 10))
+	    | implode;
+	(if type == "object" then (.msg // "") else "" end | clean) as $msg
+	| (if type == "object" then (.testID // "") else "" end | clean) as $id
+	| (if $msg == "" then "Request accepted" else $msg end)
+	| if $id == "" then . else "\(.) (test ID \($id))" end'
+}
+
+# Report a failed request on stderr.  $1 is "login" or "request", $2 is
+# the status from kcs_post_json, and $3 is "raw" or empty.
+function kcs_report_failure() {
+    local kind="$1"
+    local rc="$2"
+    local fmt="${3:-}"
+    local msg=""
+
+    if test "$rc" -eq 2 -a -n "${KCS_POST_RESP:-}"; then
+	if test "$kind" = "request" -a "$fmt" = "raw"; then
+	    printf '%s\n' "$KCS_POST_RESP" | jq '.'
+	fi
+	msg=$(printf '%s\n' "$KCS_POST_RESP" | jq -r '
+	    def clean: tostring | explode
+		| map(select((. >= 32 and (. < 127 or . >= 160)) or . == 9 or . == 10))
+		| implode;
+	    (if type == "object" then (.msg // "") else "" end) | clean')
+	if test "$kind" = "login"; then
+	    if test -n "$msg"; then
+		printf 'KCS login failed: %s\n' "$msg" >&2
+	    else
+		echo "Login failed." >&2
+	    fi
+	else
+	    if test -n "$msg"; then
+		printf 'KCS rejected the request: %s\n' "$msg" >&2
+	    else
+		echo "Request failed." >&2
+	    fi
+	fi
+	return
+    fi
+
+    if test "$kind" = "login"; then
+	echo "Login failed." >&2
+    else
+	echo "Request failed." >&2
+    fi
+    if test "$rc" -eq 1; then
+	kcs_post_failed
+    fi
 }
 
 function send_to_kcs() {
@@ -60,13 +124,9 @@ function send_to_kcs() {
 	rc=$?
 	if test "$rc" -ne 0; then
 	    rm -f "$cookie_file"
-	    echo "Login failed."
-	    if test "$rc" -eq 1; then
-		kcs_post_failed
-	    fi
+	    kcs_report_failure login "$rc"
 	    return 1
 	fi
-	echo
     fi
 
     payload=$(jq -cn \
@@ -101,11 +161,8 @@ function send_to_kcs() {
 	"https://$KCS_HOSTNAME/gce-xfstests"
     rc=$?
     if test "$rc" -ne 0; then
-	echo "Request failed."
-	if test "$rc" -eq 1; then
-	    kcs_post_failed
-	fi
+	kcs_report_failure request "$rc" "${SUBMIT_FORMAT:-}"
 	return 1
     fi
-    echo
+    kcs_print_reply "${SUBMIT_FORMAT:-}"
 }

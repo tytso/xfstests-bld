@@ -144,7 +144,8 @@ print_help ()
 	echo "			  requires that you build a gce-xfstests image"
 	echo "			  yourself, and set GCE_IMAGE_PROJECT to your own project."
 	echo "			  See documentation for details."
-	echo "	ltm		- Send the command to the LTM."
+	echo "	ltm [--raw]	- Send the command to the LTM (--raw prints JSON)"
+	echo "	kcs [--raw]	- Build a kernel on the KCS server (--raw prints JSON)"
 	echo "	ltm-info	- Display running LTM tests, watches, and bisections"
 	echo "			  ([-l|--long] [ID...] | --raw)"
     fi

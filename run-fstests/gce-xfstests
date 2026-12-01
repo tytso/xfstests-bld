@@ -284,6 +284,7 @@ fi
 
 unset TESTRUNID
 unset MAX_SHARDS
+unset SUBMIT_FORMAT
 case "$1" in
     ls|ls-instances)
 	if test "$2" = "--gce"
@@ -813,6 +814,10 @@ case "$1" in
 	;;
     ltm)
 	shift
+	if test "${1:-}" = "--raw"; then
+	    SUBMIT_FORMAT="raw"
+	    shift
+	fi
 	if [ ! -f "$DIR/.ltm_instance_$GCE_PROJECT" ]; then
 		echo "The .ltm_instance_$GCE_PROJECT file is not present! Please launch the LTM before"
 		echo "using this option."
@@ -823,6 +828,10 @@ case "$1" in
 	;;
     kcs)
 	shift
+	if test "${1:-}" = "--raw"; then
+	    SUBMIT_FORMAT="raw"
+	    shift
+	fi
 	if [ ! -f "$DIR/.kcs_instance_$GCE_PROJECT" ]; then
 		echo "The .kcs_instance_$GCE_PROJECT file is not present! Please launch the compile server before"
 		echo "using this option."

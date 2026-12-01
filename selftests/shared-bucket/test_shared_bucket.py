@@ -1625,7 +1625,7 @@ def ltm_launch_sets_and_repairs_kernel_metadata(h):
         'if url.endswith("/login"):\n'
         '    print(json.dumps({"status": True, "msg": "Logged in"}))\n'
         'else:\n'
-        '    print(json.dumps({"status": True, "test_id": "t1", "msg": "Launching tests"}))\n'
+        '    print(json.dumps({"status": True, "testID": "t1", "msg": "Launching tests"}))\n'
         % (curl_log,)
     )
 
