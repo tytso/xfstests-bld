@@ -16,15 +16,36 @@ The endpoints are:
 package main
 
 import (
+	"fmt"
 	"net/http"
 
 	"thunk.org/gce-server/util/check"
 	"thunk.org/gce-server/util/logging"
 	"thunk.org/gce-server/util/mymath"
+	"thunk.org/gce-server/util/parser"
 	"thunk.org/gce-server/util/server"
 
 	"github.com/sirupsen/logrus"
 )
+
+var forwardKCS = ForwardKCS
+
+// validateTaskCmdLine parses and validates test configurations and group names
+// in a user request before starting a git watcher or forwarding a build or
+// bisection request to KCS.
+func validateTaskCmdLine(c server.TaskRequest, log *logrus.Entry) error {
+	origCmd, err := parser.DecodeCmd(c.CmdLine)
+	if err != nil {
+		return fmt.Errorf("invalid orig_cmdline: %w", err)
+	}
+	if !parser.HasGroupIndex() {
+		log.Warn("No xfstests group.list files found; skipping server-side group name validation")
+	}
+	if _, _, err := parser.Cmd(origCmd); err != nil {
+		return fmt.Errorf("invalid test configuration: %w", err)
+	}
+	return nil
+}
 
 /*
 runTests is the endpoint for a gce-xfstests test request from user.
@@ -105,6 +126,16 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, interna
 	}
 
 	if c.ExtraOptions == nil {
+		if c.Options.BranchName != "" ||
+			(c.Options.BadCommit != "" && c.Options.GoodCommit != "") ||
+			c.Options.CommitID != "" {
+			if err := validateTaskCmdLine(c, log); err != nil {
+				log.WithField("testID", testID).WithError(err).Error("Failed to validate command line before watcher/KCS dispatch")
+				_ = server.SendErrorResponse(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+
 		if c.Options.BranchName != "" {
 			log.Info("User requests a git watch, launching git repo monitor")
 			watcher, err := NewGitWatcher(c, testID)
@@ -124,7 +155,7 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, interna
 				Requester: server.LTMBisectStart,
 			}
 			go func(req server.TaskRequest, id string) {
-				if err := ForwardKCS(req, id); err != nil {
+				if err := forwardKCS(req, id); err != nil {
 					log.WithError(err).Error("Failed to forward bisect request to KCS")
 				}
 			}(c, testID)
@@ -138,7 +169,7 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, interna
 				Requester: server.LTMBuild,
 			}
 			go func(req server.TaskRequest, id string) {
-				if err := ForwardKCS(req, id); err != nil {
+				if err := forwardKCS(req, id); err != nil {
 					log.WithError(err).Error("Failed to forward build request to KCS")
 				}
 			}(c, testID)
