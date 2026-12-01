@@ -14,6 +14,7 @@ offline tests:
 * curl-relay/test_ssh_curl.py
 * group-check/test_group_check.py
 * ltm-info/test_ltm_info.py
+* ltm-info/test_ltm_submit.py
 * ltm-serial/test_gce_logger.py
 * ltm-sharding/test_max_shards.py
 * shared-bucket/test_shared_bucket.py
@@ -101,8 +102,17 @@ and LTM), comma-separated group splitting, `--no-group-check` and
 
 `ltm-info/test_ltm_info.py` runs offline unit and CLI integration tests
 for `gce-xfstests ltm-info` (`run-fstests/util/gce-ltm-info`, CLI option
-parsing, `--raw`, version-skew fallbacks, 80-column formatting, and the
+parsing, `--raw`, per-shard monitor timeouts and `last anomaly:` lines
+in `-l` mode, version-skew fallbacks, 80-column formatting, and the
 `get-results` bare LTM test ID fallback).
+
+`ltm-info/test_ltm_submit.py` runs offline tests for `gce-xfstests ltm`
+and `gce-xfstests kcs` request output (`run-fstests/util/gce-ltm-funcs`
+and `run-fstests/util/gce-kcs-funcs`): one-line summaries, suppressed
+`/login` replies, leading `--raw` mode and misplaced-flag rejection,
+server rejections and stale-cookie cleanup, transport/non-JSON failures,
+`SUBMIT_FORMAT` environment isolation, and control-character
+sanitization.
 
 ## ltm-serial
 

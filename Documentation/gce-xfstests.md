@@ -480,7 +480,9 @@ Gce-xfstests provides a service called Lightweight Test Manager (LTM) to launch 
 
 It launches a VM named "xfstests-ltm" in your GCE project. Then you can run tests through LTM server by adding `ltm` to the regular command:
 
-      	gce-xfstests ltm [-c <cfg>] [-g <group>]|[<tests>] ...
+        gce-xfstests ltm [--raw] [-c <cfg>] [-g <group>]|[<tests>] ...
+
+By default, `gce-xfstests ltm` suppresses the `/login` JSON reply and prints a single human-readable line containing the server's response message and assigned test ID (for example, `Launching tests (test ID 20261201011510)`). Rejections and transport errors are written to stderr and exit non-zero. Pass `--raw` directly after `ltm` to print the raw JSON document returned by the server on stdout (useful for scripts that parse the reply; `--raw` is only accepted as the first argument after `ltm`). Scripts that previously parsed `gce-xfstests ltm` stdout as JSON must add `--raw`.
 
 The LTM server attempts to split your config into smaller tests, one `cfg` for each. For example, it splits the config `full` into `-c ext4/data_journal full, -c ext4/encrypt full, -c ext4/ext3 full...` For more details about how LTM splits the config, check [parser.go](../test-appliance/files/usr/local/lib/gce-server/util/parser/parser.go).
 
@@ -518,8 +520,13 @@ test ID, kernel version, and overall completion percentage:
   line rather than listed separately).
 * With `-l` (or `--long`), each entry is followed by its test specifier
   and per-shard status (`id`, `cfg`, `vm_status`, and time since last
-  update); for watches and bisections, `-l` shows only the currently
-  running test job and its shards (if any).
+  update).  For running shards, when the LTM server reports the active
+  per-test timeout, the time column shows `<since_update>/<monitor_timeout>`
+  (a reset after a kernel anomaly can still occur sooner under
+  `--stall-gate`); shards that have observed a kernel anomaly also show
+  an indented `last anomaly:` line underneath.  For watches and
+  bisections, `-l` shows only the currently running test job and its
+  shards (if any).
 * Passing one or more job IDs filters the output to those jobs.  With
   `-l <ID>`, a git branch watch shows its full recent test history and a
   bisection shows its boundary commits and full step log (with each
@@ -595,7 +602,9 @@ Under rare conditions you might want to build the kernel image only. First make 
 
 Then use the following command to build the kernel:
 
-        gce-xfstests kcs --repo <url> --commit <rev>
+        gce-xfstests kcs [--raw] --repo <url> --commit <rev>
+
+Like `gce-xfstests ltm`, `gce-xfstests kcs` prints a one-line summary with the server's message and test ID by default (and writes errors to stderr), or the raw JSON response on stdout when `--raw` is passed directly after `kcs`.
 
 After the compilation finishes, you will find the built kernel under GCS path `BUCKET_ROOT/kernels/`.
 
@@ -609,7 +618,7 @@ With LTM and KCS, gce-xfstests supports a test spinner that watches a git repo a
 
 LTM server will check for new commit on `branch` periodically, build kernels and launch tests when new code are pushed to this branch. If you've set up the email service, a new email is sent to you every time a new round of tests finishes.
 
-You can have multiple watchers running at the same time, even on the same branch. To terminate a watcher, find the watcher's testID with command `gce-xfstests ltm-info` and run command:
+You can have multiple watchers running at the same time, even on the same branch. The watcher's testID is printed in the summary line when the watcher is created and can also be found with `gce-xfstests ltm-info`. To terminate a watcher, run:
 
         gce-xfstests ltm --unwatch <testID>
 
