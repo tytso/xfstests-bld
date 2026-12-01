@@ -130,21 +130,23 @@ if test -n "$INITRD" ; then
     INITRD="--initrd $INITRD"
 fi
 
-if ! test -e $VDB -a -e $VDC -a -e $VDD -a -e $VDE -a -e $VDF -a -e $VDG \
-     -a -e $VDI -a -e $VDJ
-then
+if test -z "$NO_ACTION" ; then
+    if ! test -e $VDB -a -e $VDC -a -e $VDD -a -e $VDE -a -e $VDF -a -e $VDG \
+	 -a -e $VDI -a -e $VDJ
+    then
 	echo "Test disks don't exist, running setup..."
 	$DIR/util/kvm-do-setup
-fi
-
-for i in "$VDB" "$VDC" "$VDD" "$VDE" "$VDF" "$VDG" "$VDI" "$VDJ"
-do
-    if ! test -e "$i"
-    then
-	echo "Fatal error: disk $i does not exit.  Config error?"
-	exit 1;
     fi
-done
+
+    for i in "$VDB" "$VDC" "$VDD" "$VDE" "$VDF" "$VDG" "$VDI" "$VDJ"
+    do
+	if ! test -e "$i"
+	then
+	    echo "Fatal error: disk $i does not exit.  Config error?"
+	    exit 1;
+	fi
+    done
+fi
 
 if type ionice >& /dev/null ; then
     IONICE="ionice -n 5"
