@@ -83,6 +83,19 @@ else
     debs_vers=
 fi
 cat *.ver $debs_vers | sort > xfstests/git-versions
+if test -x ../run-fstests/util/gen-group-index -a \
+	-f ../run-fstests/util/xfstests-groups -a \
+	-d xfstests/tests ; then
+    missing_groups=$(LC_ALL=C comm -23 \
+	<(../run-fstests/util/gen-group-index --no-header xfstests/tests | awk '{print $1}' | LC_ALL=C sort -u) \
+	<(awk '!/^#/ && NF {print $1}' ../run-fstests/util/xfstests-groups | LC_ALL=C sort -u) \
+	|| true)
+    if test -n "$missing_groups" ; then
+	echo "Note: xfstests defines groups not in run-fstests/util/xfstests-groups:"
+	echo "  $(echo "$missing_groups" | tr '\n' ' ')"
+	echo "  Run 'make update-groups' from the top-level directory to refresh it."
+    fi
+fi
 if test -f build-distro ; then
     cp build-distro xfstests/build-distro
 else
