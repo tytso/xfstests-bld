@@ -18,6 +18,13 @@ import sys
 import time
 from datetime import datetime
 from junitparser import JUnitXml, Property, Properties, Failure, Error, Skipped
+from test_dir_usage import (
+    find_test_dir_space_skips,
+    format_email_warnings,
+    format_rollup_item,
+    format_rollup_line,
+    parse_test_dir_usage,
+)
 
 PREEMPTED = 'preempted'
 TIMEOUT   = 'timeout'
@@ -243,7 +250,7 @@ def testsuite_failed(testsuite, Stats=None,
                     return True
     return False
 
-def print_summary(out_f, testsuite, verbose):
+def print_summary(out_f, testsuite, verbose, test_dir_warnings=None):
     """Print a summary for a particular test suite
 
     Print the file system configuration, the number of tests run,
@@ -320,6 +327,9 @@ def print_summary(out_f, testsuite, verbose):
             out_f.write('** Test VM aborted! **\n')
         out_f.write('** Results for this config are incomplete and ' \
                     'should be treated as failure **\n')
+    if test_dir_warnings:
+        for line in test_dir_warnings:
+            out_f.write('%s\n' % line)
     if verbose:
         for test_case in testsuite:
             status = ''
@@ -427,16 +437,18 @@ def gen_results_summary(results_dir, output_fn=None, merge_fn=None,
                         verbose=False, verbosity_threshold=30,
                         fail_fn=None):
     """Scan a results directory and generate a summary file"""
-    reports = []
+    entries = []
     combined = JUnitXml()
     nr_files = 0
     out_f = sys.stdout
 
     for filename in get_results(results_dir):
-        reports.append(JUnitXml.fromfile(filename))
+        entries.append((JUnitXml.fromfile(filename), os.path.dirname(filename)))
 
-    if len(reports) == 0:
+    if len(entries) == 0:
         return 0
+
+    reports = [ts for ts, _ in entries]
 
     if output_fn is not None:
         out_f = open(output_fn, "w")
@@ -456,8 +468,23 @@ def gen_results_summary(results_dir, output_fn=None, merge_fn=None,
     if total_tests(reports) < verbosity_threshold:
         verbose = True
 
-    for testsuite in sorted(reports, key=sort_by):
-        stats = print_summary(out_f, testsuite, verbose)
+    rollup_items = []
+    for testsuite, config_dir in sorted(entries, key=lambda item: sort_by(item[0])):
+        cfg = get_property(testsuite.properties(), 'TESTCFG')
+        if cfg is None:
+            cfg = get_property(testsuite.properties(), 'FSTESTCFG') or 'unknown'
+        td_summary = parse_test_dir_usage(os.path.join(config_dir, 'test-dir-usage'))
+        total_kb = td_summary.total_kb if td_summary is not None else None
+        space_skips = find_test_dir_space_skips(
+            testsuite, config_dir, total_kb=total_kb
+        )
+        td_warnings = format_email_warnings(td_summary, space_skips)
+        stats = print_summary(
+            out_f, testsuite, verbose, test_dir_warnings=td_warnings
+        )
+        rollup = format_rollup_item(cfg, td_summary, space_skips)
+        if rollup:
+            rollup_items.append(rollup)
 
         if fail_fn is not None and not os.path.exists(fail_fn):
             if testsuite_failed(testsuite, Stats=stats,
@@ -473,6 +500,9 @@ def gen_results_summary(results_dir, output_fn=None, merge_fn=None,
 
     out_f.write('Totals: %d tests, %d skipped, %d failures, %d errors, %ds\n' \
                 % sum_testsuites(reports))
+    rollup_line = format_rollup_line(rollup_items)
+    if rollup_line:
+        out_f.write('%s\n' % rollup_line)
 
     print_trailer(out_f, props)
 

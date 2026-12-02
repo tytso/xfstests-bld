@@ -620,6 +620,10 @@ do
 	umount "$TEST_DIR" >& /dev/null
 	umount "$SCRATCH_MNT" >& /dev/null
 	clear_pool_devs
+	if test -x "$BIN_DIR/test-dir-debris" -a -s "$RESULT_BASE/test-dir-usage" ; then
+	    "$BIN_DIR/test-dir-debris" "$RESULT_BASE/test-dir-usage" \
+		> "$RESULT_BASE/test-dir-usage.summary" 2>/dev/null || true
+	fi
 	_mark_config_completed "$FS_PREFIX$FS/$TC"
 	echo -n "END TEST: $TESTNAME " ; date
 	logger "END TEST $TC: $TESTNAME "

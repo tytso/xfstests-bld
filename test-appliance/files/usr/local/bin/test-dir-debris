@@ -1,0 +1,32 @@
+#!/usr/bin/python3
+"""Summarize a $RESULT_BASE/test-dir-usage log."""
+
+import argparse
+import sys
+
+from test_dir_usage import format_detail_report, parse_test_dir_usage
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Summarize TEST_DIR usage and debris growth from test-dir-usage."
+    )
+    parser.add_argument("usage_file", help="Path to test-dir-usage file")
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Number of largest growth intervals to show (default: 10)",
+    )
+    args = parser.parse_args()
+
+    summary = parse_test_dir_usage(args.usage_file)
+    if summary is None:
+        sys.stderr.write("No usable TEST_DIR usage data in %s\n" % args.usage_file)
+        return 1
+    sys.stdout.write(format_detail_report(summary, top_n=args.top))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

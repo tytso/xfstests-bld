@@ -486,7 +486,7 @@ class TestApplianceScriptsOffline(unittest.TestCase):
             cfg_file.write_text(txt, encoding="utf-8")
 
         # Symlink real xUnit binaries into stub_bin so PATH/BIN_DIR works cleanly
-        for tool in ("add_error_xunit", "update_properties_xunit", "merge_xunit", "gen_results_summary", "get_error_count", "results_no_reboots"):
+        for tool in ("add_error_xunit", "update_properties_xunit", "merge_xunit", "gen_results_summary", "get_error_count", "results_no_reboots", "test-dir-debris"):
             os.symlink(BIN_DIR / tool, stub_bin / tool)
 
         # Stub system commands
@@ -1186,6 +1186,413 @@ class TestApplianceScriptsOffline(unittest.TestCase):
                 pseudo_name = "timeout" if mode == "timeout" else "aborted"
                 self.assertEqual(by_name[pseudo_name].time, 0.0)
                 self.assertEqual(ts.time, 3.0 + by_name["generic/475"].time)
+
+
+class TestTestDirUsageAndSummaryWarnings(unittest.TestCase):
+    def _write_suite(
+        self,
+        res_dir: Path,
+        cfg: str,
+        hostname: str = "xfstests-host",
+        testcases_xml: str = "",
+        tests: int = 1,
+        skipped: int = 0,
+        failures: int = 0,
+        test_dir: str = "/xt-vdb",
+        test_dev: str = "/dev/mapper/xt-vdb",
+        scratch_mnt: str = "/xt-vdc",
+    ) -> None:
+        res_dir.mkdir(parents=True, exist_ok=True)
+        (res_dir / "config").write_text(
+            f"FS: {cfg.split('/')[0]}\n"
+            f"TEST_DEV: {test_dev}\n"
+            f"TEST_DIR: {test_dir}\n"
+            f"SCRATCH_MNT: {scratch_mnt}\n",
+            encoding="utf-8",
+        )
+        (res_dir / "results.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<testsuite name="xfstests" hostname="{hostname}" '
+            f'timestamp="2026-12-01T12:00:00+0000" tests="{tests}" '
+            f'failures="{failures}" errors="0" skipped="{skipped}" time="10">\n'
+            "  <properties>\n"
+            f'    <property name="TESTCFG" value="{cfg}"/>\n'
+            '    <property name="KERNEL" value="6.14.0"/>\n'
+            "  </properties>\n"
+            f"{testcases_xml}"
+            "</testsuite>\n",
+            encoding="utf-8",
+        )
+
+    def test_parse_growth_attribution_and_debris_cli(self):
+        import test_dir_usage as tdu
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            self.assertIsNone(tdu.parse_test_dir_usage(str(t / "missing")))
+            empty = t / "empty"
+            empty.write_text("bad line\n", encoding="utf-8")
+            self.assertIsNone(tdu.parse_test_dir_usage(str(empty)))
+
+            usage = t / "test-dir-usage"
+            usage.write_text(
+                "1000 generic/001 ok total=8192000 used=200000 avail=7580000\n"
+                "1010 generic/002 ok total=8192000 used=900000 avail=6880000\n"
+                "1020 generic/003 unmounted total=- used=- avail=-\n"
+                "1030 generic/004 unmounted total=- used=- avail=-\n"
+                "1040 generic/005 ok total=8192000 used=2100000 avail=5680000\n"
+                "1050 generic/006 ok total=8192000 used=1800000 avail=5980000\n"
+                "1060 generic/007 enospc total=8192000 used=8100000 avail=0\n"
+                "1070 generic/008 eio total=- used=- avail=-\n",
+                encoding="utf-8",
+            )
+            s = tdu.parse_test_dir_usage(str(usage))
+            self.assertIsNotNone(s)
+            self.assertEqual(s.samples, 6)
+            self.assertEqual(s.unmounted, 2)
+            self.assertEqual(s.total_kb, 8192000)
+            self.assertEqual(s.peak_used_kb, 8100000)
+            self.assertEqual(s.min_avail_kb, 0)
+            self.assertEqual(s.min_avail_before, "generic/007")
+            self.assertEqual(
+                [(hf.state, hf.test_name) for hf in s.hard_failures],
+                [("enospc", "generic/007"), ("eio", "generic/008")],
+            )
+            # Positive growth deltas sorted descending:
+            # generic/006 (before generic/007): +6300000 KiB;
+            # generic/002..generic/004 (before generic/005): +1200000 KiB;
+            # generic/001 (before generic/002): +700000 KiB. Negative delta (generic/005) ignored.
+            self.assertEqual(len(s.top_growth), 3)
+            self.assertEqual(s.top_growth[0].first_test, "generic/006")
+            self.assertEqual(s.top_growth[0].last_test, "generic/006")
+            self.assertEqual(s.top_growth[0].observed_before, "generic/007")
+            self.assertEqual(s.top_growth[0].delta_kb, 6300000)
+            self.assertEqual(s.top_growth[1].first_test, "generic/002")
+            self.assertEqual(s.top_growth[1].last_test, "generic/004")
+            self.assertEqual(s.top_growth[1].observed_before, "generic/005")
+            self.assertEqual(s.top_growth[1].delta_kb, 1200000)
+            self.assertEqual(
+                s.top_growth[1].format_short(),
+                "generic/002..generic/004 (+1171 MiB)",
+            )
+            self.assertEqual(s.top_growth[2].first_test, "generic/001")
+            self.assertEqual(s.top_growth[2].last_test, "generic/001")
+            self.assertEqual(s.top_growth[2].observed_before, "generic/002")
+            self.assertEqual(s.top_growth[2].delta_kb, 700000)
+
+            debris_bin = BIN_DIR / "test-dir-debris"
+            env = py_env()
+            res = subprocess.run(
+                [sys.executable, str(debris_bin), str(usage)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Mounted samples: 6 (unmounted: 2)", res.stdout)
+            self.assertIn("Peak used:       7910 MiB (8100000 KiB) (after generic/006, before generic/007)", res.stdout)
+            self.assertIn("Probe failures:  2 (enospc/eio; first before generic/007)", res.stdout)
+            self.assertIn("during generic/002..generic/004 (observed before generic/005)", res.stdout)
+            self.assertIn("during generic/001 (observed before generic/002)", res.stdout)
+
+            res_bad = subprocess.run(
+                [sys.executable, str(debris_bin), str(t / "missing")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+
+    def test_space_skip_matching_dax_suppression_and_overlay_prefix(self):
+        import test_dir_usage as tdu
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Overlay config: config has TEST_DIR=/xt-vdd, skip message cites /xt-vdd/ovl-mnt.
+            ovl_dir = t / "ovl"
+            self._write_suite(
+                ovl_dir,
+                "xfs:overlay/small",
+                test_dir="/xt-vdd",
+                test_dev="/dev/mapper/xt-vdd",
+                tests=5,
+                skipped=5,
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="generic/701" time="0">'
+                    '<skipped message="This test requires at least 5GB free on /xt-vdd/ovl-mnt to run"/></testcase>\n'
+                    '  <testcase classname="xfstests.global" name="generic/701" time="0">'
+                    '<skipped message="This test requires at least 5GB free on /xt-vdd/ovl-mnt to run"/></testcase>\n'
+                    '  <testcase classname="xfstests.global" name="generic/038" time="0">'
+                    '<skipped message="This test requires at least 10GB free on /xt-vdc/ovl-mnt to run"/></testcase>\n'
+                    '  <testcase classname="xfstests.global" name="generic/694" time="0">'
+                    '<skipped message="This test requires at least 4GB free on /xt-vdd2 to run"/></testcase>\n'
+                    '  <testcase classname="xfstests.global" name="xfs/144" time="0">'
+                    '<skipped message="This test requires at least 3GB free on /xt-vdd to run"/></testcase>\n'
+                ),
+            )
+            ts = JUnitXml.fromfile(str(ovl_dir / "results.xml"))
+            # With 8 GiB total_kb, 5GB and 3GB skips on /xt-vdd* are reported (deduped),
+            # /xt-vdc and /xt-vdd2 are ignored.
+            self.assertEqual(
+                tdu.find_test_dir_space_skips(ts, str(ovl_dir), total_kb=8192000),
+                [("generic/701", 5), ("xfs/144", 3)],
+            )
+            # With 4 GiB total_kb, 5GB is suppressed (>= total_kb) while 3GB stays.
+            self.assertEqual(
+                tdu.find_test_dir_space_skips(ts, str(ovl_dir), total_kb=4062912),
+                [("xfs/144", 3)],
+            )
+
+            # DAX config without test-dir-usage: /dev/pmem0 suppresses >=4GB skips.
+            dax_dir = t / "dax"
+            self._write_suite(
+                dax_dir,
+                "ext4/dax",
+                test_dir="/xt-vdd",
+                test_dev="/dev/pmem0",
+                tests=2,
+                skipped=2,
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="generic/694" time="0">'
+                    '<skipped message="This test requires at least 4GB free on /xt-vdd to run"/></testcase>\n'
+                    '  <testcase classname="xfstests.global" name="generic/701" time="0">'
+                    '<skipped message="This test requires at least 5GB free on /xt-vdd to run"/></testcase>\n'
+                ),
+            )
+            dax_ts = JUnitXml.fromfile(str(dax_dir / "results.xml"))
+            self.assertEqual(
+                tdu.find_test_dir_space_skips(dax_ts, str(dax_dir), total_kb=None),
+                [],
+            )
+
+            # KVM 5 GiB config without test-dir-usage: /dev/vdb skips ARE reported.
+            kvm_dir = t / "kvm"
+            self._write_suite(
+                kvm_dir,
+                "ext4/4k",
+                test_dir="/vdb",
+                test_dev="/dev/vdb",
+                tests=1,
+                skipped=1,
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="generic/701" time="0">'
+                    '<skipped message="This test requires at least 5GB free on /vdb to run"/></testcase>\n'
+                ),
+            )
+            kvm_ts = JUnitXml.fromfile(str(kvm_dir / "results.xml"))
+            self.assertEqual(
+                tdu.find_test_dir_space_skips(kvm_ts, str(kvm_dir), total_kb=None),
+                [("generic/701", 5)],
+            )
+
+    def test_gen_results_summary_direct_and_ltm_banners_and_no_false_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # 1) Clean direct run: no warning or alert lines.
+            clean_dir = t / "clean"
+            res_clean = clean_dir / "ext4" / "results-4k"
+            self._write_suite(
+                res_clean,
+                "ext4/4k",
+                tests=1,
+                testcases_xml='  <testcase classname="xfstests.global" name="generic/001" time="5"/>\n',
+            )
+            (res_clean / "test-dir-usage").write_text(
+                "1000 generic/001 ok total=8192000 used=228000 avail=7553000\n",
+                encoding="utf-8",
+            )
+            clean_rep = clean_dir / "report"
+            clean_xml = clean_dir / "merged.xml"
+            clean_fail = clean_dir / "report.failed"
+            grs.gen_results_summary(
+                str(clean_dir), str(clean_rep), str(clean_xml), fail_fn=str(clean_fail)
+            )
+            clean_text = clean_rep.read_text(encoding="utf-8")
+            self.assertNotIn("WARNING:", clean_text)
+            self.assertNotIn("TEST_DIR alerts:", clean_text)
+            self.assertFalse(clean_fail.exists())
+            self.assertNotIn("TEST_DIR_", clean_xml.read_text(encoding="utf-8"))
+
+            # 2) Direct run with hard probe failure but passing tests: banner printed,
+            #    report.failed NOT created (D8), no extra XML properties (P2).
+            direct_dir = t / "direct"
+            res_dir = direct_dir / "xfs" / "results-v4"
+            self._write_suite(
+                res_dir,
+                "xfs/v4",
+                tests=2,
+                test_dir="/xt-vdd",
+                test_dev="/dev/mapper/xt-vdd",
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="generic/476" time="5"/>\n'
+                    '  <testcase classname="xfstests.global" name="xfs/525" time="5"/>\n'
+                ),
+            )
+            (res_dir / "test-dir-usage").write_text(
+                "1000 generic/476 ok total=8192000 used=200000 avail=7992000\n"
+                "1010 xfs/525 enospc total=8192000 used=8192000 avail=0\n",
+                encoding="utf-8",
+            )
+            direct_rep = direct_dir / "report"
+            direct_xml = direct_dir / "merged.xml"
+            direct_fail = direct_dir / "report.failed"
+            grs.gen_results_summary(
+                str(direct_dir), str(direct_rep), str(direct_xml), fail_fn=str(direct_fail)
+            )
+            direct_text = direct_rep.read_text(encoding="utf-8")
+            self.assertIn(
+                "** WARNING: TEST_DIR health probe failed: enospc (1 test, first before xfs/525; min avail 0 MiB, peak used 8000/8000 MiB) **",
+                direct_text,
+            )
+            self.assertIn(
+                "**   Top TEST_DIR growth: generic/476 (+7804 MiB) **",
+                direct_text,
+            )
+            self.assertIn(
+                "** TEST_DIR alerts: 1 config (xfs/v4: enospc before xfs/525) **",
+                direct_text,
+            )
+            self.assertFalse(direct_fail.exists(), "probe warning alone must not touch report.failed")
+            self.assertNotIn("TEST_DIR_", direct_xml.read_text(encoding="utf-8"))
+
+            # 3) LTM multi-shard run: space skip + hard failure + suppressed DAX + ignored scratch skip.
+            ltm_dir = t / "ltm"
+            ltm_dir.mkdir()
+            (ltm_dir / "ltm-run-stats").write_text(
+                'TESTRUNID: ltm-20261201\nCMDLINE: "-c ext4/all -g auto"\n',
+                encoding="utf-8",
+            )
+            # Shard aa: ext4/64k skipped generic/701 (5GB) with debris growth
+            s_aa = ltm_dir / "aa" / "ext4" / "results-64k"
+            self._write_suite(
+                s_aa,
+                "ext4/64k",
+                hostname="xfstests-ltm-aa",
+                tests=2,
+                skipped=1,
+                test_dir="/xt-vdd",
+                test_dev="/dev/mapper/xt-vdd",
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="ext4/045" time="5"/>\n'
+                    '  <testcase classname="xfstests.global" name="generic/701" time="0">'
+                    '<skipped message="This test requires at least 5GB free on /xt-vdd to run"/></testcase>\n'
+                ),
+            )
+            (s_aa / "test-dir-usage").write_text(
+                "1000 ext4/043 ok total=8192000 used=300000 avail=7480000\n"
+                "1010 ext4/045 unmounted total=- used=- avail=-\n"
+                "1020 generic/701 ok total=8192000 used=3100000 avail=4680000\n",
+                encoding="utf-8",
+            )
+            # Shard ab: xfs/v4 enospc
+            s_ab = ltm_dir / "ab" / "xfs" / "results-v4"
+            self._write_suite(
+                s_ab,
+                "xfs/v4",
+                hostname="xfstests-ltm-ab",
+                tests=1,
+                failures=1,
+                test_dir="/xt-vdd",
+                test_dev="/dev/mapper/xt-vdd",
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="xfs/525" time="2">'
+                    '<failure message="output mismatch"/></testcase>\n'
+                ),
+            )
+            (s_ab / "test-dir-usage").write_text(
+                "1000 xfs/525 enospc total=8192000 used=8192000 avail=0\n",
+                encoding="utf-8",
+            )
+            # Shard ac: ext4/dax 4 GiB /dev/pmem0 skips (must be suppressed)
+            s_ac = ltm_dir / "ac" / "ext4" / "results-dax"
+            self._write_suite(
+                s_ac,
+                "ext4/dax",
+                hostname="xfstests-ltm-ac",
+                tests=2,
+                skipped=2,
+                test_dir="/xt-vdd",
+                test_dev="/dev/pmem0",
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="generic/694" time="0">'
+                    '<skipped message="This test requires at least 4GB free on /xt-vdd to run"/></testcase>\n'
+                    '  <testcase classname="xfstests.global" name="generic/701" time="0">'
+                    '<skipped message="This test requires at least 5GB free on /xt-vdd to run"/></testcase>\n'
+                ),
+            )
+            (s_ac / "test-dir-usage").write_text(
+                "1000 generic/694 ok total=4062912 used=200000 avail=3660000\n",
+                encoding="utf-8",
+            )
+            # Shard ad: ext4/4k scratch skip on /xt-vdc (must be ignored)
+            s_ad = ltm_dir / "ad" / "ext4" / "results-4k"
+            self._write_suite(
+                s_ad,
+                "ext4/4k",
+                hostname="xfstests-ltm-ad",
+                tests=1,
+                skipped=1,
+                test_dir="/xt-vdb",
+                test_dev="/dev/mapper/xt-vdb",
+                scratch_mnt="/xt-vdc",
+                testcases_xml=(
+                    '  <testcase classname="xfstests.global" name="generic/038" time="0">'
+                    '<skipped message="This test requires at least 10GB free on /xt-vdc to run"/></testcase>\n'
+                ),
+            )
+
+            ltm_rep = ltm_dir / "report"
+            ltm_fail = ltm_dir / "report.failed"
+            grs.gen_results_summary(str(ltm_dir), str(ltm_rep), fail_fn=str(ltm_fail))
+            ltm_text = ltm_rep.read_text(encoding="utf-8")
+            self.assertIn(
+                "** WARNING: skipped for lack of space on TEST_DIR: generic/701 (needs 5GB) **",
+                ltm_text,
+            )
+            self.assertIn(
+                "**   Top TEST_DIR growth: ext4/043..ext4/045 (+2734 MiB) **",
+                ltm_text,
+            )
+            self.assertIn(
+                "** WARNING: TEST_DIR health probe failed: enospc (1 test, first before xfs/525;",
+                ltm_text,
+            )
+            self.assertIn(
+                "** TEST_DIR alerts: 2 configs (ext4/64k: skipped generic/701 [5GB]; xfs/v4: enospc before xfs/525) **",
+                ltm_text,
+            )
+            self.assertNotIn("ext4/dax:", ltm_text.split("TEST_DIR alerts:")[1])
+            self.assertNotIn("ext4/4k:", ltm_text.split("TEST_DIR alerts:")[1])
+            self.assertTrue(ltm_fail.exists(), "xfs/525 failure must still create report.failed")
+
+    def test_runtests_writes_test_dir_usage_summary_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = TestApplianceScriptsOffline()._build_sandbox(Path(tmp))
+            # Make stub ./check emit a test-dir-usage log alongside result.xml.
+            check_sh = Path(sb["env"]["XFSTESTS_DIR"]) / "check"
+            check_src = check_sh.read_text(encoding="utf-8")
+            inject = (
+                'cat > "$RESULT_BASE/test-dir-usage" <<\'TDUEOF\'\n'
+                '1000 generic/001 ok total=8192000 used=200000 avail=7580000\n'
+                '1010 generic/002 ok total=8192000 used=400000 avail=7380000\n'
+                'TDUEOF\n'
+            )
+            check_sh.write_text(
+                check_src.replace('cat > "$RESULT_BASE/result.xml"', inject + 'cat > "$RESULT_BASE/result.xml"', 1),
+                encoding="utf-8",
+            )
+            env = sb["env"].copy()
+            env.update({"FSTESTCFG": "ext4/4k", "FSTESTSET": "generic/001"})
+            res = subprocess.run(
+                ["bash", str(RUNTESTS_SH)], env=env, capture_output=True, text=True
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            summary_file = sb["results"] / "ext4" / "results-4k" / "test-dir-usage.summary"
+            self.assertTrue(summary_file.is_file(), "runtests.sh did not generate test-dir-usage.summary")
+            summary_txt = summary_file.read_text(encoding="utf-8")
+            self.assertIn("Mounted samples: 2 (unmounted: 0)", summary_txt)
+            self.assertIn("generic/001", summary_txt)
 
 
 if __name__ == "__main__":
