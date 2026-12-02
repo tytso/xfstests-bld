@@ -304,5 +304,189 @@ class TestParseCliStallGateAndNoPerTestTimeout(unittest.TestCase):
             self.assertEqual(opts.get("monitor_timeout"), "45m")
 
 
+class TestGceLoggerTestDirProbe(unittest.TestCase):
+    def _setup_probe_env(
+        self,
+        tmp: Path,
+        mounted: bool = True,
+        df_vals: tuple[int, int, int] = (8192000, 500000, 7280000),
+        write_error: str | None = None,
+        fstyp: str = "ext4",
+        cfg: str = "ext4/4k",
+    ):
+        base = TestGceLoggerConsoleEvents()
+        env, run_dir, results, result_base, console, meta_log, syslog_log = base._setup_env(
+            tmp, flavor="lockdep"
+        )
+        (run_dir / "fstest-config").write_text(f"{cfg}\n", encoding="utf-8")
+        (result_base / "rpt_status").write_text("1/1\n", encoding="utf-8")
+        (result_base / "tests-to-run").write_text(
+            "generic/001\ngeneric/002\ngeneric/003\n", encoding="utf-8"
+        )
+        test_dir = tmp / "xt-vdb"
+        test_dir.mkdir(parents=True, exist_ok=True)
+
+        stub_mp = tmp / "bin" / "mountpoint"
+        make_executable(
+            stub_mp,
+            f"#!/bin/bash\nexit {0 if mounted else 1}\n",
+        )
+        stub_df = tmp / "bin" / "df"
+        total_kb, used_kb, avail_kb = df_vals
+        make_executable(
+            stub_df,
+            "#!/bin/bash\n"
+            "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+            f"echo '/dev/mapper/xt-vdb {total_kb} {used_kb} {avail_kb} 10% {test_dir}'\n",
+        )
+        env["TEST_DIR"] = str(test_dir)
+        env["FSTYP"] = fstyp
+        env["MOUNTPOINT_CMD"] = str(stub_mp)
+        env["DF_CMD"] = str(stub_df)
+        if write_error is not None:
+            stub_write = tmp / "bin" / "probe-write"
+            make_executable(
+                stub_write,
+                f"#!/bin/bash\nprintf '%s\\n' {write_error!r} >&2\nexit 1\n",
+            )
+            env["TEST_DIR_PROBE_WRITE_CMD"] = str(stub_write)
+        else:
+            env.pop("TEST_DIR_PROBE_WRITE_CMD", None)
+        return env, run_dir, result_base, test_dir, console
+
+    def test_ok_and_unmounted_and_no_probe_on_post_test_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            env, _, result_base, test_dir, console = self._setup_probe_env(
+                t, mounted=True, df_vals=(8192000, 228000, 7553000)
+            )
+            subprocess.run(
+                [str(GCE_LOGGER), "run xfstest generic/001"], env=env, check=True
+            )
+            # Builtin write probe must leave no leftover probe files.
+            self.assertEqual(list(test_dir.iterdir()), [])
+
+            # Flip mountpoint stub to unmounted for next test.
+            make_executable(t / "bin" / "mountpoint", "#!/bin/bash\nexit 1\n")
+            subprocess.run(
+                [str(GCE_LOGGER), "run xfstest generic/002"], env=env, check=True
+            )
+
+            # post-test cleanup must not append a usage line.
+            make_executable(t / "bin" / "mountpoint", "#!/bin/bash\nexit 0\n")
+            subprocess.run(
+                [str(GCE_LOGGER), "post-test cleanup"], env=env, check=True
+            )
+
+            usage_lines = (result_base / "test-dir-usage").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(usage_lines), 2, f"unexpected usage lines: {usage_lines}")
+            self.assertRegex(
+                usage_lines[0],
+                r"^[0-9]+ generic/001 ok total=8192000 used=228000 avail=7553000$",
+            )
+            self.assertRegex(
+                usage_lines[1],
+                r"^[0-9]+ generic/002 unmounted total=- used=- avail=-$",
+            )
+            # Neither ok nor unmounted may emit kind=warn.
+            console_lines = console.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any("kind=warn" in l for l in console_lines), console_lines)
+
+    def test_avail_zero_classified_as_enospc_even_if_root_write_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            env, _, result_base, _, console = self._setup_probe_env(
+                t, mounted=True, df_vals=(8192000, 7782400, 0), write_error=None
+            )
+            subprocess.run(
+                [str(GCE_LOGGER), "run xfstest xfs/525"], env=env, check=True
+            )
+            usage = (result_base / "test-dir-usage").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(usage), 1)
+            self.assertRegex(
+                usage[0],
+                r"^[0-9]+ xfs/525 enospc total=8192000 used=7782400 avail=0$",
+            )
+            warn_lines = [
+                l for l in console.read_text(encoding="utf-8").splitlines()
+                if "kind=warn" in l
+            ]
+            self.assertEqual(len(warn_lines), 1)
+            self.assertRegex(
+                warn_lines[0],
+                r"^GCE-XFSTESTS-EVENT: v1 kind=warn ts=[0-9]+ cfg=ext4/4k flavor=lockdep test=xfs/525 reason=test_dir_enospc \| [0-9]{2}:[0-9]{2} ext4/4k TEST_DIR enospc \(avail=0KiB used=7782400KiB total=8192000KiB before xfs/525\)$",
+            )
+
+    def test_write_error_classification(self):
+        cases = [
+            ("bash: probe: No space left on device", "enospc"),
+            ("bash: probe: Read-only file system", "erofs"),
+            ("bash: probe: Input/output error", "eio"),
+            ("bash: probe: Structure needs cleaning", "efsclean"),
+            ("bash: probe: Permission denied", "error"),
+        ]
+        for err_text, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                env, _, result_base, _, console = self._setup_probe_env(
+                    t, mounted=True, write_error=err_text
+                )
+                subprocess.run(
+                    [str(GCE_LOGGER), "run xfstest generic/010"], env=env, check=True
+                )
+                usage = (result_base / "test-dir-usage").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(usage), 1)
+                self.assertIn(f" generic/010 {expected} ", usage[0])
+                warn_lines = [
+                    l for l in console.read_text(encoding="utf-8").splitlines()
+                    if "kind=warn" in l
+                ]
+                self.assertEqual(len(warn_lines), 1)
+                self.assertIn(f"reason=test_dir_{expected} ", warn_lines[0])
+
+    def test_skips_non_block_fstypes(self):
+        for fstyp in ("nfs", "cifs", "9p", "virtiofs", "fuse", "tmpfs", "local"):
+            with self.subTest(fstyp=fstyp), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                env, _, result_base, _, console = self._setup_probe_env(
+                    t, mounted=True, write_error="Input/output error", fstyp=fstyp
+                )
+                subprocess.run(
+                    [str(GCE_LOGGER), "run xfstest generic/001"], env=env, check=True
+                )
+                self.assertFalse((result_base / "test-dir-usage").exists())
+                self.assertFalse(
+                    any("kind=warn" in l for l in console.read_text(encoding="utf-8").splitlines())
+                )
+
+    def test_single_warn_per_config_and_reset_on_setup_or_config_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            env, run_dir, result_base, _, console = self._setup_probe_env(
+                t, mounted=True, write_error="No space left on device", cfg="ext4/4k"
+            )
+            # Two failures in ext4/4k: both logged to test-dir-usage, only one kind=warn.
+            subprocess.run([str(GCE_LOGGER), "run xfstest generic/001"], env=env, check=True)
+            subprocess.run([str(GCE_LOGGER), "run xfstest generic/002"], env=env, check=True)
+            warns = [l for l in console.read_text(encoding="utf-8").splitlines() if "kind=warn" in l]
+            self.assertEqual(len(warns), 1)
+            self.assertEqual(
+                len((result_base / "test-dir-usage").read_text(encoding="utf-8").splitlines()), 2
+            )
+
+            # setup config clears the gate so a subsequent failure warns again.
+            subprocess.run([str(GCE_LOGGER), "setup config"], env=env, check=True)
+            subprocess.run([str(GCE_LOGGER), "run xfstest generic/003"], env=env, check=True)
+            warns = [l for l in console.read_text(encoding="utf-8").splitlines() if "kind=warn" in l]
+            self.assertEqual(len(warns), 2)
+
+            # Switching fstest-config without setup config also emits a fresh warn.
+            (run_dir / "fstest-config").write_text("ext4/1k\n", encoding="utf-8")
+            subprocess.run([str(GCE_LOGGER), "run xfstest generic/001"], env=env, check=True)
+            warns = [l for l in console.read_text(encoding="utf-8").splitlines() if "kind=warn" in l]
+            self.assertEqual(len(warns), 3)
+            self.assertIn("cfg=ext4/1k ", warns[2])
+
+
 if __name__ == "__main__":
     unittest.main()

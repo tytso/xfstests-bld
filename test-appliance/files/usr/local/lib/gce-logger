@@ -11,6 +11,59 @@ GCE_CONSOLE=${GCE_CONSOLE:-/dev/console}
 GCE_ADD_METADATA=${GCE_ADD_METADATA:-/usr/local/lib/gce-add-metadata}
 SYNCFS_BIN=${SYNCFS_BIN:-/root/xfstests/bin/syncfs}
 LOGGER_CMD=${LOGGER_CMD:-logger}
+MOUNTPOINT_CMD=${MOUNTPOINT_CMD:-mountpoint}
+DF_CMD=${DF_CMD:-df}
+TEST_DIR_PROBE_WRITE_CMD=${TEST_DIR_PROBE_WRITE_CMD:-}
+
+probe_test_dir() {
+    td_state=unknown
+    td_total=-
+    td_used=-
+    td_avail=-
+    case "${FSTYP:-}" in
+	nfs|cifs|9p|virtiofs|fuse|tmpfs|local)
+	    return 1
+	    ;;
+    esac
+    test -n "${TEST_DIR:-}" -a -d "${TEST_DIR:-}" || return 1
+    if ! "$MOUNTPOINT_CMD" -q "$TEST_DIR" 2>/dev/null ; then
+	td_state=unmounted
+	return 0
+    fi
+    local df_line
+    if df_line=$("$DF_CMD" -kP "$TEST_DIR" 2>/dev/null | awk 'NR==2 {print $2, $3, $4}') && \
+       test -n "$df_line" ; then
+	read -r td_total td_used td_avail <<< "$df_line"
+	[[ "$td_total" =~ ^[0-9]+$ ]] || td_total=-
+	[[ "$td_used" =~ ^[0-9]+$ ]] || td_used=-
+	[[ "$td_avail" =~ ^[0-9]+$ ]] || td_avail=-
+    fi
+    local p="$TEST_DIR/.gce-xfstests-probe.$$" err rc
+    if test -n "$TEST_DIR_PROBE_WRITE_CMD" ; then
+	err=$("$TEST_DIR_PROBE_WRITE_CMD" "$p" 2>&1)
+	rc=$?
+    else
+	err=$( { printf '%4096s' '' > "$p"; } 2>&1 )
+	rc=$?
+    fi
+    rm -f "$p" 2>/dev/null || true
+    if test "$rc" -eq 0 ; then
+	if [[ "$td_avail" =~ ^[0-9]+$ ]] && test "$td_avail" -eq 0 ; then
+	    td_state=enospc
+	else
+	    td_state=ok
+	fi
+    else
+	case "$err" in
+	    *"No space left"*)            td_state=enospc ;;
+	    *"Read-only"*)                td_state=erofs ;;
+	    *"Input/output"*)             td_state=eio ;;
+	    *"Structure needs cleaning"*) td_state=efsclean ;;
+	    *)                            td_state=error ;;
+	esac
+    fi
+    return 0
+}
 
 FORCE=
 if test "$1" = "--force" ; then
@@ -29,6 +82,13 @@ hhmm=$(date -d "@$ts" +%H:%M 2>/dev/null || date +%H:%M)
 is_test=
 test_name=
 progress_str=
+td_state=
+td_total=-
+td_used=-
+td_avail=-
+if test "$raw_msg" = "setup config" ; then
+    rm -f "$RUN_DIR/test-dir-probe-warned"
+fi
 status=$(printf '%s' "$raw_msg" | sed -e 's/^run xfstest //')
 if printf '%s' "$raw_msg" | grep -q "^run xfstest "
 then
@@ -65,7 +125,14 @@ then
     fi
     status="$progress_str $status"
 
-    # sync completed and last-test-start files
+    if test -n "$test_name" -a -n "${RESULT_BASE:-}" -a -d "$RESULT_BASE" && \
+       probe_test_dir ; then
+	printf '%s %s %s total=%s used=%s avail=%s\n' \
+	    "$ts" "$test_name" "$td_state" "$td_total" "$td_used" "$td_avail" \
+	    >> "$RESULT_BASE/test-dir-usage" 2>/dev/null || true
+    fi
+
+    # sync completed, last-test-start, and test-dir-usage files
     test -x "$SYNCFS_BIN" && "$SYNCFS_BIN" "$RESULT_BASE"
 fi
 
@@ -89,6 +156,24 @@ if test -n "$GCE_CONSOLE" -a -w "$GCE_CONSOLE" ; then
 	printf 'GCE-XFSTESTS-EVENT: v1 kind=test ts=%s cfg=%s flavor=%s test=%s progress=%s | %s %s\n' \
 	    "$ts" "${cfg:--}" "${flavor:--}" "${test_name:--}" "${progress_str:---%}" "$hhmm" "$status" \
 	    >> "$GCE_CONSOLE" 2>/dev/null || true
+	case "$td_state" in
+	    enospc|erofs|eio|efsclean|error)
+		warn_cfg="${cfg:--}"
+		prev_warn_cfg=
+		if test -f "$RUN_DIR/test-dir-probe-warned" ; then
+		    prev_warn_cfg="$(tr -d '\r\n' < "$RUN_DIR/test-dir-probe-warned" 2>/dev/null)"
+		fi
+		if test "$prev_warn_cfg" != "$warn_cfg" ; then
+		    if test -d "$RUN_DIR" ; then
+			printf '%s\n' "$warn_cfg" > "$RUN_DIR/test-dir-probe-warned" 2>/dev/null || true
+		    fi
+		    printf 'GCE-XFSTESTS-EVENT: v1 kind=warn ts=%s cfg=%s flavor=%s test=%s reason=test_dir_%s | %s %s TEST_DIR %s (avail=%sKiB used=%sKiB total=%sKiB before %s)\n' \
+			"$ts" "$warn_cfg" "${flavor:--}" "${test_name:--}" "$td_state" \
+			"$hhmm" "$warn_cfg" "$td_state" "$td_avail" "$td_used" "$td_total" "${test_name:--}" \
+			>> "$GCE_CONSOLE" 2>/dev/null || true
+		fi
+		;;
+	esac
     else
 	printf 'GCE-XFSTESTS-EVENT: v1 kind=status ts=%s cfg=%s flavor=%s | %s %s\n' \
 	    "$ts" "${cfg:--}" "${flavor:--}" "$hhmm" "$status" \
