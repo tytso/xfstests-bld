@@ -163,3 +163,27 @@ func TestSerialScannerFallbackKmsgAndBootBannerAndChronology(t *testing.T) {
 		t.Errorf("event 3: want kmsg generic/002, got %+v", evs[3])
 	}
 }
+
+func TestSerialScannerWarnEvents(t *testing.T) {
+	var sc SerialScanner
+	chunk := strings.Join([]string{
+		"GCE-XFSTESTS-EVENT: v1 kind=warn ts=1764398600 cfg=xfs/v4 flavor=lockdep test=xfs/525 reason=test_dir_enospc | 14:24 xfs/v4 TEST_DIR enospc (avail=0KiB used=8192000KiB total=8192000KiB before xfs/525)",
+		"GCE-XFSTESTS-EVENT: v1 kind=warn ts=1764398601 cfg=xfs/v4 flavor=- test=xfs/526 reason=test_dir_eio |   ",
+		"GCE-XFSTESTS-EVENT: v1 kind=warn ts=1764398602 cfg=ext4/4k flavor=- test=generic/001 reason=test_dir_error | 14:25 Oops: harmless warn text",
+		"",
+	}, "\n")
+	evs := sc.Feed(chunk)
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 warn events (empty display dropped), got %d: %+v", len(evs), evs)
+	}
+	e0 := evs[0]
+	if e0.Kind != SerialEventWarn || e0.Config != "xfs/v4" || e0.Flavor != "lockdep" ||
+		e0.TestName != "xfs/525" || e0.Reason != "test_dir_enospc" ||
+		!strings.Contains(e0.Display, "TEST_DIR enospc") {
+		t.Fatalf("unexpected warn event 0: %+v", e0)
+	}
+	e1 := evs[1]
+	if e1.Kind != SerialEventWarn || e1.Reason != "test_dir_error" {
+		t.Fatalf("expected structured warn (not kernel oops) for event 1, got %+v", e1)
+	}
+}

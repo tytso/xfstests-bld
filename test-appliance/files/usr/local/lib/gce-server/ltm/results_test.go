@@ -1090,3 +1090,107 @@ func TestEnrichBisectorProgress(t *testing.T) {
 		}
 	}
 }
+
+func TestGenResultsSummaryTestDirWarningFallbackAndNoDup(t *testing.T) {
+	setupRealSummaryTool(t)
+
+	// Subtest 1: Shard dies without results.xml after emitting kind=warn ->
+	// aggDir/report includes TEST_DIR warning in problemLines.
+	t.Run("MissingResultsIncludesSerialWarning", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		sharder := &ShardScheduler{
+			testID:        "td-miss",
+			origCmd:       "gce-xfstests ltm -c xfs/v4 -g auto",
+			kernelVersion: "6.14.0",
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        filepath.Join(dir, "agg") + "/",
+		}
+		shard := &ShardWorker{
+			sharder:           sharder,
+			shardID:           "aa",
+			name:              "xfstests-ltm-td-miss-aa",
+			config:            "xfs/v4",
+			vmStatus:          "14:24 xfs/v4 50% xfs/525",
+			testsStarted:      true,
+			sawTestDirWarning: true,
+			testDirWarnings:   []string{"14:24 xfs/v4 TEST_DIR enospc (avail=0KiB used=8192000KiB total=8192000KiB before xfs/525)"},
+			log:               log.WithField("shardID", "aa"),
+		}
+		sharder.shards = []*ShardWorker{shard}
+		if err := os.MkdirAll(sharder.aggDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		shard.handleMissingTarball()
+		sharder.genResultsSummary()
+
+		repBytes, err := os.ReadFile(filepath.Join(sharder.aggDir, "report"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep := string(repBytes)
+		if !strings.Contains(rep, "TEST_DIR warning: shard aa: 14:24 xfs/v4 TEST_DIR enospc") {
+			t.Fatalf("expected TEST_DIR warning fallback in report:\n%s", rep)
+		}
+	})
+
+	// Subtest 2: Shard produced results.xml + test-dir-usage -> gen_results_summary
+	// renders the per-config banner and sharder does NOT duplicate it in problemLines.
+	t.Run("PresentResultsDoesNotDuplicateSerialWarning", func(t *testing.T) {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		defer logging.CloseLog(log)
+
+		aggDir := filepath.Join(dir, "agg") + "/"
+		resDir := filepath.Join(aggDir, "aa", "xfs", "results-v4")
+		writeTestResultsXML(t, filepath.Join(resDir, "results.xml"),
+			"xfstests-ltm-td-ok-aa", "xfs/v4",
+			`  <testcase classname="xfstests.global" name="xfs/525" time="2"><failure message="enospc"/></testcase>`)
+		if err := os.WriteFile(filepath.Join(resDir, "test-dir-usage"),
+			[]byte("1000 xfs/525 enospc total=8192000 used=8192000 avail=0\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(aggDir, "aa", "fstest-completed"),
+			[]byte("xfs/v4\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		sharder := &ShardScheduler{
+			testID:        "td-ok",
+			origCmd:       "gce-xfstests ltm -c xfs/v4 -g auto",
+			kernelVersion: "6.14.0",
+			log:           log,
+			logDir:        dir + "/",
+			aggDir:        aggDir,
+		}
+		shard := &ShardWorker{
+			sharder:           sharder,
+			shardID:           "aa",
+			name:              "xfstests-ltm-td-ok-aa",
+			config:            "xfs/v4",
+			vmStatus:          "finished",
+			testsStarted:      true,
+			sawTestDirWarning: true,
+			testDirWarnings:   []string{"14:24 xfs/v4 TEST_DIR enospc (avail=0KiB used=8192000KiB total=8192000KiB before xfs/525)"},
+			log:               log.WithField("shardID", "aa"),
+		}
+		sharder.shards = []*ShardWorker{shard}
+		sharder.createRunStats()
+		sharder.genResultsSummary()
+
+		repBytes, err := os.ReadFile(filepath.Join(aggDir, "report"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep := string(repBytes)
+		if !strings.Contains(rep, "** WARNING: TEST_DIR health probe failed: enospc") {
+			t.Fatalf("expected gen_results_summary banner in report:\n%s", rep)
+		}
+		if strings.Contains(rep, "TEST_DIR warning: shard aa:") {
+			t.Fatalf("unexpected duplicate serial TEST_DIR warning in report:\n%s", rep)
+		}
+	})
+}

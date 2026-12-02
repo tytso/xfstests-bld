@@ -102,6 +102,8 @@ type ShardWorker struct {
 	currentTimeout     time.Duration
 	currentTimeoutSrc  string
 	sawKernelAnomaly   bool
+	sawTestDirWarning  bool
+	testDirWarnings    []string
 	lastAnomalySummary string
 	eventHistory       []shardEventRecord
 
@@ -882,6 +884,21 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 				state.activeAnomaly = nil
 			}
 
+		case SerialEventWarn:
+			log.WithFields(logrus.Fields{
+				"cfg":    ev.Config,
+				"test":   ev.TestName,
+				"reason": ev.Reason,
+				"msg":    ev.Display,
+			}).Warn("Observed TEST_DIR warning on serial console")
+			shard.mu.Lock()
+			shard.sawTestDirWarning = true
+			if len(shard.testDirWarnings) < 16 {
+				shard.testDirWarnings = append(shard.testDirWarnings, ev.Display)
+			}
+			shard.mu.Unlock()
+			shard.recordEvent(now, "TEST_DIR warning: "+ev.Display)
+
 		case SerialEventKmsgTestStart:
 			shard.mu.Lock()
 			if shard.serialEventsSeen {
@@ -1294,6 +1311,7 @@ func (shard *ShardWorker) evaluateUnpackedResults(resultsDir string, checkReboot
 	keepSerial := hasRebootErrors ||
 		shard.vmTimeout ||
 		shard.sawKernelAnomaly ||
+		shard.sawTestDirWarning ||
 		len(inspection.missingConfigs) > 0 ||
 		len(inspection.incompleteConfigs) > 0 ||
 		len(inspection.setupErrors) > 0 ||

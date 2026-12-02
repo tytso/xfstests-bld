@@ -15,6 +15,7 @@ const (
 	SerialEventKmsgTestStart
 	SerialEventBootBanner
 	SerialEventAnomaly
+	SerialEventWarn
 )
 
 // AnomalyKind identifies a fatal or stall-indicating kernel message observed
@@ -43,6 +44,7 @@ type SerialEvent struct {
 	Progress  string
 	Timestamp int64
 	Display   string
+	Reason    string
 	Anomaly   AnomalyKind
 	RawLine   string
 }
@@ -228,7 +230,7 @@ func parseStructuredEvent(afterPrefix string, rawLine string) (SerialEvent, bool
 		return SerialEvent{}, false
 	}
 
-	var kind, cfg, flavor, testName, progress string
+	var kind, cfg, flavor, testName, progress, reason string
 	var hasFlavor bool
 	var ts int64
 	for _, tok := range fields[1:] {
@@ -258,6 +260,10 @@ func parseStructuredEvent(afterPrefix string, rawLine string) (SerialEvent, bool
 			if v != "-" {
 				progress = v
 			}
+		case "reason":
+			if v != "-" {
+				reason = v
+			}
 		}
 	}
 
@@ -270,6 +276,7 @@ func parseStructuredEvent(afterPrefix string, rawLine string) (SerialEvent, bool
 		Progress:  progress,
 		Timestamp: ts,
 		Display:   display,
+		Reason:    reason,
 		RawLine:   truncateForLog(rawLine),
 	}
 
@@ -285,6 +292,12 @@ func parseStructuredEvent(afterPrefix string, rawLine string) (SerialEvent, bool
 			return SerialEvent{}, false
 		}
 		ev.Kind = SerialEventStatus
+		return ev, true
+	case "warn":
+		if display == "" {
+			return SerialEvent{}, false
+		}
+		ev.Kind = SerialEventWarn
 		return ev, true
 	default:
 		return SerialEvent{}, false

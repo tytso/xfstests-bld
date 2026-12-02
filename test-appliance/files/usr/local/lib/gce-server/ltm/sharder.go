@@ -903,6 +903,7 @@ func (sharder *ShardScheduler) genResultsSummary() {
 		shutdownReason := shard.shutdownReason
 		missing := append([]string(nil), shard.missingConfigs...)
 		incomplete := append([]string(nil), shard.incompleteConfigs...)
+		tdWarnings := append([]string(nil), shard.testDirWarnings...)
 		setupErrs := len(shard.setupErrors)
 		xmlSum := shard.xmlSummary
 		shard.mu.RUnlock()
@@ -945,6 +946,11 @@ func (sharder *ShardScheduler) genResultsSummary() {
 		}
 		for _, cfg := range missing {
 			problemLines = append(problemLines, fmt.Sprintf("missing results: shard %s, config %s (%s)", shard.shardID, cfg, missingReason))
+		}
+		if len(missing) > 0 && len(tdWarnings) > 0 {
+			for _, warn := range tdWarnings {
+				problemLines = append(problemLines, fmt.Sprintf("TEST_DIR warning: shard %s: %s", shard.shardID, warn))
+			}
 		}
 
 		incompleteReason := "config did not complete"

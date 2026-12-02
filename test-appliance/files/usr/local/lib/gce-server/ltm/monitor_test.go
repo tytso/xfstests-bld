@@ -986,6 +986,83 @@ func TestMonitorConcurrentInfoAndCreateInfoEvents(t *testing.T) {
 	}
 }
 
+func TestMonitorWarnEventPreservesStateAndSerialLog(t *testing.T) {
+	objs := map[string][]byte{
+		"test-times/ext4.4k": []byte("generic/001 10.00\n"),
+	}
+	sharder, shard, gce, state, t0 := newTestMonitorHarness(t, "ext4/4k", objs, nil)
+
+	// Start generic/001 and arm a hung_task anomaly.
+	t1 := t0.Add(30 * time.Second)
+	gce.appendSerial(evTestLine("ext4/4k", "", "generic/001", "10%", "14:01 ext4/4k 10% generic/001"))
+	shard.monitorStep(state, t1)
+
+	shard.mu.RLock()
+	origStatus := shard.vmStatus
+	origTest := shard.currentTest
+	origStart := shard.vmtestStart
+	origTimeout := shard.currentTimeout
+	shard.mu.RUnlock()
+
+	t2 := t1.Add(30 * time.Second)
+	gce.appendSerial("[  120.000] INFO: task xfs_io:77 blocked for more than 120 seconds.\n")
+	shard.monitorStep(state, t2)
+	if state.activeAnomaly == nil {
+		t.Fatal("expected hung_task anomaly to be armed")
+	}
+
+	// Emit a kind=warn event: must NOT clear currentTest, vmStatus, vmtestStart,
+	// currentTimeout, or activeAnomaly.
+	t3 := t2.Add(30 * time.Second)
+	gce.appendSerial("GCE-XFSTESTS-EVENT: v1 kind=warn ts=1764424890 cfg=ext4/4k flavor=- test=generic/001 reason=test_dir_enospc | 14:02 ext4/4k TEST_DIR enospc (avail=0KiB used=8192000KiB total=8192000KiB before generic/001)\n")
+	shard.monitorStep(state, t3)
+
+	shard.mu.RLock()
+	gotStatus := shard.vmStatus
+	gotTest := shard.currentTest
+	gotStart := shard.vmtestStart
+	gotTimeout := shard.currentTimeout
+	sawWarn := shard.sawTestDirWarning
+	warns := append([]string(nil), shard.testDirWarnings...)
+	shard.mu.RUnlock()
+
+	if gotStatus != origStatus || gotTest != origTest || !gotStart.Equal(origStart) || gotTimeout != origTimeout {
+		t.Fatalf("kind=warn mutated shard state: status=%q/%q test=%q/%q start=%v/%v timeout=%v/%v",
+			gotStatus, origStatus, gotTest, origTest, gotStart, origStart, gotTimeout, origTimeout)
+	}
+	if state.activeAnomaly == nil {
+		t.Fatal("kind=warn unexpectedly disarmed activeAnomaly")
+	}
+	if !sawWarn || len(warns) != 1 || !strings.Contains(warns[0], "TEST_DIR enospc") {
+		t.Fatalf("expected recorded TEST_DIR warning, got sawWarn=%v warns=%v", sawWarn, warns)
+	}
+
+	// createInfo must list the TEST_DIR warning in monitor events.
+	if err := os.MkdirAll(sharder.aggDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	sharder.createInfo()
+	ltmInfo, err := os.ReadFile(filepath.Join(sharder.aggDir, "ltm-info"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ltmInfo), "TEST_DIR warning: 14:02 ext4/4k TEST_DIR enospc") {
+		t.Fatalf("ltm-info missing TEST_DIR warning:\n%s", string(ltmInfo))
+	}
+
+	// Even when unpacked results are otherwise completely clean, keepSerial must be true.
+	cleanDir := t.TempDir()
+	writeTestResultsXML(t, filepath.Join(cleanDir, "ext4", "results-4k", "results.xml"),
+		shard.name, "ext4/4k",
+		`  <testcase classname="xfstests.global" name="generic/001" time="5"/>`)
+	if err := os.WriteFile(filepath.Join(cleanDir, "fstest-completed"), []byte("ext4/4k\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !shard.evaluateUnpackedResults(cleanDir, false) {
+		t.Fatal("expected keepSerial=true when sawTestDirWarning is set")
+	}
+}
+
 func TestIsObjectNotExistHelper(t *testing.T) {
 	if !gcp.IsObjectNotExist(gcp.ErrObjectNotExist) {
 		t.Fatal("expected IsObjectNotExist(ErrObjectNotExist) == true")
