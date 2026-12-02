@@ -12,6 +12,8 @@ OUT_TAR=
 DATECODE=
 BUILD_ENV=
 SUDO_ENV=sudo
+CHROOT=
+SCHROOT_SESSION=
 DO_GCE=
 NO_BUILD=
 ADD_PACKAGES=
@@ -56,6 +58,40 @@ Options:
 EOF
 }
 
+end_schroot_session()
+{
+    local session="$1"
+    local attempt=1
+    local max_attempts=5
+    local delay=1
+
+    while ! schroot -e -c "$session" ; do
+	if test "$attempt" -ge "$max_attempts" ; then
+	    echo 1>&2 "Failed to end schroot session $session after $max_attempts attempts."
+	    echo 1>&2 "Clean up manually with: schroot -e -c $session"
+	    return 1
+	fi
+	echo 1>&2 "schroot -e failed for $session; retrying in ${delay}s (attempt $((attempt + 1))/$max_attempts)..."
+	sleep "$delay"
+	attempt=$((attempt + 1))
+	delay=$((delay * 2))
+    done
+}
+
+cleanup_schroot_session()
+{
+    local rc=$?
+    set +e
+    trap - EXIT INT TERM
+    if test -n "$SCHROOT_SESSION" ; then
+	if ! end_schroot_session "$SCHROOT_SESSION" && test "$rc" -eq 0 ; then
+	    rc=1
+	fi
+	SCHROOT_SESSION=
+    fi
+    exit "$rc"
+}
+
 UPDATE=false
 
 longopts="help"
@@ -86,9 +122,7 @@ while (( $# >= 0 )); do
 	shift
 	;;
     --chroot)
-	BUILD_ENV="schroot -c $2 --"
-	SUDO_ENV="schroot -c $2 -u root --"
-	MY_ARCH=$(schroot -c $2 -- dpkg --print-architecture)
+	CHROOT="$2"
 	shift
 	;;
     --out-tar)
@@ -128,6 +162,33 @@ done
 if $UPDATE && [ "$OUT_TAR" = "yes" ]; then
     echo 1>&2 "--update is only supported with .img output currently!"
     exit 1
+fi
+
+if test -z "$CHROOT" && \
+   [[ "$BUILD_ENV" =~ ^schroot[[:space:]]+-c[[:space:]]+([^[:space:]]+)[[:space:]]+--$ ]] ; then
+    _b_chroot="${BASH_REMATCH[1]}"
+    if [[ "$SUDO_ENV" =~ ^schroot[[:space:]]+-c[[:space:]]+([^[:space:]]+)[[:space:]]+-u[[:space:]]+root[[:space:]]+--$ || \
+	  "$SUDO_ENV" =~ ^schroot[[:space:]]+-u[[:space:]]+root[[:space:]]+-c[[:space:]]+([^[:space:]]+)[[:space:]]+--$ ]] && \
+       test "${BASH_REMATCH[1]}" = "$_b_chroot" ; then
+	CHROOT="$_b_chroot"
+    fi
+    unset _b_chroot
+fi
+
+if test -n "$CHROOT" ; then
+    chroot_cfg=$(schroot --config -c "$CHROOT")
+    if printf '%s\n' "$chroot_cfg" | grep -qx 'type=plain' ; then
+	BUILD_ENV="schroot -c $CHROOT --"
+	SUDO_ENV="schroot -c $CHROOT -u root --"
+    else
+	trap cleanup_schroot_session EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	SCHROOT_SESSION=$(schroot -b -c "$CHROOT")
+	BUILD_ENV="schroot -r -c $SCHROOT_SESSION --"
+	SUDO_ENV="schroot -r -c $SCHROOT_SESSION -u root --"
+    fi
+    MY_ARCH=$($BUILD_ENV dpkg --print-architecture)
 fi
 
 set_my_arch
