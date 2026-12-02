@@ -279,12 +279,19 @@ Other optional parameters include:
     e.g. `BUCKET_SUBDIR="4.13-rc5"` or `BUCKET_SUBDIR="my_subdir"`
 * GCE_MIN_SCR_SIZE
   * Optional value to use as a minimum scratch disk size. Must be a
-    number between 0 and 250. If specified, the scratch disk created
-    by any test appliances will have this value as a minimum size
-    in GB. This is useful for particularly IO-bound tests (e.g.
-    generic/027), which will run faster with a larger disk size.
-    This is because GCE assigns IOPS per GB, so a larger scratch disk
-    will have more IOPS available to it.
+    number between 0 and 250 inclusive (default 100 in `config.gce`).
+    When `--gce-disk-spec` does not specify an explicit size, the
+    scratch disk created by test appliances will be at least
+    `max(100, GCE_MIN_SCR_SIZE)` GB (and always at least the total
+    logical volume size plus 1 GB overhead). Note: configurations that
+    previously set `GCE_MIN_SCR_SIZE` above 100 were silently getting
+    100 GB disks since `--gce-disk-spec` was added; they will now
+    allocate the requested size (and incur the corresponding PD cost
+    and SSD quota). An explicit `--gce-disk-spec` size smaller than
+    the logical volume total plus 1 GB is clamped up to that minimum
+    with a warning. This is useful for particularly IO-bound tests
+    (e.g. generic/027), which will run faster with a larger disk size
+    because GCE assigns IOPS per GB.
 * GCE_LTM_KEEP_DEAD_VM
   * Optional string. If specified as a non-empty string, the LTM
     instance will preserve VMs that are presumed to have wedged/timed

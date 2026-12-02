@@ -1,22 +1,39 @@
 #!/bin/bash
 
-. /usr/local/lib/gce-funcs
-. /root/test-config
-. /run/test-env
+. "${GCE_FUNCS:-/usr/local/lib/gce-funcs}"
+. "${TEST_CONFIG:-/root/test-config}"
+. "${TEST_ENV:-/run/test-env}"
+
+RUN_DIR=${RUN_DIR:-/run}
+DISK_BY_ID_DIR=${DISK_BY_ID_DIR:-/dev/disk/by-id}
+DEV_MAPPER_DIR=${DEV_MAPPER_DIR:-/dev/mapper}
+
+parse_size_gb() {
+    local raw="$1"
+    if [[ "$raw" =~ ^([0-9]+)$ ]] ; then
+	printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ ^([0-9]+)GB$ ]] ; then
+	printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ ^([0-9]+)TB$ ]] ; then
+	printf '%s' "$(( ${BASH_REMATCH[1]} * 1024 ))"
+    else
+	return 1
+    fi
+}
 
 logger -i "Entered setup scratch"
 
 set -vx
 SCRATCH_DSK=$instance-scratch
-CREATED_SCRATCH_DEV=/dev/disk/by-id/google-scratch
+CREATED_SCRATCH_DEV="$DISK_BY_ID_DIR/google-scratch"
 
 # Use local SSD if available
-if test -e /dev/disk/by-id/google-local-ssd-0
+if test -e "$DISK_BY_ID_DIR/google-local-ssd-0"
 then
-    CREATED_SCRATCH_DEV=/dev/disk/by-id/google-local-ssd-0
-elif test -e /dev/disk/by-id/google-local-nvme-ssd-0
+    CREATED_SCRATCH_DEV="$DISK_BY_ID_DIR/google-local-ssd-0"
+elif test -e "$DISK_BY_ID_DIR/google-local-nvme-ssd-0"
 then
-    CREATED_SCRATCH_DEV=/dev/disk/by-id/google-local-nvme-ssd-0
+    CREATED_SCRATCH_DEV="$DISK_BY_ID_DIR/google-local-nvme-ssd-0"
 fi
 
 if ! test -e $CREATED_SCRATCH_DEV
@@ -24,6 +41,9 @@ then
     SCOPE=zonal
     TYPE=pd-ssd
     SIZE=100
+    if [[ "${SCRATCH_SIZE:-}" =~ ^[0-9]+$ ]] && (( SCRATCH_SIZE > SIZE )) ; then
+	SIZE=$SCRATCH_SIZE
+    fi
 
     SPEC_ARRAY=(${DISK_SPEC//\// })
 
@@ -56,6 +76,15 @@ then
 	num="${SPEC_ARRAY[1]}"
 	if [[ "$num" =~ ^[0-9]+$ ]] || [[ "$num" =~ ^[0-9]+[GT]B$ ]] ; then
 	    SIZE="$num"
+	fi
+    fi
+
+    if [[ "${LV_MIN_SCRATCH_SIZE:-}" =~ ^[0-9]+$ ]] && \
+       (( LV_MIN_SCRATCH_SIZE > 0 )) ; then
+	if size_gb=$(parse_size_gb "$SIZE") && \
+	   (( size_gb < LV_MIN_SCRATCH_SIZE )) ; then
+	    logger -s "scratch disk ${SIZE} too small for ${LV_MIN_SCRATCH_SIZE}GB of test devices; using ${LV_MIN_SCRATCH_SIZE}GB"
+	    SIZE=$LV_MIN_SCRATCH_SIZE
 	fi
     fi
 
@@ -100,7 +129,7 @@ then
     exit 1
 fi
 
-if test -f "/run/do_blktests" ; then
+if test -f "$RUN_DIR/do_blktests" ; then
     wait
     exit 0
 fi
@@ -113,7 +142,7 @@ then
     if [ "$VDB_SIZE" != '0g' ]
     then
 	lvcreate -L "${VDB_SIZE:-5g}"  -n vdb xt
-	mke2fs -t ext4 -q /dev/mapper/xt-vdb
+	mke2fs -t ext4 -q "$DEV_MAPPER_DIR/xt-vdb"
     fi
     if [ "$VDC_SIZE" != '0g' ]
     then
@@ -139,6 +168,17 @@ then
     then
 	lvcreate -L "${VDJ_SIZE:-1g}"  -n vdj xt
     fi
+
+    for lv_pair in "vdb:${VDB_SIZE:-5g}" "vdc:${VDC_SIZE:-5g}" \
+		   "vdd:${VDD_SIZE:-5g}" "vde:${VDE_SIZE:-20g}" \
+		   "vdf:${VDF_SIZE:-20g}" "vdi:${VDI_SIZE:-1g}" \
+		   "vdj:${VDJ_SIZE:-1g}" ; do
+	lv_name="${lv_pair%%:*}"
+	lv_size="${lv_pair#*:}"
+	if [ "$lv_size" != '0g' ] && ! test -e "$DEV_MAPPER_DIR/xt-$lv_name" ; then
+	    logger -s "Failed to create logical volume $DEV_MAPPER_DIR/xt-$lv_name (size $lv_size)"
+	fi
+    done
 fi
 wait
 exit 0

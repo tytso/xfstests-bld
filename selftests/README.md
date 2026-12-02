@@ -10,6 +10,7 @@ offline tests:
 * ltm-kcs
 * run-all-offline-tests
 * appliance-scripts/test_gce_finalize_wait.py
+* appliance-scripts/test_gce_setup_scratch.py
 * bash-completion/test_bash_completion.py
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
@@ -70,6 +71,12 @@ This test script will run self-tests for the LTM and KCS server.
 it sleeps silently using bash builtins when `PATH` is empty (so
 `/usr/bin/sleep` cannot be exec'd), falls back to `sleep` when the
 descriptor is unavailable, and never exits the wait loop early.
+
+`appliance-scripts/test_gce_setup_scratch.py` runs offline tests for
+`gce-setup` and `gce-setup-scratch` disk sizing, verifying default 100 GB
+sizing, `GCE_MIN_SCR_SIZE` above 100, explicit `--gce-disk-spec` sizes
+(bare, `GB`, `TB`), clamping undersized specs to `LV_MIN_SCRATCH_SIZE`,
+and missing LV diagnostics.
 
 ## bash-completion
 

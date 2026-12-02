@@ -86,19 +86,21 @@ else
 	if test "$SCRATCH_SIZE" -gt 0 ; then
 	    ((SCRATCH_SIZE+=1)) # Add 1gb for overhead.
 	fi
+	LV_MIN_SCRATCH_SIZE=$SCRATCH_SIZE
 	logger -i "Computed partition sizes successfully:"
 	logger -i "VDB: $VDB_SIZE  VDC: $VDC_SIZE  VDD: $VDD_SIZE"
 	logger -i "VDE: $VDE_SIZE  VDF: $VDF_SIZE"
 	logger -i "VDI: $VDI_SIZE  VDJ: $VDJ_SIZE"
 	logger -i "Total disk size: $SCRATCH_SIZE"
 	export VDB_SIZE VDC_SIZE VDD_SIZE VDE_SIZE VDF_SIZE \
-	       SCRATCH_SIZE CREATE_FILESTORE
+	       VDI_SIZE VDJ_SIZE SCRATCH_SIZE LV_MIN_SCRATCH_SIZE \
+	       CREATE_FILESTORE
     fi
 
     if test -n "$GCE_MIN_SCR_SIZE" && \
 	    (( SCRATCH_SIZE > 0 )) && \
-	    [[ $GCE_MIN_SCR_SIZE =~ [0-9]* ]] && \
-	    (( GCE_MIN_SCR_SIZE < 250 )) && \
+	    [[ $GCE_MIN_SCR_SIZE =~ ^[0-9]+$ ]] && \
+	    (( GCE_MIN_SCR_SIZE <= 250 )) && \
 	    (( GCE_MIN_SCR_SIZE > SCRATCH_SIZE )); then
 	SCRATCH_SIZE=$GCE_MIN_SCR_SIZE
     fi
