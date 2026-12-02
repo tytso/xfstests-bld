@@ -136,6 +136,7 @@ print_help ()
 	echo "	abort		- Abort a xfstests instance"
 	echo "	ls-results	- List saved test results"
 	echo "	get-results	- Get and display a specified test result"
+	echo "	compare-runs	- Compare two test runs (paths, tarballs, or test IDs)"
 	echo "	setup		- Set up gce-xfstests (only needs to be run once)"
 	echo "	ssh		- Login to a running test instance"
 	echo "	console		- Get the console messages from a test instance"
@@ -148,6 +149,11 @@ print_help ()
 	echo "	kcs [--raw]	- Build a kernel on the KCS server (--raw prints JSON)"
 	echo "	ltm-info	- Display running LTM tests, watches, and bisections"
 	echo "			  ([-l|--long] [ID...] | --raw)"
+    fi
+    if flavor_in kvm ; then
+	echo "Common kvm-xfstests commands:"
+	echo "	setup		- Create or upgrade local QEMU test disk images"
+	echo "	compare-runs	- Compare two local test runs (dirs, tarballs, or XML)"
     fi
     exit 1
 }

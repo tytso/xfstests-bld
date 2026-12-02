@@ -166,6 +166,138 @@ do_get_results()
     return 0
 }
 
+resolve_results_spec()
+{
+    local spec="$1"
+    local cache_dir="${COMPARE_CACHE_DIR:-/tmp}"
+    local unpacked_name unpacked_dir tarball
+
+    RESOLVED_PATH=""
+    RESOLVED_LABEL="$spec"
+    URI=""
+
+    case "$spec" in
+	gs://*)
+	    URI="$spec"
+	    ;;
+	/*|./*|../*)
+	    if test ! -e "$spec" ; then
+		echo "gce-xfstests compare-runs: path does not exist: $spec" >&2
+		exit 1
+	    fi
+	    RESOLVED_PATH="$spec"
+	    return 0
+	    ;;
+	*)
+	    if test -e "$spec" ; then
+		RESOLVED_PATH="$spec"
+		return 0
+	    fi
+	    if test -n "$explicit_bucket_subdir" && [[ "$spec" != */* ]] ; then
+		case "$spec" in
+		    results*)
+			URI=$(gcs_ls_always "gs://$GS_BUCKET/$explicit_bucket_subdir/$spec" 2>/dev/null)
+			;;
+		    *)
+			URI=$(gcs_ls_always "gs://$GS_BUCKET/$explicit_bucket_subdir/results.$spec.*.tar.xz" 2>/dev/null)
+			if test -z "$URI" ; then
+			    case "$spec" in
+				ltm-*) ;;
+				*)
+				    URI=$(gcs_ls_always "gs://$GS_BUCKET/$explicit_bucket_subdir/results.ltm-$spec.*.tar.xz" 2>/dev/null)
+				    ;;
+			    esac
+			fi
+			;;
+		esac
+		verify_single_uri "$spec" >&2
+	    else
+		do_get_results_uri "$spec" >&2
+	    fi
+	    ;;
+    esac
+
+    tarball="$cache_dir/$(basename "$URI")"
+    unpacked_name=$(basename "$URI" | sed -e 's/\(results.[0-9A-Za-z-]*\).*/\1/' -e 's/\./-/')
+    unpacked_dir="${unpack_dir:-$cache_dir}/$unpacked_name"
+
+    if test -n "$do_unpack" ; then
+	if test -n "$do_checksum" ; then
+	    get_local_hash "$tarball"
+	    get_remote_hash "$URI"
+	    if test "$LOCAL_HASH" != "$REMOTE_HASH" ; then
+		if test -n "$NO_ACTION" ; then
+		    gcs_cp "$URI" "$tarball"
+		else
+		    gcs_cp "$URI" "$tarball" 2>/dev/null
+		fi
+	    fi
+	elif test ! -f "$tarball" ; then
+	    if test -n "$NO_ACTION" ; then
+		gcs_cp "$URI" "$tarball"
+	    else
+		gcs_cp "$URI" "$tarball" 2>/dev/null
+	    fi
+	fi
+	if test -n "$NO_ACTION" ; then
+	    RESOLVED_PATH="$unpacked_dir"
+	    return 0
+	fi
+	if test ! -f "$tarball" ; then
+	    echo "Couldn't download $tarball from $URI" >&2
+	    exit 1
+	fi
+	/bin/rm -rf "$unpacked_dir" 2>/dev/null
+	mkdir -p "$unpacked_dir"
+	tar -C "$unpacked_dir" -xf "$tarball"
+	echo "Unpacked results at $unpacked_dir" >&2
+	rm -f "$tarball"
+	RESOLVED_PATH="$unpacked_dir"
+	return 0
+    fi
+
+    if test -n "$do_checksum" ; then
+	get_local_hash "$tarball"
+	get_remote_hash "$URI"
+	if test "$LOCAL_HASH" != "$REMOTE_HASH" ; then
+	    if test -n "$NO_ACTION" ; then
+		gcs_cp "$URI" "$tarball"
+	    else
+		gcs_cp "$URI" "$tarball" 2>/dev/null
+		if test ! -f "$tarball" ; then
+		    echo "Couldn't download $tarball from $URI" >&2
+		    exit 1
+		fi
+		DOWNLOADED_TARBALLS+=("$tarball")
+	    fi
+	fi
+	RESOLVED_PATH="$tarball"
+	return 0
+    fi
+
+    if test -f "$tarball" ; then
+	RESOLVED_PATH="$tarball"
+	return 0
+    fi
+    if test -d "$cache_dir/$unpacked_name" ; then
+	RESOLVED_PATH="$cache_dir/$unpacked_name"
+	return 0
+    fi
+    if test -n "$NO_ACTION" ; then
+	gcs_cp "$URI" "$tarball"
+	RESOLVED_PATH="$tarball"
+	return 0
+    fi
+    gcs_cp "$URI" "$tarball" 2>/dev/null
+    if test ! -f "$tarball" ; then
+	echo "Couldn't download $tarball from $URI" >&2
+	exit 1
+    fi
+    DOWNLOADED_TARBALLS+=("$tarball")
+    RESOLVED_PATH="$tarball"
+    return 0
+}
+
 get_gce_zone()
 {
     local z
@@ -533,6 +665,117 @@ case "$1" in
 	    shift
 	done
 	exit $ret
+	;;
+    compare-runs)
+	shift
+	explicit_bucket_subdir=""
+	do_checksum=""
+	do_nocache=""
+	do_unpack=""
+	unpack_dir=""
+	cmp_args=()
+	pos_args=()
+	DOWNLOADED_TARBALLS=()
+	while (( $# >= 1 )); do
+	    case "$1" in
+		-h|--help)
+		    "$DIR/util/compare-runs" --prog "gce-xfstests compare-runs" --gce-help -h
+		    exit $?
+		    ;;
+		--bucket-subdir)
+		    if (( $# < 2 )) ; then
+			echo "gce-xfstests compare-runs: $1 requires an argument" >&2
+			exit 1
+		    fi
+		    shift
+		    explicit_bucket_subdir="$1"
+		    ;;
+		--bucket-subdir=*)
+		    explicit_bucket_subdir="${1#--bucket-subdir=}"
+		    ;;
+		--checksum)
+		    do_checksum=yes
+		    ;;
+		--no-cache)
+		    do_nocache=yes
+		    ;;
+		--unpack)
+		    unpack_dir="${COMPARE_CACHE_DIR:-/tmp}"
+		    do_unpack=yes
+		    ;;
+		--unpack-dir)
+		    if (( $# < 2 )) ; then
+			echo "gce-xfstests compare-runs: $1 requires an argument" >&2
+			exit 1
+		    fi
+		    shift
+		    unpack_dir="$1"
+		    do_unpack=yes
+		    ;;
+		--unpack-dir=*)
+		    unpack_dir="${1#--unpack-dir=}"
+		    do_unpack=yes
+		    ;;
+		-c|--config|--min-delta|--min-pct|--top)
+		    if (( $# < 2 )) ; then
+			echo "gce-xfstests compare-runs: $1 requires an argument" >&2
+			exit 1
+		    fi
+		    cmp_args+=("$1" "$2")
+		    shift
+		    ;;
+		--config=*|--min-delta=*|--min-pct=*|--top=*)
+		    cmp_args+=("$1")
+		    ;;
+		--movers|--no-movers|--no-times|--only-changes|-v|--verbose|--json)
+		    cmp_args+=("$1")
+		    ;;
+		--)
+		    shift
+		    while (( $# >= 1 )); do
+			pos_args+=("$1")
+			shift
+		    done
+		    break
+		    ;;
+		-*)
+		    echo "gce-xfstests compare-runs: unknown option: $1" >&2
+		    echo "Try 'gce-xfstests compare-runs --help' for usage." >&2
+		    exit 1
+		    ;;
+		*)
+		    pos_args+=("$1")
+		    ;;
+	    esac
+	    shift
+	done
+	if (( ${#pos_args[@]} != 2 )) ; then
+	    echo "Usage: gce-xfstests compare-runs [OPTIONS] BASELINE CANDIDATE" >&2
+	    echo "Try 'gce-xfstests compare-runs --help' for more information." >&2
+	    exit 1
+	fi
+	cleanup_compare_downloads() {
+	    if test -n "$do_nocache" && (( ${#DOWNLOADED_TARBALLS[@]} > 0 )) ; then
+		rm -f "${DOWNLOADED_TARBALLS[@]}"
+	    fi
+	}
+	trap cleanup_compare_downloads EXIT
+	resolve_results_spec "${pos_args[0]}"
+	base_path="$RESOLVED_PATH"
+	base_label="$RESOLVED_LABEL"
+	resolve_results_spec "${pos_args[1]}"
+	cand_path="$RESOLVED_PATH"
+	cand_label="$RESOLVED_LABEL"
+	if test -n "$NO_ACTION" ; then
+	    echo "$DIR/util/compare-runs" --prog "gce-xfstests compare-runs" \
+		--base-label "$base_label" --cand-label "$cand_label" \
+		"${cmp_args[@]}" "$base_path" "$cand_path"
+	    exit 0
+	fi
+	"$DIR/util/compare-runs" --prog "gce-xfstests compare-runs" \
+	    --base-label "$base_label" --cand-label "$cand_label" \
+	    "${cmp_args[@]}" "$base_path" "$cand_path"
+	exit $?
 	;;
     setup)
 	shift

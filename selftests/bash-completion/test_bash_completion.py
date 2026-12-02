@@ -213,6 +213,10 @@ class TestSubCommands(unittest.TestCase):
         self.assertIn("--dest_project", complete("gce-xfstests", "copy-image", "--"))
         self.assertIn("-F", complete("gce-xfstests", "export-image", "-"))
         self.assertIn("--git-versions", complete("gce-xfstests", "import-image", "--"))
+        self.assertIn("--bucket-subdir", complete("gce-xfstests", "compare-runs", "--"))
+        self.assertIn("--no-movers", complete("gce-xfstests", "compare-runs", "--"))
+        self.assertIn("--no-movers", complete("kvm-xfstests", "compare-runs", "--"))
+        self.assertNotIn("--bucket-subdir", complete("kvm-xfstests", "compare-runs", "--"))
 
     def test_leading_no_action(self):
         self.assertEqual(complete("gce-xfstests", "--no-a"), ["--no-action"])
@@ -247,9 +251,17 @@ class TestSubCommands(unittest.TestCase):
                 complete("gce-xfstests", "get-results", "--unpack-dir", prefix),
                 [prefix + "subdir"],
             )
-            for subcmd in ("scp", "ltm-batch", "get-kernel-info", "describe-kernel"):
+            self.assertEqual(
+                complete("gce-xfstests", "compare-runs", "--unpack-dir", prefix),
+                [prefix + "subdir"],
+            )
+            for subcmd in ("scp", "ltm-batch", "get-kernel-info", "describe-kernel", "compare-runs"):
                 with self.subTest(subcmd=subcmd):
                     self.assertEqual(complete("gce-xfstests", subcmd, prefix + "bz"), [prefix + "bzImage"])
+            self.assertEqual(
+                complete("kvm-xfstests", "compare-runs", prefix + "bz"),
+                [prefix + "bzImage"],
+            )
 
     def test_no_test_run_completions_after_a_sub_command(self):
         self.assertEqual(complete("gce-xfstests", "setup", "s"), [])

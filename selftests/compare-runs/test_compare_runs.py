@@ -2,9 +2,11 @@
 """Offline self-test suite for run-fstests/util/compare-runs."""
 
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
@@ -14,6 +16,8 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUN_FSTESTS = REPO_ROOT / "run-fstests"
 COMPARE_RUNS = RUN_FSTESTS / "util" / "compare-runs"
+GCE_XFSTESTS = RUN_FSTESTS / "gce-xfstests"
+KVM_XFSTESTS = RUN_FSTESTS / "kvm-xfstests"
 
 
 def write_text(path: Path, content: str) -> None:
@@ -527,6 +531,383 @@ class TestCompareRunsEngine(unittest.TestCase):
 
             res_neg = run_cli("--min-delta", "-5", str(r1), str(r2))
             self.assertNotEqual(res_neg.returncode, 0)
+
+
+def make_executable(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+FAKE_GCLOUD_PY = r'''#!/usr/bin/env python3
+"""Minimal fake gcloud supporting storage ls/cp/hash for compare-runs tests."""
+import base64
+import fnmatch
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import sys
+
+BUCKET_DIR = Path(os.environ["FAKE_GCS_ROOT"])
+LOG_FILE = Path(os.environ["FAKE_GCLOUD_LOG"])
+with LOG_FILE.open("a", encoding="utf-8") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+
+args = [a for a in sys.argv[1:] if not a.startswith("--project=") and a != "-q"]
+# Drop "--project <val>" pairs too.
+clean = []
+i = 0
+while i < len(args):
+    if args[i] == "--project" and i + 1 < len(args):
+        i += 2
+        continue
+    clean.append(args[i])
+    i += 1
+args = clean
+
+if len(args) < 2 or args[0] != "storage":
+    sys.stderr.write("unexpected gcloud args: %r\n" % (args,))
+    sys.exit(2)
+
+sub = args[1]
+rest = [a for a in args[2:] if not a.startswith("-")]
+
+
+def all_uris() -> list[tuple[str, Path]]:
+    out = []
+    for p in sorted(BUCKET_DIR.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(BUCKET_DIR).as_posix()
+            out.append((f"gs://{rel}", p))
+    return out
+
+
+def match_uri(pattern: str, uri: str) -> bool:
+    # Support gs://bucket/**suffix and normal globs.
+    if "**" in pattern:
+        pre, post = pattern.split("**", 1)
+        if not uri.startswith(pre):
+            return False
+        tail = uri[len(pre):]
+        # Match either directly after pre or after any subdir/.
+        if fnmatch.fnmatchcase(tail, post):
+            return True
+        if "/" in tail and fnmatch.fnmatchcase(tail.rsplit("/", 1)[1], post):
+            return True
+        return fnmatch.fnmatchcase(tail, "*/" + post)
+    return fnmatch.fnmatchcase(uri, pattern)
+
+
+if sub == "ls":
+    pat = rest[0]
+    matches = [u for u, _ in all_uris() if match_uri(pat, u)]
+    if not matches:
+        sys.exit(1)
+    for u in matches:
+        print(u)
+    sys.exit(0)
+
+if sub == "cp":
+    src, dst = rest[0], rest[1]
+    assert src.startswith("gs://")
+    src_path = BUCKET_DIR / src[len("gs://"):]
+    if not src_path.is_file():
+        sys.stderr.write(f"not found: {src}\n")
+        sys.exit(1)
+    dst_path = Path(dst)
+    if dst_path.is_dir():
+        dst_path = dst_path / src_path.name
+    shutil.copy2(src_path, dst_path)
+    sys.exit(0)
+
+if sub == "hash":
+    target = rest[0]
+    p = (BUCKET_DIR / target[len("gs://"):]) if target.startswith("gs://") else Path(target)
+    if not p.is_file():
+        sys.exit(1)
+    md5_b64 = base64.b64encode(hashlib.md5(p.read_bytes()).digest()).decode("ascii")
+    print(f"md5_hash: {md5_b64}")
+    sys.exit(0)
+
+sys.stderr.write("unsupported storage subcommand: %r\n" % (args,))
+sys.exit(2)
+'''
+
+
+class TestCompareRunsWrappers(unittest.TestCase):
+    def _build_tarball(
+        self,
+        dest: Path,
+        run_id: str,
+        cmdline: str,
+        t_time: int,
+        fail_test: bool = False,
+    ) -> Path:
+        with tempfile.TemporaryDirectory() as src_tmp:
+            s = Path(src_tmp)
+            write_text(s / "ltm-run-stats", f"TESTRUNID: {run_id}\nCMDLINE: {cmdline}\n")
+            tc = (
+                f'  <testcase classname="xfstests.global" name="generic/001" time="{t_time}">'
+                + ('<failure message="- output mismatch"/>' if fail_test else "")
+                + "</testcase>\n"
+            )
+            write_text(
+                s / "aa" / "ext4" / "results-4k" / "results.xml",
+                make_results_xml("ext4/4k", tc, wall_time=t_time, props={"TESTRUNID": run_id}),
+            )
+            write_text(s / "aa" / "ext4" / "results-4k" / "config", make_fs_config())
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(dest, "w:xz") as tf:
+                for p in sorted(s.rglob("*")):
+                    tf.add(p, arcname="./" + str(p.relative_to(s)))
+        return dest
+
+    def _setup_gce_env(self, root: Path) -> tuple[dict[str, str], Path, Path, Path]:
+        gcs_root = root / "gcs"
+        cache_dir = root / "cache"
+        cache_dir.mkdir()
+        stub_bin = root / "bin"
+        gcloud_log = root / "gcloud.log"
+        gcloud_log.write_text("", encoding="utf-8")
+        make_executable(stub_bin / "gcloud", FAKE_GCLOUD_PY)
+
+        cfg = root / "gce.conf"
+        cfg.write_text(
+            "GS_BUCKET=test-bucket\n"
+            "GCE_PROJECT=test-proj\n"
+            "GCE_ZONE=us-central1-a\n"
+            "GCE_KERNEL=/dev/null\n",
+            encoding="utf-8",
+        )
+        home = root / "home"
+        home.mkdir()
+        env = os.environ.copy()
+        env["HOME"] = str(home)
+        env["PATH"] = f"{stub_bin}:{env['PATH']}"
+        env["XFSTESTS_CONFIG"] = str(cfg)
+        env["GCE_XFSTESTS_DIR"] = str(RUN_FSTESTS)
+        env["KVM_XFSTESTS_DIR"] = str(RUN_FSTESTS)
+        env["FAKE_GCS_ROOT"] = str(gcs_root)
+        env["FAKE_GCLOUD_LOG"] = str(gcloud_log)
+        env["COMPARE_CACHE_DIR"] = str(cache_dir)
+        env["GCE_NO_NETWORK_PROBES"] = "yes"
+        return env, gcs_root, cache_dir, gcloud_log
+
+    def test_kvm_xfstests_compare_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            env, _, _, _ = self._setup_gce_env(t)
+            t1 = self._build_tarball(t / "r1.tar.xz", "kvm-1", "-c ext4/4k generic/001", 10)
+            t2 = self._build_tarball(t / "r2.tar.xz", "kvm-2", "-c ext4/4k generic/001", 30, fail_test=True)
+
+            res_h = subprocess.run(
+                [str(KVM_XFSTESTS), "compare-runs", "-h"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_h.returncode, 0, res_h.stderr)
+            self.assertIn("kvm-xfstests compare-runs", res_h.stdout)
+            self.assertNotIn("--bucket-subdir", res_h.stdout)
+
+            res = subprocess.run(
+                [str(KVM_XFSTESTS), "compare-runs", str(t1), str(t2)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("pass -> fail", res.stdout)
+            self.assertIn("+20s", res.stdout)
+
+    def test_gce_xfstests_compare_runs_local_gcs_caching_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            env, gcs_root, cache_dir, gcloud_log = self._setup_gce_env(t)
+
+            # Seed fake GCS bucket objects.
+            tb1 = self._build_tarball(
+                gcs_root / "test-bucket" / "results" / "results.ltm-20261201000001.7.4.0.tar.xz",
+                "ltm-20261201000001",
+                "-c ext4/4k generic/001",
+                10,
+            )
+            tb2 = self._build_tarball(
+                gcs_root / "test-bucket" / "results" / "results.ltm-20261202000002.7.4.0.tar.xz",
+                "ltm-20261202000002",
+                "-c ext4/4k generic/001",
+                25,
+                fail_test=True,
+            )
+            # Duplicate ID in a second subdir to test ambiguity and --bucket-subdir disambiguation.
+            self._build_tarball(
+                gcs_root / "test-bucket" / "altdir" / "results.ltm-20261202000002.7.4.0.tar.xz",
+                "ltm-20261202000002",
+                "-c ext4/4k generic/001",
+                45,
+            )
+            # Local unpacked dir for local-only & mixed tests.
+            local_dir = t / "local-run"
+            local_dir.mkdir()
+            with tarfile.open(tb1, "r:xz") as tf:
+                if sys.version_info >= (3, 12):
+                    tf.extractall(local_dir, filter="data")
+                else:
+                    tf.extractall(local_dir)
+
+            def gce(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [str(GCE_XFSTESTS), *args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    start_new_session=True,
+                )
+
+            # 1) Local path vs local tarball -> ZERO gcloud calls.
+            gcloud_log.write_text("", encoding="utf-8")
+            res_loc = gce("compare-runs", str(local_dir), str(tb2))
+            self.assertEqual(res_loc.returncode, 0, res_loc.stderr)
+            self.assertEqual(gcloud_log.read_text(encoding="utf-8").strip(), "")
+            self.assertIn("pass -> fail", res_loc.stdout)
+
+            # 2) Missing strictly local path fails fast without touching GCS.
+            gcloud_log.write_text("", encoding="utf-8")
+            res_missing = gce("compare-runs", str(t / "does-not-exist"), str(local_dir))
+            self.assertEqual(res_missing.returncode, 1)
+            self.assertIn("path does not exist", res_missing.stderr)
+            self.assertEqual(gcloud_log.read_text(encoding="utf-8").strip(), "")
+
+            # 3) Bad option / arg count fails fast without touching GCS.
+            gcloud_log.write_text("", encoding="utf-8")
+            res_badopt = gce("compare-runs", "--bogus-flag", "20261201000001", "20261202000002")
+            self.assertEqual(res_badopt.returncode, 1)
+            self.assertIn("unknown option", res_badopt.stderr)
+            self.assertEqual(gcloud_log.read_text(encoding="utf-8").strip(), "")
+
+            res_onearg = gce("compare-runs", "20261201000001")
+            self.assertEqual(res_onearg.returncode, 1)
+            self.assertIn("Usage:", res_onearg.stderr)
+            self.assertEqual(gcloud_log.read_text(encoding="utf-8").strip(), "")
+
+            # 4) Ambiguous bare ID (in both results/ and altdir/) fails on stderr.
+            res_ambig = gce("compare-runs", "20261201000001", "20261202000002")
+            self.assertEqual(res_ambig.returncode, 1)
+            self.assertIn("ambiguous", res_ambig.stderr)
+
+            # 5) --bucket-subdir disambiguates and downloads to cache_dir.
+            gcloud_log.write_text("", encoding="utf-8")
+            res_sub = gce(
+                "compare-runs",
+                "--bucket-subdir",
+                "results",
+                "20261201000001",
+                "20261202000002",
+            )
+            self.assertEqual(res_sub.returncode, 0, res_sub.stderr)
+            self.assertIn("pass -> fail", res_sub.stdout)
+            self.assertIn("+15s", res_sub.stdout)
+            cached1 = cache_dir / tb1.name
+            cached2 = cache_dir / tb2.name
+            self.assertTrue(cached1.is_file())
+            self.assertTrue(cached2.is_file())
+
+            # 6) Second run reuses cached tarballs (no storage cp).
+            gcloud_log.write_text("", encoding="utf-8")
+            res_cached = gce(
+                "compare-runs",
+                "--bucket-subdir",
+                "results",
+                "20261201000001",
+                "20261202000002",
+            )
+            self.assertEqual(res_cached.returncode, 0, res_cached.stderr)
+            self.assertNotIn("storage cp", gcloud_log.read_text(encoding="utf-8"))
+
+            # 7) --checksum detects mutated cached tarball and re-downloads it.
+            cached2.write_bytes(b"corrupt-stale-cache")
+            gcloud_log.write_text("", encoding="utf-8")
+            res_chk = gce(
+                "compare-runs",
+                "--bucket-subdir",
+                "results",
+                "--checksum",
+                "20261201000001",
+                "20261202000002",
+            )
+            self.assertEqual(res_chk.returncode, 0, res_chk.stderr)
+            self.assertIn("storage cp", gcloud_log.read_text(encoding="utf-8"))
+            self.assertIn("pass -> fail", res_chk.stdout)
+
+            # 8) --no-cache deletes ONLY newly downloaded tarball (preserves pre-existing cached1).
+            cached2.unlink()
+            res_nc = gce(
+                "compare-runs",
+                "--bucket-subdir",
+                "results",
+                "--no-cache",
+                "20261201000001",
+                "20261202000002",
+            )
+            self.assertEqual(res_nc.returncode, 0, res_nc.stderr)
+            self.assertTrue(cached1.is_file(), "pre-existing cache was deleted by --no-cache")
+            self.assertFalse(cached2.exists(), "newly downloaded tarball was not cleaned up by --no-cache")
+
+            # 9) --unpack-dir unpacks cleanly, writes notice to stderr so --json stdout stays valid JSON,
+            #    and subsequent run without tarball reuses unpacked dir in cache_dir without storage cp!
+            unpack_target = cache_dir
+            cached1.unlink()
+            res_unp = gce(
+                "compare-runs",
+                "--unpack-dir",
+                str(unpack_target),
+                "--json",
+                f"gs://test-bucket/results/{tb1.name}",
+                f"altdir/{tb2.name}",
+            )
+            self.assertEqual(res_unp.returncode, 0, res_unp.stderr)
+            self.assertIn("Unpacked results at", res_unp.stderr)
+            doc = json.loads(res_unp.stdout)
+            self.assertEqual(doc["summary"]["common_configs"], 1)
+            self.assertEqual(doc["configs"][0]["time_deltas"][0]["delta_s"], 35.0)
+            self.assertTrue((cache_dir / "results-ltm-20261201000001").is_dir())
+            self.assertFalse(cached1.exists())
+
+            # Reuse unpacked dir in cache_dir without re-downloading!
+            gcloud_log.write_text("", encoding="utf-8")
+            res_reuse_dir = gce(
+                "compare-runs",
+                "--bucket-subdir",
+                "results",
+                "20261201000001",
+                str(local_dir),
+            )
+            self.assertEqual(res_reuse_dir.returncode, 0, res_reuse_dir.stderr)
+            self.assertNotIn("storage cp", gcloud_log.read_text(encoding="utf-8"))
+
+            # 10) --no-action echoes download & compare command without executing.
+            (cache_dir / "results-ltm-20261202000002").rename(cache_dir / "moved-away")
+            res_na = gce(
+                "--no-action",
+                "compare-runs",
+                "--bucket-subdir",
+                "results",
+                "20261201000001",
+                "20261202000002",
+            )
+            self.assertEqual(res_na.returncode, 0, res_na.stderr)
+            self.assertIn("storage cp", res_na.stdout)
+            self.assertIn("util/compare-runs", res_na.stdout)
+            self.assertFalse(cached2.exists())
+
+            # 11) -h displays GCE fetch options without touching GCS.
+            gcloud_log.write_text("", encoding="utf-8")
+            res_h = gce("compare-runs", "-h")
+            self.assertEqual(res_h.returncode, 0, res_h.stderr)
+            self.assertIn("gce-xfstests compare-runs", res_h.stdout)
+            self.assertIn("--bucket-subdir", res_h.stdout)
+            self.assertEqual(gcloud_log.read_text(encoding="utf-8").strip(), "")
 
 
 if __name__ == "__main__":

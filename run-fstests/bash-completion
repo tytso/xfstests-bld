@@ -15,8 +15,8 @@ _xfstests_bld_completions() {
     gce_run_commands="launch pts phoronix"
 
     # Sub-commands, which must be the first argument
-    gce_commands="ls-instances rm-instances abort-instances start-instance start-instances stop-instance stop-instances simulate-maintenance-event ls-disks ls-disk rm-disks rm-disk ls-images rm-images ls-results ls-gcs rm-results rm-gcs get-bucket get-project get-kernel-arch get-kernel-version get-kernel-info get-results setup ssh scp console enable-serial disable-serial describe-vm describe-image describe-kernel describe-disk serial create-image export-image import-image copy-image install-kconfig kbuild upload-kernel launch-ltm launch-kcs refresh-machtype-file cache-machtype-file ltm kcs ltm-info ltm-batch ltm-batch-cmd stop-kcs stop-ltm"
-    kvm_commands="install-kconfig kbuild setup"
+    gce_commands="ls-instances rm-instances abort-instances start-instance start-instances stop-instance stop-instances simulate-maintenance-event ls-disks ls-disk rm-disks rm-disk ls-images rm-images ls-results ls-gcs rm-results rm-gcs get-bucket get-project get-kernel-arch get-kernel-version get-kernel-info get-results compare-runs setup ssh scp console enable-serial disable-serial describe-vm describe-image describe-kernel describe-disk serial create-image export-image import-image copy-image install-kconfig kbuild upload-kernel launch-ltm launch-kcs refresh-machtype-file cache-machtype-file ltm kcs ltm-info ltm-batch ltm-batch-cmd stop-kcs stop-ltm"
+    kvm_commands="install-kconfig kbuild setup compare-runs"
     android_commands="install-kconfig kbuild"
 
     # Options for starting a test run.  The options which are specific
@@ -169,6 +169,12 @@ _xfstests_bld_completions() {
                 get-results)
                     subcmd_opts="--bucket-subdir --checksum -c --syslog --unpack --unpack-dir --summary -s --failures -F --no-cache"
                     ;;
+                compare-runs)
+                    subcmd_opts="-c --config --min-delta --min-pct --top --movers --no-movers --no-times --only-changes -v --verbose --json -h --help"
+                    if [[ ${flavor} == gce ]] ; then
+                        subcmd_opts="--bucket-subdir --checksum --no-cache --unpack --unpack-dir ${subcmd_opts}"
+                    fi
+                    ;;
                 ssh)
                     subcmd_opts="--user -u --"
                     ;;
@@ -221,7 +227,7 @@ _xfstests_bld_completions() {
 
                 if [[ ${cur} != -* ]] ; then
                     case "${subcmd}" in
-                        scp|ltm-batch|get-kernel-arch|get-kernel-version|get-kernel-info|describe-kernel)
+                        scp|ltm-batch|get-kernel-arch|get-kernel-version|get-kernel-info|describe-kernel|compare-runs)
                             COMPREPLY=( $(compgen -f -- "${cur}") )
                             return 0
                             ;;

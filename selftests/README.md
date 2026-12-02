@@ -13,6 +13,7 @@ offline tests:
 * appliance-scripts/test_gce_setup_scratch.py
 * appliance-scripts/test_kvm_do_setup.py
 * bash-completion/test_bash_completion.py
+* compare-runs/test_compare_runs.py
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
 * group-check/test_group_check.py
@@ -98,6 +99,19 @@ front-end script, so that adding an option or a sub-command without
 updating the completion script causes a test failure.  It also tests
 the completion of sub-command options and their arguments, of
 `-c <fs>/<cfg>` lists, and of `--config`.
+
+## compare-runs
+
+`compare-runs/test_compare_runs.py` runs offline tests for
+`run-fstests/util/compare-runs`, `gce-xfstests compare-runs`, and
+`kvm-xfstests compare-runs`.  It covers metadata diffing (`CMDLINE`,
+`KERNEL`, `config.gz` `KCONFIG`, `FSTESTIMG`/`FSTESTVER`, LV/PD sizes,
+hardware/zone, and per-config mkfs/mount options), flaky-test and
+pseudo-test aggregation, dual wall/common timing and consistent timing
+movers (`--movers`/`--no-movers`), space-skip and `TEST_DIR` probe
+reporting, single-pass `.tar.xz`/`.tar.gz` streaming, standalone XML
+and `check.time` fallbacks, `--json` output, and `gce-xfstests`
+test-run-id GCS resolution/caching with a fake `gcloud` stub.
 
 ## curl-relay
 

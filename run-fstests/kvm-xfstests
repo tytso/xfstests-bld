@@ -45,6 +45,10 @@ case "$1" in
 	XFSTESTS_FLAVOR=$XFSTESTS_FLAVOR "$DIR/util/kvm-do-setup" "$@"
 	exit $?
 	;;
+    compare-runs)
+	shift
+	exec "$DIR/util/compare-runs" --prog "kvm-xfstests compare-runs" "$@"
+	;;
 esac
 
 QUIET="quiet loglevel=0"
