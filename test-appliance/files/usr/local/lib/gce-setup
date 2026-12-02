@@ -74,7 +74,7 @@ elif test -f "/run/do_blktests" ; then
 else
     logger -i "compute partition sizes"
     # pass pri_tst size as 0, so TOTAL_SIZE doesn't include it.
-    if compute_partition_sizes "/root/fs" 5 5 5 20 20 1 1; then
+    if compute_partition_sizes "/root/fs" 8 5 8 20 20 1 1; then
 	VDB_SIZE="${REQUIRED_PARTITION_SIZE["PRI_TST"]:-0}""g"
 	VDC_SIZE="${REQUIRED_PARTITION_SIZE["SM_SCR"]:-0}""g"
 	VDD_SIZE="${REQUIRED_PARTITION_SIZE["SM_TST"]:-0}""g"

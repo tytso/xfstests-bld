@@ -141,7 +141,7 @@ then
 
     if [ "$VDB_SIZE" != '0g' ]
     then
-	lvcreate -L "${VDB_SIZE:-5g}"  -n vdb xt
+	lvcreate -L "${VDB_SIZE:-8g}"  -n vdb xt
 	mke2fs -t ext4 -q "$DEV_MAPPER_DIR/xt-vdb"
     fi
     if [ "$VDC_SIZE" != '0g' ]
@@ -150,7 +150,7 @@ then
     fi
     if [ "$VDD_SIZE" != '0g' ]
     then
-	lvcreate -L "${VDD_SIZE:-5g}"  -n vdd xt
+	lvcreate -L "${VDD_SIZE:-8g}"  -n vdd xt
     fi
     if [ "$VDE_SIZE" != '0g' ]
     then
@@ -169,8 +169,8 @@ then
 	lvcreate -L "${VDJ_SIZE:-1g}"  -n vdj xt
     fi
 
-    for lv_pair in "vdb:${VDB_SIZE:-5g}" "vdc:${VDC_SIZE:-5g}" \
-		   "vdd:${VDD_SIZE:-5g}" "vde:${VDE_SIZE:-20g}" \
+    for lv_pair in "vdb:${VDB_SIZE:-8g}" "vdc:${VDC_SIZE:-5g}" \
+		   "vdd:${VDD_SIZE:-8g}" "vde:${VDE_SIZE:-20g}" \
 		   "vdf:${VDF_SIZE:-20g}" "vdi:${VDI_SIZE:-1g}" \
 		   "vdj:${VDJ_SIZE:-1g}" ; do
 	lv_name="${lv_pair%%:*}"

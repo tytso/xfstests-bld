@@ -151,7 +151,7 @@ kvm-xfstests --no-log --kernel /path/to/bzImage --virtfs /path/to/vtmp shell
   host into `<scratch>/vtmp/` (add `-static` only if host `glibc` is newer than
   the appliance's) and run `/vtmp/<binary>` in the guest.
 - **Scratch block devices:**
-  - `/dev/vdb` (5 GiB), `/dev/vdc` (5 GiB), `/dev/vdd` (5 GiB)
+  - `/dev/vdb` (8 GiB), `/dev/vdc` (5 GiB), `/dev/vdd` (8 GiB)
   - `/dev/vde` (20 GiB), `/dev/vdf` (20 GiB)
   - `/dev/vdi` (1 GiB), `/dev/vdj` (1 GiB)
   - `/dev/vdg` (5 GiB, mounted at `/results`) and `/dev/vdh` (internal transfer
@@ -227,7 +227,7 @@ FSTESTCFG="4k inline" FSTESTSET="ext4/001 generic/001" /root/runtests.sh
   `tmpfs`) writable directory `$SCRATCH`:
   ```bash
   mkdir -p "$SCRATCH/tmp" "$SCRATCH/vtmp" "$SCRATCH/disks"
-  for d in vdb:5g vdc:5g vdd:5g vde:20g vdf:20g vdg:5g vdi:1g vdj:1g; do
+  for d in vdb:8g vdc:5g vdd:8g vde:20g vdf:20g vdg:5g vdi:1g vdj:1g; do
     qemu-img create -q -f raw "$SCRATCH/disks/${d%:*}" "${d#*:}"
   done
   /sbin/mke2fs -q -t ext4 -F "$SCRATCH/disks/vdb"

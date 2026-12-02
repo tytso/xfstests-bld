@@ -166,9 +166,9 @@ function compute_partition_sizes()
     # The final scratch disk size is computed by adding the partitions to be
     # used to scratch_size.
     local scratch_size=0
-    local pri_tst_in_use_size="${2:-5}"
+    local pri_tst_in_use_size="${2:-8}"
     local sm_scr_in_use_size="${3:-5}"
-    local sm_tst_in_use_size="${4:-5}"
+    local sm_tst_in_use_size="${4:-8}"
     local lg_tst_in_use_size="${5:-20}"
     local lg_scr_in_use_size="${6:-20}"
     local tiny_tst_in_use_size="${7:-1}"

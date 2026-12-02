@@ -11,6 +11,7 @@ offline tests:
 * run-all-offline-tests
 * appliance-scripts/test_gce_finalize_wait.py
 * appliance-scripts/test_gce_setup_scratch.py
+* appliance-scripts/test_kvm_do_setup.py
 * bash-completion/test_bash_completion.py
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
@@ -77,6 +78,13 @@ descriptor is unavailable, and never exits the wait loop early.
 sizing, `GCE_MIN_SCR_SIZE` above 100, explicit `--gce-disk-spec` sizes
 (bare, `GB`, `TB`), clamping undersized specs to `LV_MIN_SCRATCH_SIZE`,
 and missing LV diagnostics.
+
+`appliance-scripts/test_kvm_do_setup.py` runs offline tests for
+`run-fstests/util/kvm-do-setup` and the `kvm-xfstests` `< 8 GiB` disk
+hint, covering fresh 8 GiB test-disk creation, growing existing 5 GiB
+ext4 `vdb` and `vdd` images, leaving non-regular `VDB` paths untouched,
+handling locked/failed `qemu-img resize` and `e2fsck` failures safely,
+and verifying the `< 8 GiB` hint (pre-run pause and post-run repeat).
 
 ## bash-completion
 

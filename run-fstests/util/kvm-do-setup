@@ -8,40 +8,115 @@ else
     DIR="$(dirname "$(dirname "$0")")"
 fi
 
-if which mke2fs 2>&1 > /dev/null ; then
-    MKE2FS=$(which mke2fs)
-elif test -x /sbin/mke2fs ; then
-    MKE2FS=/sbin/mke2fs
-else
-    echo "Can't find mke2fs"
+find_prog() {
+    if command -v "$1" >/dev/null 2>&1 ; then
+	command -v "$1"
+    elif test -x "/sbin/$1" ; then
+	echo "/sbin/$1"
+    elif test -x "/usr/sbin/$1" ; then
+	echo "/usr/sbin/$1"
+    else
+	return 1
+    fi
+}
+
+MKE2FS=$(find_prog mke2fs)
+if test -z "$MKE2FS" ; then
+    echo "Can't find mke2fs" >&2
     exit 1
 fi
-mkdir -p $DIR/disks
-if test ! -f "$DIR/disks/vdb" ; then
-    qemu-img create -f raw "$DIR/disks/vdb" 5g
-    $MKE2FS -q -t ext4 -F "$DIR/disks/vdb"
-fi
-if test ! -f "$DIR/disks/vdc" ; then
-    qemu-img create -f raw "$DIR/disks/vdc" 5g
-fi
-if test ! -f "$DIR/disks/vdd" ; then
-    qemu-img create -f raw "$DIR/disks/vdd" 5g
-fi
-if test ! -f "$DIR/disks/vde" ; then
-    qemu-img create -f raw "$DIR/disks/vde" 20g
-fi
-if test ! -f "$DIR/disks/vdf" ; then
-    qemu-img create -f raw "$DIR/disks/vdf" 20g
-fi
-if test ! -f "$DIR/disks/vdg" ; then
-    qemu-img create -f raw "$DIR/disks/vdg" 5g
-    $MKE2FS -q -t ext4 -F "$DIR/disks/vdg"
-fi
-if test ! -f "$DIR/disks/vdi" ; then
-    qemu-img create -f raw "$DIR/disks/vdi" 1g
-fi
-if test ! -f "$DIR/disks/vdj" ; then
-    qemu-img create -f raw "$DIR/disks/vdj" 1g
-fi
+E2FSCK=$(find_prog e2fsck || true)
+RESIZE2FS=$(find_prog resize2fs || true)
+BLKID=$(find_prog blkid || true)
 
+MIN_TEST_DISK_BYTES=8589934592
 
+file_size_bytes() {
+    stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null
+}
+
+grow_raw_disk() {
+    path="$1"
+    want_bytes="$2"
+    want_size="$3"
+    resize_ext4="$4"
+
+    # Leave block devices and other non-regular files untouched.
+    test -f "$path" || return 0
+    cur=$(file_size_bytes "$path")
+    test -n "$cur" || return 0
+    test "$cur" -ge "$want_bytes" && return 0
+
+    echo "Growing $path to $want_size..."
+    if ! qemu-img resize -q -f raw "$path" "$want_size" ; then
+	echo "Warning: failed to resize $path (is a VM using it?); leaving untouched." >&2
+	return 0
+    fi
+
+    if test "$resize_ext4" = "ext4" ; then
+	fstype=""
+	if test -n "$BLKID" ; then
+	    fstype=$("$BLKID" -s TYPE -o value "$path" 2>/dev/null || true)
+	fi
+	if test "$fstype" = "ext4" ; then
+	    if test -z "$E2FSCK" || test -z "$RESIZE2FS" ; then
+		echo "Warning: e2fsck/resize2fs not found; $path image grew to $want_size but its ext4 filesystem was not resized. Remove $path and run 'kvm-xfstests setup' to recreate it." >&2
+		return 0
+	    fi
+	    "$E2FSCK" -fp "$path" >/dev/null
+	    fsck_rc=$?
+	    if test "$fsck_rc" -gt 1 ; then
+		echo "Warning: e2fsck failed on $path (exit $fsck_rc); $path image grew to $want_size but its ext4 filesystem was not resized. Remove $path and run 'kvm-xfstests setup' to recreate it." >&2
+		return 0
+	    fi
+	    if ! "$RESIZE2FS" "$path" >/dev/null ; then
+		echo "Warning: resize2fs failed on $path; $path image grew to $want_size but its ext4 filesystem was not resized. Remove $path and run 'kvm-xfstests setup' to recreate it." >&2
+		return 0
+	    fi
+	fi
+    fi
+}
+
+VDB="${VDB:-$DIR/disks/vdb}"
+VDC="${VDC:-$DIR/disks/vdc}"
+VDD="${VDD:-$DIR/disks/vdd}"
+VDE="${VDE:-$DIR/disks/vde}"
+VDF="${VDF:-$DIR/disks/vdf}"
+VDG="${VDG:-$DIR/disks/vdg}"
+VDI="${VDI:-$DIR/disks/vdi}"
+VDJ="${VDJ:-$DIR/disks/vdj}"
+
+for d in "$VDB" "$VDC" "$VDD" "$VDE" "$VDF" "$VDG" "$VDI" "$VDJ" ; do
+    mkdir -p "$(dirname "$d")"
+done
+
+if test ! -e "$VDB" && test ! -L "$VDB" ; then
+    qemu-img create -f raw "$VDB" 8g
+    "$MKE2FS" -q -t ext4 -F "$VDB"
+else
+    grow_raw_disk "$VDB" "$MIN_TEST_DISK_BYTES" 8g ext4
+fi
+if test ! -e "$VDC" && test ! -L "$VDC" ; then
+    qemu-img create -f raw "$VDC" 5g
+fi
+if test ! -e "$VDD" && test ! -L "$VDD" ; then
+    qemu-img create -f raw "$VDD" 8g
+else
+    grow_raw_disk "$VDD" "$MIN_TEST_DISK_BYTES" 8g ""
+fi
+if test ! -e "$VDE" && test ! -L "$VDE" ; then
+    qemu-img create -f raw "$VDE" 20g
+fi
+if test ! -e "$VDF" && test ! -L "$VDF" ; then
+    qemu-img create -f raw "$VDF" 20g
+fi
+if test ! -e "$VDG" && test ! -L "$VDG" ; then
+    qemu-img create -f raw "$VDG" 5g
+    "$MKE2FS" -q -t ext4 -F "$VDG"
+fi
+if test ! -e "$VDI" && test ! -L "$VDI" ; then
+    qemu-img create -f raw "$VDI" 1g
+fi
+if test ! -e "$VDJ" && test ! -L "$VDJ" ; then
+    qemu-img create -f raw "$VDJ" 1g
+fi

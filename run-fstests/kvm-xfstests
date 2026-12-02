@@ -41,6 +41,7 @@ case "$1" in
     setup)
 	shift
 	export KVM_XFSTESTS_DIR="$DIR"
+	export VDB VDC VDD VDE VDF VDG VDI VDJ
 	XFSTESTS_FLAVOR=$XFSTESTS_FLAVOR "$DIR/util/kvm-do-setup" "$@"
 	exit $?
 	;;
@@ -135,6 +136,7 @@ if test -z "$NO_ACTION" ; then
 	 -a -e $VDI -a -e $VDJ
     then
 	echo "Test disks don't exist, running setup..."
+	export VDB VDC VDD VDE VDF VDG VDI VDJ
 	$DIR/util/kvm-do-setup
     fi
 
@@ -147,6 +149,22 @@ if test -z "$NO_ACTION" ; then
 	fi
     done
 fi
+
+SMALL_TEST_DISK_MSG=""
+for i in "$VDB" "$VDD"
+do
+    if test -f "$i" ; then
+	sz=$(stat -c %s "$i" 2>/dev/null || stat -f %z "$i" 2>/dev/null)
+	if test -n "$sz" && test "$sz" -lt 8589934592 ; then
+	    SMALL_TEST_DISK_MSG="Note: test disk(s) smaller than 8 GiB; run 'kvm-xfstests setup' to grow them."
+	    echo "$SMALL_TEST_DISK_MSG" >&2
+	    if test -z "$NO_ACTION" ; then
+		sleep 1
+	    fi
+	    break
+	fi
+    fi
+done
 
 if type ionice >& /dev/null ; then
     IONICE="ionice -n 5"
@@ -380,4 +398,7 @@ else
 fi
 # Fix line wrap from qemu
 echo -ne '\e[?7h'
+if test -n "$SMALL_TEST_DISK_MSG" -a -z "$NO_ACTION" ; then
+    echo "$SMALL_TEST_DISK_MSG" >&2
+fi
 exit $exit_code

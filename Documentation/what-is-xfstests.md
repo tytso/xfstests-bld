@@ -54,11 +54,13 @@ file system on the SCRATCH device.  In contrast, the TEST device is
 never formatted by xfstests, and is intended to be a long lived,
 "aged" file system.
 
-For most ext4 file systems configurations, the TEST and SCRATCH device
-should be 5GB.  Smaller, and some tests may not run correctly.
-Larger, and the tests will take a long time to run --- especially
-those tests that need to fill the file system to test ENOSPC handling.
-There are a few file system configurations for ext4 (most notable,
+For most file system configurations, the TEST device is 8 GiB and the
+SCRATCH device is 5 GiB.  The TEST device is larger because several
+`auto` tests require up to 5 GiB free on `TEST_DIR` (for example
+`generic/701` and `generic/694`) and debris from earlier tests accumulates
+on the long-lived TEST file system, whereas ENOSPC tests that fill a
+file system run on SCRATCH and would take longer if SCRATCH were larger.
+There are a few file system configurations for ext4 (most notably,
 bigalloc_4k) which require a 20GB test and scratch device.
 
 For this reason, kvm-xfstests uses five file system devices, /dev/vdb,
