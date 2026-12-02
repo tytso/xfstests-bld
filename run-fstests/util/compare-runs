@@ -1,0 +1,2361 @@
+#!/usr/bin/env python3
+"""Compare two xfstests-bld test runs (GCE, LTM, KVM, or standalone XML).
+
+Accepts unpacked results directories (LTM multi-shard, direct GCE/KVM, or a
+single results-<cfg> directory), results tarballs (.tar.xz/.tar.gz/.tgz/.tar),
+or standalone JUnit XML files (results.xml).  When invoked via
+`gce-xfstests compare-runs`, GCS test-run-ids and gs:// URIs are resolved
+before invoking this script.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+from dataclasses import dataclass, field
+import fnmatch
+import gzip
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import shlex
+import statistics
+import sys
+import tarfile
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import xml.etree.ElementTree as ET
+
+PSEUDO_TESTS = frozenset(("preempted", "timeout", "setup", "aborted"))
+HARD_PROBE_STATES = frozenset(("enospc", "erofs", "eio", "efsclean", "error"))
+KNOWN_ARCHES = frozenset(
+    ("x86_64", "aarch64", "arm64", "i686", "i386", "riscv64", "s390x", "ppc64le")
+)
+VOLATILE_CLI_VALUE_FLAGS = frozenset(("--instance-name", "--testrunid"))
+SPACE_SKIP_RE = re.compile(r"requires at least (\d+)GB free on (\S+)")
+LV_PAIR_RE = re.compile(r"\b(VD[BCDEFIJ]):\s*(\d+[A-Za-z]+)")
+TOTAL_DISK_RE = re.compile(r"\bTotal disk size:\s*(\d+)")
+SDB_SIZE_RE = re.compile(
+    r"\[sdb\]\s+\d+\s+512-byte logical blocks:\s*\([^/]+/([^)]+)\)"
+)
+LTM_SHARD_RE = re.compile(r"^SHARD\s+([A-Za-z0-9_-]+)\s*$")
+LTM_MACH_DISK_RE = re.compile(r"(\d+\s*GB\s+SSD,\s*\d+\s*GB\s+local\s+SSD)")
+KCONFIG_LINE_RE = re.compile(r"^(CONFIG_[A-Za-z0-9_]+)=(.*)$")
+HIGH_PRIORITY_KCONFIG_PREFIXES = (
+    "CONFIG_KASAN",
+    "CONFIG_KCSAN",
+    "CONFIG_UBSAN",
+    "CONFIG_LOCKDEP",
+    "CONFIG_PROVE_LOCKING",
+    "CONFIG_DEBUG_LOCK",
+    "CONFIG_SLUB_DEBUG",
+    "CONFIG_KMEMLEAK",
+    "CONFIG_FAULT_INJECTION",
+    "CONFIG_PREEMPT",
+    "CONFIG_EXT4_",
+    "CONFIG_JBD2",
+    "CONFIG_XFS_",
+    "CONFIG_BTRFS_",
+    "CONFIG_F2FS_",
+    "CONFIG_OVERLAY_",
+    "CONFIG_FS_ENCRYPTION",
+    "CONFIG_FS_VERITY",
+    "CONFIG_FS_DAX",
+    "CONFIG_BLK_DEV_",
+    "CONFIG_DM_",
+)
+TAR_SUFFIXES = (".tar.xz", ".txz", ".tar.gz", ".tgz", ".tar.bz2", ".tar")
+LV_ORDER = ("VDB", "VDC", "VDD", "VDE", "VDF", "VDI", "VDJ")
+
+
+@dataclass
+class TestOutcome:
+    name: str
+    runs: int = 0
+    passed: int = 0
+    failed: int = 0
+    errored: int = 0
+    skipped: int = 0
+    attempt_times: List[float] = field(default_factory=list)
+    skip_reason: str = ""
+    fail_reason: str = ""
+    error_reason: str = ""
+
+    @property
+    def category(self) -> str:
+        if self.errored > 0:
+            return "error"
+        if self.failed > 0:
+            return "fail" if self.failed == self.runs else "flaky"
+        if self.skipped > 0 and self.skipped == self.runs:
+            return "skip"
+        if self.passed > 0:
+            return "pass"
+        return "unknown"
+
+    @property
+    def status_label(self) -> str:
+        if self.errored > 0:
+            if self.errored == self.runs:
+                return "error"
+            return "error(%d/%d)" % (self.errored, self.runs)
+        if self.failed > 0:
+            if self.failed == self.runs:
+                return "fail"
+            return "flaky(%d/%d)" % (self.failed, self.runs)
+        if self.skipped > 0 and self.skipped == self.runs:
+            return "skip"
+        if self.passed > 0:
+            return "pass"
+        return "unknown"
+
+    @property
+    def executed(self) -> bool:
+        return self.category in ("pass", "fail", "flaky", "error")
+
+    @property
+    def mean_time(self) -> Optional[float]:
+        if not self.executed or not self.attempt_times:
+            return None
+        return sum(self.attempt_times) / len(self.attempt_times)
+
+
+@dataclass
+class ConfigEvents:
+    setup_error: Optional[str] = None
+    setup_skipped: Optional[str] = None
+    aborted_reason: Optional[str] = None
+    timed_out: bool = False
+    preempt_count: int = 0
+
+    def summary_tags(self) -> List[str]:
+        tags: List[str] = []
+        if self.setup_error:
+            tags.append("setup error: %s" % shorten_text(self.setup_error, 60))
+        if self.setup_skipped:
+            tags.append("config skipped: %s" % shorten_text(self.setup_skipped, 60))
+        if self.timed_out:
+            tags.append("VM timed out")
+        if self.aborted_reason is not None:
+            if self.aborted_reason:
+                tags.append("VM aborted: %s" % shorten_text(self.aborted_reason, 50))
+            else:
+                tags.append("VM aborted")
+        if self.preempt_count > 0:
+            tags.append(
+                "%d VM preempt%s"
+                % (self.preempt_count, "" if self.preempt_count == 1 else "s")
+            )
+        return tags
+
+    def has_failure_event(self) -> bool:
+        return bool(self.setup_error or self.timed_out or self.aborted_reason is not None)
+
+
+@dataclass
+class SpaceSkip:
+    test_name: str
+    required_gb: int
+    mount: str
+    role: str  # "TEST_DIR", "SCRATCH_MNT", or "other"
+
+
+@dataclass
+class TestDirMetrics:
+    samples: int = 0
+    unmounted: int = 0
+    total_kb: Optional[int] = None
+    peak_used_kb: Optional[int] = None
+    min_avail_kb: Optional[int] = None
+    hard_failures: List[Tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class ConfigResult:
+    name: str
+    shard: str = ""
+    wall_time: Optional[float] = None
+    tests: Dict[str, TestOutcome] = field(default_factory=dict)
+    events: ConfigEvents = field(default_factory=ConfigEvents)
+    space_skips: Dict[str, SpaceSkip] = field(default_factory=dict)
+    properties: Dict[str, str] = field(default_factory=dict)
+    fstestver: Dict[str, str] = field(default_factory=dict)
+    fs_config: Dict[str, str] = field(default_factory=dict)
+    test_dir: Optional[TestDirMetrics] = None
+    lv_sizes: Dict[str, str] = field(default_factory=dict)
+    total_disk_size: Optional[str] = None
+    pd_size: Optional[str] = None
+    missing_results_xml: bool = False
+
+
+@dataclass
+class ShardMeta:
+    shard_id: str
+    run_stats: Dict[str, str] = field(default_factory=dict)
+    fstestver: Dict[str, str] = field(default_factory=dict)
+    cmdline: str = ""
+    kernel_version: str = ""
+    lv_sizes: Dict[str, str] = field(default_factory=dict)
+    total_disk_size: Optional[str] = None
+    pd_size: Optional[str] = None
+
+
+@dataclass
+class RunData:
+    source_path: str
+    label: str
+    mode: str = "unknown"
+    shard_count: int = 0
+    testrunid: str = ""
+    cmdline: str = ""
+    kernels: List[str] = field(default_factory=list)
+    kconfig: Optional[Dict[str, str]] = None
+    kconfig_heterogeneous: bool = False
+    fstestimg: List[str] = field(default_factory=list)
+    fstestver: Dict[str, str] = field(default_factory=dict)
+    fstestset: List[str] = field(default_factory=list)
+    fstestexc: List[str] = field(default_factory=list)
+    fstestopt: List[str] = field(default_factory=list)
+    mntopts: List[str] = field(default_factory=list)
+    lv_sizes: Dict[str, str] = field(default_factory=dict)
+    total_disk_size: Optional[str] = None
+    pd_size: Optional[str] = None
+    configs: Dict[str, ConfigResult] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
+
+
+def shorten_text(text: str, limit: int = 56) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 3)] + "..."
+
+
+def clean_failure_reason(reason: str) -> str:
+    if not reason:
+        return ""
+    text = html.unescape(reason).strip()
+    text = re.sub(r"^-\s*", "", text)
+    if "output mismatch" in text:
+        return "output mismatch"
+    if "is inconsistent" in text:
+        return "filesystem inconsistent"
+    text = re.sub(r"\s*\(see\s+/results/[^)]+\)", "", text)
+    return shorten_text(text, 48)
+
+
+def clean_skip_reason(reason: str, space_skip: Optional[SpaceSkip] = None) -> str:
+    if space_skip is not None:
+        return "%dGB on %s" % (space_skip.required_gb, space_skip.mount)
+    if not reason:
+        return ""
+    text = html.unescape(reason).strip()
+    text = re.sub(r"^This test requires\s+", "requires ", text)
+    text = re.sub(r"\s+to run$", "", text)
+    return shorten_text(text, 44)
+
+
+def parse_kv_file(text: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Parse run-stats / ltm-run-stats / config into (kv, fstestver)."""
+    kv: Dict[str, str] = {}
+    ver: Dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1]
+        if k == "FSTESTVER":
+            comp, cver = parse_fstestver_value(v)
+            if comp:
+                ver[comp] = cver
+        elif k not in kv:
+            kv[k] = v
+    return kv, ver
+
+
+def parse_fstestver_value(val: str) -> Tuple[str, str]:
+    text = html.unescape(val).strip()
+    if not text:
+        return "", ""
+    parts = re.split(r"[\t ]+", text, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0].strip(), parts[1].strip()
+    return parts[0].strip(), ""
+
+
+def parse_ltm_info(text: str) -> Tuple[str, str, Dict[str, Dict[str, str]]]:
+    """Extract (testrunid, original_cmdline, {shard_id: info}) from ltm-info."""
+    testrunid = ""
+    orig_cmd = ""
+    shards: Dict[str, Dict[str, str]] = {}
+    cur_shard: Optional[str] = None
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("LTM test run ID "):
+            testrunid = line[len("LTM test run ID ") :].strip()
+            if testrunid and not testrunid.startswith("ltm-"):
+                testrunid = "ltm-" + testrunid
+            continue
+        if line.startswith("Original command:"):
+            orig_cmd = line[len("Original command:") :].strip()
+            continue
+        m = LTM_SHARD_RE.match(line)
+        if m:
+            cur_shard = m.group(1)
+            shards.setdefault(cur_shard, {})
+            continue
+        if cur_shard is None:
+            continue
+        if line.startswith("split config:"):
+            shards[cur_shard]["split_config"] = line[len("split config:") :].strip()
+        elif line.startswith("machine type:"):
+            mt = line[len("machine type:") :].strip()
+            shards[cur_shard]["machine_type_line"] = mt
+            shards[cur_shard]["machine_type"] = mt.split()[0] if mt else ""
+            dm = LTM_MACH_DISK_RE.search(mt)
+            if dm:
+                shards[cur_shard]["disk_spec"] = dm.group(1)
+    return testrunid, orig_cmd, shards
+
+
+def parse_setup_syslog_stream(
+    lines: Iterable[str | bytes],
+) -> Tuple[Dict[str, str], Optional[str], Optional[str]]:
+    """Scan setup-syslog lines for LV sizes, Total disk size, and scratch PD size."""
+    lv_sizes: Dict[str, str] = {}
+    total_disk: Optional[str] = None
+    pd_size: Optional[str] = None
+    for raw in lines:
+        line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+        if "VD" in line:
+            for dev, sz in LV_PAIR_RE.findall(line):
+                lv_sizes[dev] = sz.lower()
+        if total_disk is None and "Total disk size:" in line:
+            m = TOTAL_DISK_RE.search(line)
+            if m:
+                total_disk = m.group(1)
+        if pd_size is None and "[sdb]" in line:
+            m = SDB_SIZE_RE.search(line)
+            if m:
+                pd_size = m.group(1).strip()
+    return lv_sizes, total_disk, pd_size
+
+
+def parse_config_gz(raw_bytes: bytes) -> Tuple[Optional[Dict[str, str]], str]:
+    """Decompress config.gz and return ({CONFIG_*: value}, sha256_of_active_items)."""
+    try:
+        text = gzip.decompress(raw_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return None, ""
+    cfg: Dict[str, str] = {}
+    for line in text.splitlines():
+        m = KCONFIG_LINE_RE.match(line.strip())
+        if m:
+            cfg[m.group(1)] = m.group(2)
+    h = hashlib.sha256()
+    for k in sorted(cfg):
+        h.update(("%s=%s\n" % (k, cfg[k])).encode("utf-8"))
+    return cfg, h.hexdigest()
+
+
+def parse_test_dir_usage_text(text: str) -> Optional[TestDirMetrics]:
+    metrics = TestDirMetrics()
+    valid = 0
+    for raw in text.splitlines():
+        parts = raw.strip().split()
+        if len(parts) < 3:
+            continue
+        _ts, test_name, state = parts[0], parts[1], parts[2]
+        kv = {}
+        for tok in parts[3:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = v
+        valid += 1
+        if state == "unmounted":
+            metrics.unmounted += 1
+            continue
+        metrics.samples += 1
+        for key, attr, cmp_fn in (
+            ("total", "total_kb", max),
+            ("used", "peak_used_kb", max),
+            ("avail", "min_avail_kb", min),
+        ):
+            raw_v = kv.get(key, "-")
+            if raw_v and raw_v != "-":
+                try:
+                    n = int(raw_v)
+                except ValueError:
+                    continue
+                if n >= 0:
+                    cur = getattr(metrics, attr)
+                    setattr(metrics, attr, n if cur is None else cmp_fn(cur, n))
+        if state in HARD_PROBE_STATES:
+            metrics.hard_failures.append((state, test_name))
+    return metrics if valid > 0 else None
+
+
+def classify_mount_role(mount: str, fs_config: Dict[str, str]) -> str:
+    mnt = mount.rstrip("/")
+    test_dir = fs_config.get("TEST_DIR", "").rstrip("/")
+    scratch_mnt = fs_config.get("SCRATCH_MNT", "").rstrip("/")
+    if test_dir and (mnt == test_dir or mnt.startswith(test_dir + "/")):
+        return "TEST_DIR"
+    if scratch_mnt and (mnt == scratch_mnt or mnt.startswith(scratch_mnt + "/")):
+        return "SCRATCH_MNT"
+    return "other"
+
+
+def _parse_float(val: Optional[str]) -> Optional[float]:
+    if not val:
+        return None
+    try:
+        return float(val)
+    except ValueError:
+        return None
+
+
+def parse_testsuite_element(
+    ts_elem: ET.Element,
+    cfg_name: str,
+    shard: str,
+    fs_config: Dict[str, str],
+) -> ConfigResult:
+    props: Dict[str, str] = {}
+    ver: Dict[str, str] = {}
+    props_el = ts_elem.find("properties")
+    if props_el is not None:
+        for p in props_el.findall("property"):
+            k = p.get("name") or ""
+            v = html.unescape(p.get("value") or "")
+            if k == "FSTESTVER":
+                comp, cver = parse_fstestver_value(v)
+                if comp:
+                    ver[comp] = cver
+            elif k:
+                props[k] = v
+
+    resolved_cfg = cfg_name
+    if not resolved_cfg or resolved_cfg == "unknown":
+        resolved_cfg = props.get("TESTCFG") or props.get("FSTESTCFG") or "unknown"
+
+    cfg = ConfigResult(
+        name=resolved_cfg,
+        shard=shard,
+        wall_time=_parse_float(ts_elem.get("time")),
+        properties=props,
+        fstestver=ver,
+        fs_config=dict(fs_config),
+    )
+
+    for tc in ts_elem.findall("testcase"):
+        tname = tc.get("name") or ""
+        if not tname:
+            continue
+        fail_el = tc.find("failure")
+        err_el = tc.find("error")
+        skip_el = tc.find("skipped")
+
+        if tname in PSEUDO_TESTS:
+            if tname == "preempted":
+                cfg.events.preempt_count += 1
+            elif tname == "timeout":
+                cfg.events.timed_out = True
+            elif tname == "aborted":
+                msg = html.unescape(err_el.get("message") or "") if err_el is not None else ""
+                cfg.events.aborted_reason = msg
+            elif tname == "setup":
+                if err_el is not None:
+                    cfg.events.setup_error = (
+                        html.unescape(err_el.get("message") or "") or "unknown error"
+                    )
+                elif skip_el is not None:
+                    cfg.events.setup_skipped = (
+                        html.unescape(skip_el.get("message") or "") or "unsupported"
+                    )
+            continue
+
+        out = cfg.tests.get(tname)
+        if out is None:
+            out = TestOutcome(name=tname)
+            cfg.tests[tname] = out
+        out.runs += 1
+        t_val = _parse_float(tc.get("time"))
+        if err_el is not None:
+            out.errored += 1
+            msg = html.unescape(err_el.get("message") or "")
+            if msg and not out.error_reason:
+                out.error_reason = msg
+            if t_val is not None:
+                out.attempt_times.append(t_val)
+        elif fail_el is not None:
+            out.failed += 1
+            msg = html.unescape(fail_el.get("message") or "")
+            if msg and not out.fail_reason:
+                out.fail_reason = msg
+            if t_val is not None:
+                out.attempt_times.append(t_val)
+        elif skip_el is not None:
+            out.skipped += 1
+            msg = html.unescape(skip_el.get("message") or "")
+            if msg and not out.skip_reason:
+                out.skip_reason = msg
+            m = SPACE_SKIP_RE.search(msg)
+            if m:
+                gb = int(m.group(1))
+                mnt = m.group(2)
+                role = classify_mount_role(mnt, fs_config)
+                cfg.space_skips[tname] = SpaceSkip(
+                    test_name=tname, required_gb=gb, mount=mnt, role=role
+                )
+        else:
+            out.passed += 1
+            if t_val is not None:
+                out.attempt_times.append(t_val)
+
+    return cfg
+
+
+def parse_check_time_fallback(
+    text: str,
+    cfg_name: str,
+    shard: str,
+    fs_config: Dict[str, str],
+    notrun_map: Dict[str, str],
+) -> ConfigResult:
+    cfg = ConfigResult(
+        name=cfg_name,
+        shard=shard,
+        fs_config=dict(fs_config),
+        missing_results_xml=True,
+    )
+    total = 0.0
+    for raw in text.splitlines():
+        parts = raw.split()
+        if len(parts) == 2:
+            t = _parse_float(parts[1])
+            if t is not None:
+                cfg.tests[parts[0]] = TestOutcome(
+                    name=parts[0], runs=1, passed=1, attempt_times=[t]
+                )
+                total += t
+    cfg.wall_time = total if cfg.tests else None
+    for tname, reason in notrun_map.items():
+        if tname not in cfg.tests:
+            cfg.tests[tname] = TestOutcome(
+                name=tname, runs=1, skipped=1, skip_reason=reason
+            )
+        m = SPACE_SKIP_RE.search(reason)
+        if m:
+            gb = int(m.group(1))
+            mnt = m.group(2)
+            cfg.space_skips[tname] = SpaceSkip(
+                test_name=tname,
+                required_gb=gb,
+                mount=mnt,
+                role=classify_mount_role(mnt, fs_config),
+            )
+    return cfg
+
+
+@dataclass
+class RawConfigBundle:
+    shard: str
+    cfg_name: str
+    results_xml: Optional[bytes] = None
+    check_time: Optional[str] = None
+    config_text: Optional[str] = None
+    test_dir_usage: Optional[str] = None
+    notrun: Dict[str, str] = field(default_factory=dict)
+
+
+class RawRunCollector:
+    """Collects raw files from either a directory tree or a streaming tarball."""
+
+    def __init__(self, source_path: str, label: str):
+        self.source_path = source_path
+        self.label = label
+        self.top_files: Dict[str, str] = {}
+        self.top_results_xml: Optional[bytes] = None
+        self.shards: Dict[str, ShardMeta] = {}
+        self.bundles: Dict[Tuple[str, str], RawConfigBundle] = {}
+        self.kconfig: Optional[Dict[str, str]] = None
+        self.kconfig_hash: str = ""
+        self.kconfig_heterogeneous: bool = False
+        self.warnings: List[str] = []
+
+    def add_kconfig(self, raw_bytes: bytes) -> None:
+        cfg, digest = parse_config_gz(raw_bytes)
+        if cfg is None:
+            return
+        if self.kconfig is None:
+            self.kconfig = cfg
+            self.kconfig_hash = digest
+        elif digest != self.kconfig_hash:
+            self.kconfig_heterogeneous = True
+
+    def get_shard(self, shard_id: str) -> ShardMeta:
+        s = self.shards.get(shard_id)
+        if s is None:
+            s = ShardMeta(shard_id=shard_id)
+            self.shards[shard_id] = s
+        return s
+
+    def get_bundle(self, shard: str, cfg_name: str) -> RawConfigBundle:
+        key = (shard, cfg_name)
+        b = self.bundles.get(key)
+        if b is None:
+            b = RawConfigBundle(shard=shard, cfg_name=cfg_name)
+            self.bundles[key] = b
+        return b
+
+    def finalize(self) -> RunData:
+        run = RunData(source_path=self.source_path, label=self.label)
+        run.warnings.extend(self.warnings)
+        run.kconfig = self.kconfig
+        run.kconfig_heterogeneous = self.kconfig_heterogeneous
+
+        # Parse top-level LTM metadata if present.
+        ltm_stats: Dict[str, str] = {}
+        if "ltm-run-stats" in self.top_files:
+            ltm_stats, _ = parse_kv_file(self.top_files["ltm-run-stats"])
+        ltm_id = ""
+        ltm_cmd = ""
+        ltm_shards: Dict[str, Dict[str, str]] = {}
+        if "ltm-info" in self.top_files:
+            ltm_id, ltm_cmd, ltm_shards = parse_ltm_info(self.top_files["ltm-info"])
+
+        top_run_stats: Dict[str, str] = {}
+        top_ver: Dict[str, str] = {}
+        if "run-stats" in self.top_files and "LTM aggregate file" not in self.top_files["run-stats"][:80]:
+            top_run_stats, top_ver = parse_kv_file(self.top_files["run-stats"])
+
+        # Build ConfigResult objects from collected per-config bundles.
+        for (shard, cfg_name), bundle in sorted(self.bundles.items()):
+            fs_cfg: Dict[str, str] = {}
+            if bundle.config_text:
+                fs_cfg, _ = parse_kv_file(bundle.config_text)
+            cfg_res: Optional[ConfigResult] = None
+            if bundle.results_xml is not None:
+                try:
+                    root = ET.fromstring(bundle.results_xml)
+                    if root.tag == "testsuite":
+                        cfg_res = parse_testsuite_element(root, cfg_name, shard, fs_cfg)
+                    elif root.tag == "testsuites":
+                        suites = root.findall("testsuite")
+                        if suites:
+                            cfg_res = parse_testsuite_element(suites[0], cfg_name, shard, fs_cfg)
+                except ET.ParseError as e:
+                    run.warnings.append("%s (%s): XML parse error: %s" % (self.label, cfg_name, e))
+            if cfg_res is None:
+                if bundle.check_time is not None or bundle.notrun:
+                    cfg_res = parse_check_time_fallback(
+                        bundle.check_time or "", cfg_name, shard, fs_cfg, bundle.notrun
+                    )
+                else:
+                    cfg_res = ConfigResult(
+                        name=cfg_name, shard=shard, fs_config=fs_cfg, missing_results_xml=True
+                    )
+            if bundle.test_dir_usage:
+                cfg_res.test_dir = parse_test_dir_usage_text(bundle.test_dir_usage)
+
+            # Enrich config properties from shard/top run-stats and setup-syslog.
+            smeta = self.shards.get(shard) or self.shards.get("")
+            if smeta is not None:
+                for k, v in smeta.run_stats.items():
+                    cfg_res.properties.setdefault(k, v)
+                for k, v in smeta.fstestver.items():
+                    cfg_res.fstestver.setdefault(k, v)
+                if smeta.lv_sizes:
+                    cfg_res.lv_sizes = dict(smeta.lv_sizes)
+                if smeta.total_disk_size:
+                    cfg_res.total_disk_size = smeta.total_disk_size
+                if smeta.pd_size:
+                    cfg_res.pd_size = smeta.pd_size
+            for k, v in top_run_stats.items():
+                cfg_res.properties.setdefault(k, v)
+            for k, v in top_ver.items():
+                cfg_res.fstestver.setdefault(k, v)
+            if shard in ltm_shards:
+                sinfo = ltm_shards[shard]
+                if sinfo.get("machine_type"):
+                    cfg_res.properties.setdefault("MACHINE TYPE", sinfo["machine_type"])
+                if not cfg_res.pd_size and sinfo.get("disk_spec"):
+                    cfg_res.pd_size = sinfo["disk_spec"]
+
+            key_name = cfg_res.name
+            if key_name in run.configs:
+                alt = "%s [%s]" % (key_name, shard or "dup")
+                run.warnings.append(
+                    "%s: duplicate config %s (disambiguated as %s)"
+                    % (self.label, key_name, alt)
+                )
+                key_name = alt
+                cfg_res.name = alt
+            run.configs[key_name] = cfg_res
+
+        # Fallback: top-level merged results.xml if no per-config bundles were found.
+        if not run.configs and self.top_results_xml is not None:
+            try:
+                root = ET.fromstring(self.top_results_xml)
+                suites = root.findall("testsuite") if root.tag == "testsuites" else (
+                    [root] if root.tag == "testsuite" else []
+                )
+                for idx, ts in enumerate(suites):
+                    cfg_res = parse_testsuite_element(ts, "", "", {})
+                    key_name = cfg_res.name
+                    if key_name in run.configs:
+                        key_name = "%s [%d]" % (key_name, idx + 1)
+                        cfg_res.name = key_name
+                    run.configs[key_name] = cfg_res
+            except ET.ParseError as e:
+                run.warnings.append("%s: results.xml parse error: %s" % (self.label, e))
+
+        # Check ltm-info for assigned configs whose shard never produced results.
+        for sid, sinfo in sorted(ltm_shards.items()):
+            split_cfg = sinfo.get("split_config", "")
+            for sc in [c.strip() for c in split_cfg.split(",") if c.strip()]:
+                if sc not in run.configs:
+                    miss = ConfigResult(
+                        name=sc, shard=sid, missing_results_xml=True
+                    )
+                    if sinfo.get("machine_type"):
+                        miss.properties["MACHINE TYPE"] = sinfo["machine_type"]
+                    run.configs[sc] = miss
+
+        # Aggregate run-level metadata.
+        is_ltm = bool(ltm_stats or ltm_shards) or any(
+            c.shard for c in run.configs.values()
+        )
+        has_gce = any(
+            c.properties.get("FSTESTIMG")
+            or c.properties.get("GCE ZONE")
+            or c.properties.get("GCE ID")
+            for c in run.configs.values()
+        ) or bool(top_run_stats.get("FSTESTIMG") or top_run_stats.get("GCE ZONE"))
+
+        if is_ltm:
+            run.mode = "LTM"
+            shard_ids = set(ltm_shards.keys()) | {
+                c.shard for c in run.configs.values() if c.shard
+            }
+            run.shard_count = len(shard_ids)
+        elif has_gce:
+            run.mode = "direct GCE"
+        elif self.top_files or self.shards or any(c.properties for c in run.configs.values()):
+            run.mode = "KVM"
+        else:
+            run.mode = "XML"
+
+        # TESTRUNID
+        run.testrunid = (
+            ltm_stats.get("TESTRUNID")
+            or ltm_id
+            or top_run_stats.get("TESTRUNID")
+            or self.top_files.get("testrunid", "").strip().splitlines()[0]
+            if self.top_files.get("testrunid", "").strip()
+            else ""
+        )
+        if not run.testrunid:
+            run.testrunid = (
+                ltm_stats.get("TESTRUNID")
+                or ltm_id
+                or top_run_stats.get("TESTRUNID")
+                or next(
+                    (
+                        c.properties.get("TESTRUNID", "")
+                        for c in run.configs.values()
+                        if c.properties.get("TESTRUNID")
+                    ),
+                    "",
+                )
+            )
+        if not run.testrunid:
+            run.testrunid = os.path.basename(self.source_path.rstrip("/")) or self.label
+
+        # CMDLINE
+        if is_ltm:
+            run.cmdline = ltm_stats.get("CMDLINE") or ltm_cmd
+        if not run.cmdline:
+            if top_run_stats.get("CMDLINE"):
+                run.cmdline = top_run_stats["CMDLINE"]
+            elif "cmdline" in self.top_files and "LTM aggregate file" not in self.top_files["cmdline"][:80]:
+                run.cmdline = self.top_files["cmdline"].strip()
+            else:
+                for c in run.configs.values():
+                    if c.properties.get("CMDLINE"):
+                        run.cmdline = c.properties["CMDLINE"]
+                        break
+
+        def _add_unique(lst: List[str], val: str) -> None:
+            v = val.strip()
+            if v and v not in lst:
+                lst.append(v)
+
+        for c in run.configs.values():
+            _add_unique(run.kernels, c.properties.get("KERNEL", ""))
+            _add_unique(run.fstestimg, c.properties.get("FSTESTIMG", ""))
+            _add_unique(run.fstestset, c.properties.get("FSTESTSET", ""))
+            _add_unique(run.fstestexc, c.properties.get("FSTESTEXC", ""))
+            _add_unique(run.fstestopt, c.properties.get("FSTESTOPT", ""))
+            _add_unique(run.mntopts, c.properties.get("MNTOPTS", ""))
+            for comp, cver in c.fstestver.items():
+                run.fstestver.setdefault(comp, cver)
+            if not run.lv_sizes and c.lv_sizes:
+                run.lv_sizes = dict(c.lv_sizes)
+                run.total_disk_size = c.total_disk_size
+            if not run.pd_size and c.pd_size:
+                run.pd_size = c.pd_size
+
+        if not run.kernels:
+            if top_run_stats.get("KERNEL"):
+                _add_unique(run.kernels, top_run_stats["KERNEL"])
+            elif "kernel_version" in self.top_files:
+                for ln in self.top_files["kernel_version"].splitlines():
+                    ln = ln.strip()
+                    if (
+                        ln
+                        and not ln.startswith("LTM ")
+                        and not ln.startswith("Test run")
+                        and not ln.startswith("Aggregate")
+                        and not ln.startswith("====")
+                    ):
+                        _add_unique(run.kernels, ln)
+
+        if not run.lv_sizes:
+            for sm in self.shards.values():
+                if sm.lv_sizes:
+                    run.lv_sizes = dict(sm.lv_sizes)
+                    run.total_disk_size = sm.total_disk_size
+                    break
+        if not run.pd_size:
+            for sm in self.shards.values():
+                if sm.pd_size:
+                    run.pd_size = sm.pd_size
+                    break
+
+        return run
+
+
+def _ingest_shard_file(
+    collector: RawRunCollector, shard_id: str, fname: str, raw_bytes: bytes
+) -> None:
+    smeta = collector.get_shard(shard_id)
+    if fname == "config.gz":
+        collector.add_kconfig(raw_bytes)
+        return
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if fname == "run-stats":
+        kv, ver = parse_kv_file(text)
+        smeta.run_stats.update(kv)
+        smeta.fstestver.update(ver)
+    elif fname == "cmdline":
+        smeta.cmdline = text.strip()
+    elif fname == "kernel_version":
+        smeta.kernel_version = text.strip()
+
+
+def _load_tarball(path: str, label: str) -> RunData:
+    collector = RawRunCollector(path, label)
+    try:
+        tf = tarfile.open(path, mode="r|*")
+    except (tarfile.TarError, OSError) as e:
+        raise RuntimeError("failed to open archive %s: %s" % (path, e)) from e
+
+    with tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            rel = member.name.lstrip("./").rstrip("/")
+            if not rel:
+                continue
+            parts = rel.split("/")
+            # If the archive wraps everything under a top-level results-* run
+            # directory (e.g. results-ltm-20261202003103/...), strip it so the
+            # layout matches standard tarballs rooted at '.'.
+            if len(parts) >= 2 and parts[0].startswith("results-"):
+                parts = parts[1:]
+
+            # Top-level files.
+            if len(parts) == 1:
+                fn = parts[0]
+                if fn in (
+                    "ltm-run-stats",
+                    "ltm-info",
+                    "run-stats",
+                    "cmdline",
+                    "kernel_version",
+                    "testrunid",
+                ):
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        data = f.read()
+                        collector.top_files[fn] = data.decode("utf-8", errors="replace")
+                        if fn in ("run-stats", "cmdline", "kernel_version"):
+                            _ingest_shard_file(collector, "", fn, data)
+                elif fn == "config.gz":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        collector.add_kconfig(f.read())
+                elif fn == "setup-syslog":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        smeta = collector.get_shard("")
+                        smeta.lv_sizes, smeta.total_disk_size, smeta.pd_size = (
+                            parse_setup_syslog_stream(f)
+                        )
+                elif fn == "results.xml":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        collector.top_results_xml = f.read()
+                continue
+
+            # Shard-level files (<shard>/<file>).
+            if len(parts) == 2 and not parts[0].startswith("results-") and parts[0] != "ltm_logs":
+                shard_id, fn = parts[0], parts[1]
+                if fn in ("run-stats", "cmdline", "kernel_version", "config.gz"):
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        _ingest_shard_file(collector, shard_id, fn, f.read())
+                elif fn == "setup-syslog":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        smeta = collector.get_shard(shard_id)
+                        smeta.lv_sizes, smeta.total_disk_size, smeta.pd_size = (
+                            parse_setup_syslog_stream(f)
+                        )
+                continue
+
+            # Config-level files (anything under an innermost results-<cfg> directory).
+            res_idx = -1
+            for i in range(len(parts) - 2, -1, -1):
+                if parts[i].startswith("results-"):
+                    res_idx = i
+                    break
+            if res_idx == -1:
+                continue
+
+            cfg_suffix = parts[res_idx][len("results-") :]
+            fs_name = parts[res_idx - 1] if res_idx >= 1 else ""
+            shard = parts[res_idx - 2] if res_idx >= 2 else ""
+            cfg_name = "%s/%s" % (fs_name, cfg_suffix) if fs_name else cfg_suffix
+            subparts = parts[res_idx + 1 :]
+            bundle = collector.get_bundle(shard, cfg_name)
+
+            if len(subparts) == 1:
+                fn = subparts[0]
+                if fn == "results.xml":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        bundle.results_xml = f.read()
+                        bundle.notrun.clear()
+                elif fn == "check.time":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        bundle.check_time = f.read().decode("utf-8", errors="replace")
+                elif fn == "config":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        bundle.config_text = f.read().decode("utf-8", errors="replace")
+                elif fn == "test-dir-usage":
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        bundle.test_dir_usage = f.read().decode("utf-8", errors="replace")
+            elif (
+                len(subparts) == 2
+                and subparts[1].endswith(".notrun")
+                and bundle.results_xml is None
+                and member.size <= 16384
+            ):
+                f = tf.extractfile(member)
+                if f is not None:
+                    tname = "%s/%s" % (subparts[0], subparts[1][: -len(".notrun")])
+                    bundle.notrun[tname] = f.read().decode("utf-8", errors="replace").strip()
+
+    return collector.finalize()
+
+
+def _read_text_file(path: str) -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _read_bytes_file(path: str) -> Optional[bytes]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _load_config_dir(collector: RawRunCollector, shard: str, cfg_name: str, cfg_dir: str) -> None:
+    bundle = collector.get_bundle(shard, cfg_name)
+    bundle.results_xml = _read_bytes_file(os.path.join(cfg_dir, "results.xml"))
+    bundle.check_time = _read_text_file(os.path.join(cfg_dir, "check.time"))
+    bundle.config_text = _read_text_file(os.path.join(cfg_dir, "config"))
+    bundle.test_dir_usage = _read_text_file(os.path.join(cfg_dir, "test-dir-usage"))
+    if bundle.results_xml is None:
+        for dp, _, fns in os.walk(cfg_dir):
+            for fn in fns:
+                if fn.endswith(".notrun"):
+                    txt = _read_text_file(os.path.join(dp, fn))
+                    if txt is not None:
+                        tname = "%s/%s" % (os.path.basename(dp), fn[: -len(".notrun")])
+                        bundle.notrun[tname] = txt.strip()
+
+
+def _load_shard_meta_dir(collector: RawRunCollector, shard_id: str, shard_dir: str) -> None:
+    for fn in ("run-stats", "cmdline", "kernel_version", "config.gz"):
+        data = _read_bytes_file(os.path.join(shard_dir, fn))
+        if data is not None:
+            _ingest_shard_file(collector, shard_id, fn, data)
+    syslog_path = os.path.join(shard_dir, "setup-syslog")
+    if os.path.isfile(syslog_path):
+        try:
+            with open(syslog_path, "r", encoding="utf-8", errors="replace") as f:
+                smeta = collector.get_shard(shard_id)
+                smeta.lv_sizes, smeta.total_disk_size, smeta.pd_size = (
+                    parse_setup_syslog_stream(f)
+                )
+        except OSError:
+            pass
+
+
+def _load_directory(path: str, label: str) -> RunData:
+    collector = RawRunCollector(path, label)
+    abs_root = os.path.abspath(path)
+    base_name = os.path.basename(abs_root)
+
+    for fn in (
+        "ltm-run-stats",
+        "ltm-info",
+        "run-stats",
+        "cmdline",
+        "kernel_version",
+        "testrunid",
+    ):
+        txt = _read_text_file(os.path.join(abs_root, fn))
+        if txt is not None:
+            collector.top_files[fn] = txt
+    top_xml = _read_bytes_file(os.path.join(abs_root, "results.xml"))
+    if top_xml is not None:
+        collector.top_results_xml = top_xml
+    _load_shard_meta_dir(collector, "", abs_root)
+
+    loaded_shards: Set[str] = {""}
+    for dirpath, dirnames, _ in os.walk(abs_root):
+        dirnames.sort()
+        # Skip ltm_logs directory.
+        if dirpath == abs_root and "ltm_logs" in dirnames:
+            dirnames.remove("ltm_logs")
+        for d in list(dirnames):
+            if d.startswith("results-"):
+                cfg_dir = os.path.join(dirpath, d)
+                rel = os.path.relpath(cfg_dir, abs_root)
+                parts = rel.split(os.sep)
+                fs_name = parts[-2] if len(parts) >= 2 else ""
+                shard = parts[-3] if len(parts) >= 3 else ""
+                cfg_name = "%s/%s" % (fs_name, d[len("results-") :]) if fs_name else d[len("results-") :]
+                if shard and shard not in loaded_shards:
+                    loaded_shards.add(shard)
+                    _load_shard_meta_dir(collector, shard, os.path.join(abs_root, shard))
+                _load_config_dir(collector, shard, cfg_name, cfg_dir)
+                dirnames.remove(d)
+
+    # Single results-<cfg> directory passed directly (no nested results-* dirs
+    # and no top-level run markers such as ltm-run-stats / ltm-info / run-stats).
+    if (
+        not collector.bundles
+        and base_name.startswith("results-")
+        and not any(k in collector.top_files for k in ("ltm-run-stats", "ltm-info", "run-stats"))
+    ):
+        fs_name = os.path.basename(os.path.dirname(abs_root))
+        cfg_name = "%s/%s" % (fs_name, base_name[len("results-") :])
+        _load_config_dir(collector, "", cfg_name, abs_root)
+        parent_run = os.path.dirname(os.path.dirname(abs_root))
+        if os.path.isfile(os.path.join(parent_run, "run-stats")):
+            _load_shard_meta_dir(collector, "", parent_run)
+
+    return collector.finalize()
+
+
+def _load_xml_file(path: str, label: str) -> RunData:
+    collector = RawRunCollector(path, label)
+    data = _read_bytes_file(path)
+    if data is None:
+        raise RuntimeError("cannot read XML file: %s" % path)
+    collector.top_results_xml = data
+    run = collector.finalize()
+    if not run.configs:
+        raise RuntimeError("no <testsuite> elements found in %s" % path)
+    return run
+
+
+def load_run(path: str, label: Optional[str] = None) -> RunData:
+    disp = label or path
+    if not os.path.exists(path):
+        raise RuntimeError("path does not exist: %s" % path)
+    if os.path.isdir(path):
+        run = _load_directory(path, disp)
+        if not run.configs:
+            raise RuntimeError("no test results found in directory: %s" % path)
+        return run
+    lower = path.lower()
+    if lower.endswith(".xml"):
+        return _load_xml_file(path, disp)
+    if lower.endswith(TAR_SUFFIXES) or tarfile.is_tarfile(path):
+        run = _load_tarball(path, disp)
+        if not run.configs:
+            raise RuntimeError("no test results found in archive: %s" % path)
+        return run
+    # Peek at file header in case an XML file lacks .xml extension.
+    head = (_read_bytes_file(path) or b"")[:64].lstrip()
+    if head.startswith(b"<?xml") or head.startswith(b"<testsuite"):
+        return _load_xml_file(path, disp)
+    raise RuntimeError("unsupported results file format: %s" % path)
+
+
+def normalize_cmdline(cmdline: str) -> Tuple[str, List[str]]:
+    """Return (normalized_string, tokens) stripping volatile per-run flags."""
+    if not cmdline.strip():
+        return "", []
+    try:
+        toks = shlex.split(cmdline)
+    except ValueError:
+        toks = cmdline.split()
+    out: List[str] = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t in VOLATILE_CLI_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(t.startswith(f + "=") for f in VOLATILE_CLI_VALUE_FLAGS):
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    return " ".join(out), out
+
+
+def clean_kernel_display(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("kernel\t") or text.startswith("kernel "):
+        text = text.split(None, 1)[1].strip()
+    return text
+
+
+def parse_kernel_string(raw: str) -> Tuple[str, str, str]:
+    """Parse KERNEL property into (release, build_info, arch)."""
+    text = clean_kernel_display(raw)
+    parts = text.split()
+    if not parts:
+        return "", "", ""
+    release = parts[0]
+    if len(parts) == 1:
+        return release, "", ""
+    if parts[-1] in KNOWN_ARCHES:
+        arch = parts[-1]
+        build = " ".join(parts[1:-1])
+    else:
+        arch = ""
+        build = " ".join(parts[1:])
+    return release, build, arch
+
+
+def kconfig_priority(sym: str) -> Tuple[int, str]:
+    for idx, pfx in enumerate(HIGH_PRIORITY_KCONFIG_PREFIXES):
+        if sym.startswith(pfx):
+            return (0, "%02d_%s" % (idx, sym))
+    return (1, sym)
+
+
+def diff_kconfig(
+    base: Optional[Dict[str, str]], cand: Optional[Dict[str, str]]
+) -> List[str]:
+    if base is None or cand is None:
+        return []
+    changes: List[Tuple[str, str]] = []
+    all_keys = set(base) | set(cand)
+    for k in all_keys:
+        bv = base.get(k)
+        cv = cand.get(k)
+        if bv == cv:
+            continue
+        if bv is None:
+            changes.append((k, "+%s=%s" % (k, cv)))
+        elif cv is None:
+            changes.append((k, "-%s=%s" % (k, bv)))
+        else:
+            changes.append((k, "%s: %s -> %s" % (k, bv, cv)))
+    changes.sort(key=lambda item: kconfig_priority(item[0]))
+    return [desc for _, desc in changes]
+
+
+def match_config_filters(cfg_name: str, patterns: Sequence[str]) -> bool:
+    if not patterns:
+        return True
+    for pat in patterns:
+        if pat == cfg_name:
+            return True
+        if "/" not in pat and cfg_name.startswith(pat + "/"):
+            return True
+        if fnmatch.fnmatchcase(cfg_name, pat):
+            return True
+    return False
+
+
+def format_pct(base_val: float, cand_val: float) -> str:
+    if base_val <= 0:
+        return "n/a"
+    pct = (cand_val - base_val) * 100.0 / base_val
+    return "%+.1f%%" % pct
+
+
+def format_secs(val: float, whole: bool = False) -> str:
+    if whole or abs(val - round(val)) < 0.05:
+        return "%ds" % int(round(val))
+    return "%.1fs" % val
+
+
+def compare_runs(
+    base: RunData,
+    cand: RunData,
+    config_filters: Sequence[str] = (),
+    min_delta: float = 10.0,
+    min_pct: float = 0.0,
+    top: int = 15,
+    show_movers: bool = True,
+    no_times: bool = False,
+) -> Dict:
+    """Compute structured comparison data between baseline and candidate runs."""
+    base_cfgs = {
+        k: v for k, v in base.configs.items() if match_config_filters(k, config_filters)
+    }
+    cand_cfgs = {
+        k: v for k, v in cand.configs.items() if match_config_filters(k, config_filters)
+    }
+    common_names = sorted(set(base_cfgs) & set(cand_cfgs))
+    only_base = sorted(set(base_cfgs) - set(cand_cfgs))
+    only_cand = sorted(set(cand_cfgs) - set(base_cfgs))
+
+    # Metadata comparison
+    meta_diffs: List[Dict] = []
+    meta_unchanged: List[str] = []
+
+    if base.mode != cand.mode:
+        meta_diffs.append({"field": "MODE", "baseline": base.mode, "candidate": cand.mode})
+
+    b_cmd_norm, _ = normalize_cmdline(base.cmdline)
+    c_cmd_norm, _ = normalize_cmdline(cand.cmdline)
+    if b_cmd_norm != c_cmd_norm:
+        meta_diffs.append(
+            {"field": "CMDLINE", "baseline": base.cmdline or "(none)", "candidate": cand.cmdline or "(none)"}
+        )
+    elif base.cmdline:
+        meta_unchanged.append("CMDLINE")
+
+    # Kernel comparison
+    b_k = ", ".join(clean_kernel_display(k) for k in base.kernels)
+    c_k = ", ".join(clean_kernel_display(k) for k in cand.kernels)
+    if base.kernels != cand.kernels:
+        note = ""
+        if len(base.kernels) == 1 and len(cand.kernels) == 1:
+            br, bb, ba = parse_kernel_string(base.kernels[0])
+            cr, cb, ca = parse_kernel_string(cand.kernels[0])
+            notes = []
+            if br == cr and ba == ca and bb != cb:
+                notes.append("same release, different build")
+            elif br != cr:
+                notes.append("release changed")
+            if ba and ca and ba != ca:
+                notes.append("arch %s -> %s" % (ba, ca))
+            note = "; ".join(notes)
+        elif len(base.kernels) > 1 or len(cand.kernels) > 1:
+            note = "heterogeneous kernels within run"
+        meta_diffs.append(
+            {
+                "field": "KERNEL",
+                "baseline": b_k or "(unknown)",
+                "candidate": c_k or "(unknown)",
+                "note": note,
+            }
+        )
+    elif b_k:
+        br, bb, ba = parse_kernel_string(base.kernels[0])
+        short_k = " ".join(p for p in (br, bb.split()[0] if bb else "", ba) if p)
+        meta_unchanged.append("KERNEL (%s)" % short_k)
+
+    # KCONFIG diff
+    kcfg_changes = diff_kconfig(base.kconfig, cand.kconfig)
+    if kcfg_changes:
+        meta_diffs.append({"field": "KCONFIG", "changes": kcfg_changes})
+    elif base.kconfig is not None and cand.kconfig is not None:
+        meta_unchanged.append("KCONFIG")
+    if base.kconfig_heterogeneous or cand.kconfig_heterogeneous:
+        meta_diffs.append(
+            {
+                "field": "KCONFIG_NOTE",
+                "note": "heterogeneous config.gz across shards in %s"
+                % (
+                    "both runs"
+                    if base.kconfig_heterogeneous and cand.kconfig_heterogeneous
+                    else ("baseline" if base.kconfig_heterogeneous else "candidate")
+                ),
+            }
+        )
+
+    # FSTESTIMG
+    if base.fstestimg != cand.fstestimg:
+        meta_diffs.append(
+            {
+                "field": "FSTESTIMG",
+                "baseline": ", ".join(base.fstestimg) or "(none)",
+                "candidate": ", ".join(cand.fstestimg) or "(none)",
+            }
+        )
+    elif base.fstestimg:
+        meta_unchanged.append("FSTESTIMG")
+
+    # FSTESTVER
+    ver_diffs: List[Dict] = []
+    ver_unchanged_count = 0
+    for comp in sorted(set(base.fstestver) | set(cand.fstestver)):
+        bv = base.fstestver.get(comp, "(absent)")
+        cv = cand.fstestver.get(comp, "(absent)")
+        if bv != cv:
+            ver_diffs.append({"component": comp, "baseline": bv, "candidate": cv})
+        else:
+            ver_unchanged_count += 1
+    if ver_diffs:
+        meta_diffs.append(
+            {
+                "field": "FSTESTVER",
+                "changes": ver_diffs,
+                "unchanged_count": ver_unchanged_count,
+            }
+        )
+    elif ver_unchanged_count:
+        meta_unchanged.append("FSTESTVER (%d components)" % ver_unchanged_count)
+
+    # Test selection / option properties
+    for fname, bvals, cvals in (
+        ("FSTESTSET", base.fstestset, cand.fstestset),
+        ("FSTESTEXC", base.fstestexc, cand.fstestexc),
+        ("FSTESTOPT", base.fstestopt, cand.fstestopt),
+        ("MNTOPTS", base.mntopts, cand.mntopts),
+    ):
+        if bvals != cvals:
+            meta_diffs.append(
+                {
+                    "field": fname,
+                    "baseline": ", ".join(bvals) or "(none)",
+                    "candidate": ", ".join(cvals) or "(none)",
+                }
+            )
+        elif bvals:
+            meta_unchanged.append("%s (%s)" % (fname, ", ".join(bvals)))
+
+    # LV & PD sizes
+    lv_changes = []
+    for dev in LV_ORDER:
+        bv = base.lv_sizes.get(dev)
+        cv = cand.lv_sizes.get(dev)
+        if bv != cv and (bv is not None or cv is not None):
+            lv_changes.append("%s: %s -> %s" % (dev, bv or "?", cv or "?"))
+    if lv_changes or (
+        base.total_disk_size
+        and cand.total_disk_size
+        and base.total_disk_size != cand.total_disk_size
+    ):
+        tot = ""
+        if base.total_disk_size and cand.total_disk_size and base.total_disk_size != cand.total_disk_size:
+            tot = " (total %sg -> %sg)" % (base.total_disk_size, cand.total_disk_size)
+        meta_diffs.append(
+            {"field": "LV_SIZES", "summary": ", ".join(lv_changes) + tot, "changes": lv_changes}
+        )
+    elif base.lv_sizes and cand.lv_sizes:
+        meta_unchanged.append("LV sizes")
+
+    if base.pd_size and cand.pd_size and base.pd_size != cand.pd_size:
+        meta_diffs.append(
+            {"field": "SCRATCH_PD", "baseline": base.pd_size, "candidate": cand.pd_size}
+        )
+    elif base.pd_size and cand.pd_size:
+        meta_unchanged.append("SCRATCH_PD (%s)" % base.pd_size)
+
+    # Hardware & zone comparison across common configs
+    hw_diffs: List[str] = []
+    zone_diff_count = 0
+    for cfg in common_names:
+        bp, cp = base_cfgs[cfg].properties, cand_cfgs[cfg].properties
+        for hk in ("MACHINE TYPE", "CPUS", "MEM"):
+            bv, cv = bp.get(hk, ""), cp.get(hk, "")
+            if bv and cv and bv != cv:
+                hw_diffs.append("%s %s: %s -> %s" % (cfg, hk, bv, cv))
+        bz, cz = bp.get("GCE ZONE", ""), cp.get("GCE ZONE", "")
+        if bz and cz and bz != cz:
+            zone_diff_count += 1
+    if hw_diffs:
+        meta_diffs.append({"field": "HARDWARE", "changes": hw_diffs})
+    elif any(base_cfgs[c].properties.get("CPUS") for c in common_names):
+        meta_unchanged.append("CPUS/MEM/MACHINE TYPE")
+    if zone_diff_count > 0:
+        meta_diffs.append(
+            {
+                "field": "GCE_ZONES",
+                "differ_count": zone_diff_count,
+                "common_count": len(common_names),
+            }
+        )
+
+    # Per-config comparison
+    total_wall_b = 0.0
+    total_wall_c = 0.0
+    have_wall = False
+    total_common_b = 0.0
+    total_common_c = 0.0
+    total_common_tests = 0
+
+    regressions: List[str] = []
+    fixes: List[str] = []
+    skip_to_run: List[Tuple[str, str, str]] = []
+    run_to_skip: List[Tuple[str, str, str]] = []
+    added_tests_total = 0
+    removed_tests_total = 0
+
+    space_skips_base = collections.Counter()
+    space_skips_cand = collections.Counter()
+    remaining_test_dir_cfgs: List[str] = []
+    probe_alerts: List[str] = []
+
+    per_test_deltas: Dict[str, List[Tuple[str, float, float, float, float]]] = collections.defaultdict(list)
+    config_reports: List[Dict] = []
+
+    for cfg in sorted(set(base_cfgs) | set(cand_cfgs)):
+        if cfg not in cand_cfgs:
+            b = base_cfgs[cfg]
+            config_reports.append(
+                {
+                    "config": cfg,
+                    "presence": "baseline_only",
+                    "tests": len(b.tests),
+                    "skipped": sum(1 for t in b.tests.values() if t.category == "skip"),
+                    "wall_time": b.wall_time,
+                }
+            )
+            continue
+        if cfg not in base_cfgs:
+            c = cand_cfgs[cfg]
+            config_reports.append(
+                {
+                    "config": cfg,
+                    "presence": "candidate_only",
+                    "tests": len(c.tests),
+                    "skipped": sum(1 for t in c.tests.values() if t.category == "skip"),
+                    "wall_time": c.wall_time,
+                }
+            )
+            continue
+
+        b, c = base_cfgs[cfg], cand_cfgs[cfg]
+        if b.wall_time is not None and c.wall_time is not None:
+            total_wall_b += b.wall_time
+            total_wall_c += c.wall_time
+            have_wall = True
+
+        # Space skips by role
+        for sk in b.space_skips.values():
+            space_skips_base[sk.role] += 1
+        c_td_skips = 0
+        for sk in c.space_skips.values():
+            space_skips_cand[sk.role] += 1
+            if sk.role == "TEST_DIR":
+                c_td_skips += 1
+        if c_td_skips > 0:
+            remaining_test_dir_cfgs.append(cfg)
+
+        # TEST_DIR probe failures
+        cfg_probe_notes: List[str] = []
+        for side_label, td in (("baseline", b.test_dir), ("candidate", c.test_dir)):
+            if td and td.hard_failures:
+                states = "/".join(dict.fromkeys(st for st, _ in td.hard_failures))
+                first_t = td.hard_failures[0][1]
+                note = "%s %s: TEST_DIR probe failed (%s, %d tests, first before %s)" % (
+                    cfg,
+                    side_label,
+                    states,
+                    len(td.hard_failures),
+                    first_t,
+                )
+                probe_alerts.append(note)
+                cfg_probe_notes.append(
+                    "%s probe failed: %s (%d, first before %s)"
+                    % (side_label, states, len(td.hard_failures), first_t)
+                )
+
+        # Per-config metadata differences
+        cfg_meta_notes: List[str] = []
+        bz, cz = b.properties.get("GCE ZONE", ""), c.properties.get("GCE ZONE", "")
+        if bz and cz and bz != cz:
+            cfg_meta_notes.append("zone: %s -> %s" % (bz, cz))
+        for k, short_k in (
+            ("MACHINE TYPE", "machine"),
+            ("CPUS", "cpus"),
+            ("MEM", "mem"),
+        ):
+            bv, cv = b.properties.get(k, ""), c.properties.get(k, "")
+            if bv and cv and bv != cv:
+                cfg_meta_notes.append("%s: %s -> %s" % (short_k, bv, cv))
+        for fk, label_k in (
+            ("EXT_MKFS_OPTIONS", "mkfs"),
+            ("EXT_MOUNT_OPTIONS", "mount"),
+            ("TEST_DEV", "TEST_DEV"),
+            ("SCRATCH_DEV", "SCRATCH_DEV"),
+        ):
+            bv, cv = b.fs_config.get(fk, ""), c.fs_config.get(fk, "")
+            if bv != cv and (bv or cv):
+                cfg_meta_notes.append("%s: %s -> %s" % (label_k, bv or "(none)", cv or "(none)"))
+
+        # Config-level event diffs
+        event_notes: List[str] = []
+        b_tags = b.events.summary_tags()
+        c_tags = c.events.summary_tags()
+        if b.missing_results_xml:
+            b_tags.append("missing results.xml")
+        if c.missing_results_xml:
+            c_tags.append("missing results.xml")
+        if b_tags != c_tags:
+            if b_tags:
+                event_notes.append("baseline: " + "; ".join(b_tags))
+            if c_tags:
+                event_notes.append("candidate: " + "; ".join(c_tags))
+            if c.events.has_failure_event() and not b.events.has_failure_event():
+                regressions.append("%s (%s)" % (cfg, "; ".join(c_tags)))
+
+        # Test status and timing diffs
+        status_changes: List[Dict] = []
+        time_deltas: List[Dict] = []
+        common_b = 0.0
+        common_c = 0.0
+        common_cnt = 0
+
+        for tname in sorted(set(b.tests) | set(c.tests)):
+            bt = b.tests.get(tname)
+            ct = c.tests.get(tname)
+            if bt is None:
+                added_tests_total += 1
+                status_changes.append(
+                    {
+                        "test": tname,
+                        "baseline": "-",
+                        "candidate": ct.status_label,
+                        "kind": "added",
+                        "detail": clean_skip_reason(ct.skip_reason, c.space_skips.get(tname))
+                        if ct.category == "skip"
+                        else clean_failure_reason(ct.error_reason or ct.fail_reason),
+                    }
+                )
+                continue
+            if ct is None:
+                removed_tests_total += 1
+                status_changes.append(
+                    {
+                        "test": tname,
+                        "baseline": bt.status_label,
+                        "candidate": "-",
+                        "kind": "removed",
+                        "detail": clean_skip_reason(bt.skip_reason, b.space_skips.get(tname))
+                        if bt.category == "skip"
+                        else clean_failure_reason(bt.error_reason or bt.fail_reason),
+                    }
+                )
+                continue
+
+            if bt.status_label != ct.status_label:
+                b_cat, c_cat = bt.category, ct.category
+                bad_cats = ("fail", "flaky", "error")
+                if c_cat in bad_cats and b_cat not in bad_cats:
+                    kind = "regression"
+                    regressions.append(
+                        "%s %s: %s -> %s" % (cfg, tname, bt.status_label, ct.status_label)
+                    )
+                elif b_cat in bad_cats and c_cat == "pass":
+                    kind = "fix"
+                    fixes.append(
+                        "%s %s: %s -> %s" % (cfg, tname, bt.status_label, ct.status_label)
+                    )
+                elif b_cat == "skip" and c_cat != "skip":
+                    kind = "skip_to_run"
+                    skip_to_run.append((cfg, tname, ct.status_label))
+                elif b_cat != "skip" and c_cat == "skip":
+                    kind = "run_to_skip"
+                    run_to_skip.append((cfg, tname, bt.status_label))
+                else:
+                    kind = "other"
+
+                b_disp = bt.status_label
+                c_disp = ct.status_label
+                if b_cat == "skip":
+                    r = clean_skip_reason(bt.skip_reason, b.space_skips.get(tname))
+                    if r:
+                        b_disp = "skip (%s)" % r
+                if c_cat == "skip":
+                    r = clean_skip_reason(ct.skip_reason, c.space_skips.get(tname))
+                    if r:
+                        c_disp = "skip (%s)" % r
+                detail = ""
+                if c_cat in bad_cats:
+                    detail = clean_failure_reason(ct.error_reason or ct.fail_reason)
+                elif b_cat in bad_cats:
+                    detail = clean_failure_reason(bt.error_reason or bt.fail_reason)
+
+                status_changes.append(
+                    {
+                        "test": tname,
+                        "baseline": b_disp,
+                        "candidate": c_disp,
+                        "kind": kind,
+                        "detail": detail,
+                    }
+                )
+
+            # Timing comparison (only when executed in BOTH runs).
+            if bt.executed and ct.executed:
+                bm = bt.mean_time
+                cm = ct.mean_time
+                if bm is not None and cm is not None:
+                    common_b += bm
+                    common_c += cm
+                    common_cnt += 1
+                    delta = cm - bm
+                    pct = (delta * 100.0 / bm) if bm > 0 else (100.0 if delta > 0 else 0.0)
+                    per_test_deltas[tname].append((cfg, bm, cm, delta, pct))
+                    if abs(delta) >= min_delta and abs(pct) >= min_pct:
+                        time_deltas.append(
+                            {
+                                "test": tname,
+                                "baseline_s": round(bm, 2),
+                                "candidate_s": round(cm, 2),
+                                "delta_s": round(delta, 2),
+                                "pct": round(pct, 1) if bm > 0 else None,
+                            }
+                        )
+
+        total_common_b += common_b
+        total_common_c += common_c
+        total_common_tests += common_cnt
+
+        # Order status changes: regressions -> other bad changes -> fixes -> skip transitions -> added/removed.
+        kind_order = {
+            "regression": 0,
+            "other": 1,
+            "fix": 2,
+            "skip_to_run": 3,
+            "run_to_skip": 4,
+            "added": 5,
+            "removed": 6,
+        }
+        status_changes.sort(key=lambda x: (kind_order.get(x["kind"], 9), x["test"]))
+        time_deltas.sort(key=lambda x: (-abs(x["delta_s"]), x["test"]))
+
+        config_reports.append(
+            {
+                "config": cfg,
+                "presence": "common",
+                "wall_base_s": b.wall_time,
+                "wall_cand_s": c.wall_time,
+                "common_base_s": round(common_b, 2),
+                "common_cand_s": round(common_c, 2),
+                "common_tests": common_cnt,
+                "space_skips_base": len(b.space_skips),
+                "space_skips_cand": len(c.space_skips),
+                "meta_notes": cfg_meta_notes,
+                "event_notes": event_notes,
+                "probe_notes": cfg_probe_notes,
+                "test_dir_base": b.test_dir.__dict__ if b.test_dir else None,
+                "test_dir_cand": c.test_dir.__dict__ if c.test_dir else None,
+                "status_changes": status_changes,
+                "time_deltas": time_deltas,
+            }
+        )
+
+    # Cross-config consistent timing movers (when >= 3 common configs).
+    consistent_movers: List[Dict] = []
+    if show_movers and not no_times and len(common_names) >= 3:
+        for tname, entries in per_test_deltas.items():
+            n = len(entries)
+            if n < 3:
+                continue
+            needed = max(3, math.ceil(n / 2.0))
+            pos = [e for e in entries if e[3] >= min_delta and abs(e[4]) >= min_pct]
+            neg = [e for e in entries if e[3] <= -min_delta and abs(e[4]) >= min_pct]
+            med_delta = statistics.median(e[3] for e in entries)
+            med_pct = statistics.median(e[4] for e in entries)
+            total_delta = sum(e[3] for e in entries)
+            if len(pos) >= needed and med_delta >= min_delta and abs(med_pct) >= min_pct:
+                consistent_movers.append(
+                    {
+                        "test": tname,
+                        "direction": "slower",
+                        "matching_configs": len(pos),
+                        "total_configs": n,
+                        "median_delta_s": round(med_delta, 1),
+                        "median_pct": round(med_pct, 1),
+                        "total_delta_s": round(total_delta, 1),
+                    }
+                )
+            elif len(neg) >= needed and med_delta <= -min_delta and abs(med_pct) >= min_pct:
+                consistent_movers.append(
+                    {
+                        "test": tname,
+                        "direction": "faster",
+                        "matching_configs": len(neg),
+                        "total_configs": n,
+                        "median_delta_s": round(med_delta, 1),
+                        "median_pct": round(med_pct, 1),
+                        "total_delta_s": round(total_delta, 1),
+                    }
+                )
+        consistent_movers.sort(key=lambda m: (-abs(m["total_delta_s"]), m["test"]))
+
+    return {
+        "baseline": {
+            "label": base.label,
+            "path": base.source_path,
+            "testrunid": base.testrunid,
+            "mode": base.mode,
+            "shard_count": base.shard_count,
+            "cmdline": base.cmdline,
+            "kernels": base.kernels,
+            "fstestimg": base.fstestimg,
+            "fstestver": base.fstestver,
+            "lv_sizes": base.lv_sizes,
+            "pd_size": base.pd_size,
+            "warnings": base.warnings,
+        },
+        "candidate": {
+            "label": cand.label,
+            "path": cand.source_path,
+            "testrunid": cand.testrunid,
+            "mode": cand.mode,
+            "shard_count": cand.shard_count,
+            "cmdline": cand.cmdline,
+            "kernels": cand.kernels,
+            "fstestimg": cand.fstestimg,
+            "fstestver": cand.fstestver,
+            "lv_sizes": cand.lv_sizes,
+            "pd_size": cand.pd_size,
+            "warnings": cand.warnings,
+        },
+        "metadata_diffs": meta_diffs,
+        "metadata_unchanged": meta_unchanged,
+        "summary": {
+            "common_configs": len(common_names),
+            "only_in_baseline": only_base,
+            "only_in_candidate": only_cand,
+            "wall_base_s": round(total_wall_b, 2) if have_wall else None,
+            "wall_cand_s": round(total_wall_c, 2) if have_wall else None,
+            "common_base_s": round(total_common_b, 2),
+            "common_cand_s": round(total_common_c, 2),
+            "common_tests": total_common_tests,
+            "regressions": regressions,
+            "fixes": fixes,
+            "skip_to_run": skip_to_run,
+            "run_to_skip": run_to_skip,
+            "added_tests": added_tests_total,
+            "removed_tests": removed_tests_total,
+            "space_skips_base": dict(space_skips_base),
+            "space_skips_cand": dict(space_skips_cand),
+            "remaining_test_dir_space_skip_configs": remaining_test_dir_cfgs,
+            "probe_alerts": probe_alerts,
+        },
+        "consistent_movers": consistent_movers,
+        "configs": config_reports,
+        "options": {
+            "min_delta": min_delta,
+            "min_pct": min_pct,
+            "top": top,
+            "movers": show_movers and not no_times,
+            "no_times": no_times,
+        },
+    }
+
+
+def _summarize_test_counts(items: List[Tuple[str, str, str]]) -> str:
+    counts = collections.Counter(tname for _, tname, _ in items)
+    parts = ["%s x%d" % (t, n) if n > 1 else t for t, n in counts.most_common(6)]
+    if len(counts) > 6:
+        parts.append("+%d more" % (len(counts) - 6))
+    return ", ".join(parts)
+
+
+def format_text_report(
+    result: Dict,
+    verbose: bool = False,
+    only_changes: bool = False,
+) -> str:
+    out: List[str] = []
+    b_info = result["baseline"]
+    c_info = result["candidate"]
+    opts = result["options"]
+    summary = result["summary"]
+
+    def _run_desc(info: Dict) -> str:
+        mode_s = (
+            "%s, %d shards" % (info["mode"], info["shard_count"])
+            if info["mode"] == "LTM" and info["shard_count"]
+            else info["mode"]
+        )
+        loc = info["label"] if info["label"] != info["testrunid"] else info["path"]
+        return "%s  (%s)  [%s]" % (info["testrunid"], mode_s, loc)
+
+    out.append("Comparing runs:")
+    out.append("  baseline:  %s" % _run_desc(b_info))
+    out.append("  candidate: %s" % _run_desc(c_info))
+
+    for side, info in (("baseline", b_info), ("candidate", c_info)):
+        for w in info["warnings"]:
+            out.append("  warning (%s): %s" % (side, w))
+
+    # Metadata section
+    out.append("")
+    if result["metadata_diffs"]:
+        out.append("Metadata differences:")
+        for d in result["metadata_diffs"]:
+            f = d["field"]
+            if f == "CMDLINE":
+                out.append("  CMDLINE:")
+                out.append("    baseline:  %s" % d["baseline"])
+                out.append("    candidate: %s" % d["candidate"])
+            elif f == "KERNEL":
+                note = (" (%s)" % d["note"]) if d.get("note") else ""
+                out.append("  KERNEL%s:" % note)
+                out.append("    baseline:  %s" % d["baseline"])
+                out.append("    candidate: %s" % d["candidate"])
+            elif f == "KCONFIG":
+                ch = d["changes"]
+                if verbose or len(ch) <= 8:
+                    out.append("  KCONFIG (%d changed): %s" % (len(ch), ", ".join(ch)))
+                else:
+                    preview = ", ".join(ch[:8])
+                    out.append(
+                        "  KCONFIG (%d changed): %s, ... (use -v for full diff)"
+                        % (len(ch), preview)
+                    )
+            elif f == "KCONFIG_NOTE":
+                out.append("  KCONFIG:     %s" % d["note"])
+            elif f == "FSTESTVER":
+                ch = d["changes"]
+                unch = d["unchanged_count"]
+                suffix = (" (%d unchanged)" % unch) if unch else ""
+                if len(ch) == 1:
+                    c0 = ch[0]
+                    out.append(
+                        "  FSTESTVER:   %s: %s -> %s%s"
+                        % (c0["component"], c0["baseline"], c0["candidate"], suffix)
+                    )
+                else:
+                    out.append("  FSTESTVER%s:" % suffix)
+                    for item in ch:
+                        out.append(
+                            "    %-14s %s -> %s"
+                            % (item["component"] + ":", item["baseline"], item["candidate"])
+                        )
+            elif f == "LV_SIZES":
+                out.append("  LV sizes:    %s" % d["summary"])
+            elif f == "HARDWARE":
+                out.append("  Hardware:    %s" % "; ".join(d["changes"]))
+            elif f == "GCE_ZONES":
+                out.append(
+                    "  GCE zones:   differ on %d/%d common configs"
+                    % (d["differ_count"], d["common_count"])
+                )
+            else:
+                out.append("  %-12s %s -> %s" % (f + ":", d["baseline"], d["candidate"]))
+    else:
+        out.append("Metadata: identical across both runs")
+
+    if result["metadata_unchanged"]:
+        out.append("  Unchanged:   %s" % ", ".join(result["metadata_unchanged"]))
+
+    if verbose:
+        if b_info["fstestver"] or c_info["fstestver"]:
+            out.append("  All FSTESTVER components:")
+            for comp in sorted(set(b_info["fstestver"]) | set(c_info["fstestver"])):
+                bv = b_info["fstestver"].get(comp, "(absent)")
+                cv = c_info["fstestver"].get(comp, "(absent)")
+                if bv == cv:
+                    out.append("    %-14s %s" % (comp + ":", bv))
+                else:
+                    out.append("    %-14s %s -> %s" % (comp + ":", bv, cv))
+
+    # Executive Summary
+    out.append("")
+    cfg_parts = ["%d common config%s" % (summary["common_configs"], "" if summary["common_configs"] == 1 else "s")]
+    if summary["only_in_baseline"]:
+        cfg_parts.append(
+            "%d only in baseline: %s"
+            % (len(summary["only_in_baseline"]), ", ".join(summary["only_in_baseline"]))
+        )
+    if summary["only_in_candidate"]:
+        cfg_parts.append(
+            "%d only in candidate: %s"
+            % (len(summary["only_in_candidate"]), ", ".join(summary["only_in_candidate"]))
+        )
+    out.append("Summary (%s):" % "; ".join(cfg_parts))
+
+    if summary["wall_base_s"] is not None and summary["wall_cand_s"] is not None:
+        wb, wc = summary["wall_base_s"], summary["wall_cand_s"]
+        out.append(
+            "  Wall time:     %s -> %s (%+ds, %s)"
+            % (
+                format_secs(wb, whole=True),
+                format_secs(wc, whole=True),
+                int(round(wc - wb)),
+                format_pct(wb, wc),
+            )
+        )
+    if summary["common_tests"] > 0:
+        cb, cc = summary["common_base_s"], summary["common_cand_s"]
+        out.append(
+            "  Common tests:  %s -> %s (%+ds, %s across %d test%s)"
+            % (
+                format_secs(cb, whole=True),
+                format_secs(cc, whole=True),
+                int(round(cc - cb)),
+                format_pct(cb, cc),
+                summary["common_tests"],
+                "" if summary["common_tests"] == 1 else "s",
+            )
+        )
+
+    reg = summary["regressions"]
+    if reg:
+        preview = "; ".join(reg[:5])
+        if len(reg) > 5:
+            preview += "; +%d more" % (len(reg) - 5)
+        out.append("  Regressions:   %d  (%s)" % (len(reg), preview))
+    else:
+        out.append("  Regressions:   0")
+
+    fix = summary["fixes"]
+    if fix:
+        preview = "; ".join(fix[:5])
+        if len(fix) > 5:
+            preview += "; +%d more" % (len(fix) - 5)
+        out.append("  Fixes:         %d  (%s)" % (len(fix), preview))
+    else:
+        out.append("  Fixes:         0")
+
+    if summary["skip_to_run"]:
+        out.append(
+            "  Skip -> run:   %d  (%s)"
+            % (len(summary["skip_to_run"]), _summarize_test_counts(summary["skip_to_run"]))
+        )
+    if summary["run_to_skip"]:
+        out.append(
+            "  Run -> skip:   %d  (%s)"
+            % (len(summary["run_to_skip"]), _summarize_test_counts(summary["run_to_skip"]))
+        )
+    if summary["added_tests"] or summary["removed_tests"]:
+        out.append(
+            "  Test set diff: +%d added, -%d removed"
+            % (summary["added_tests"], summary["removed_tests"])
+        )
+
+    sb = summary["space_skips_base"]
+    sc = summary["space_skips_cand"]
+    if sb or sc:
+        sp_parts = []
+        for role in ("TEST_DIR", "SCRATCH_MNT", "other"):
+            bv, cv = sb.get(role, 0), sc.get(role, 0)
+            if bv or cv:
+                extra = ""
+                if role == "TEST_DIR" and cv > 0 and summary["remaining_test_dir_space_skip_configs"]:
+                    extra = " (remaining: %s)" % ", ".join(
+                        summary["remaining_test_dir_space_skip_configs"]
+                    )
+                sp_parts.append("%s %d -> %d%s" % (role, bv, cv, extra))
+        out.append("  Space skips:   %s" % "; ".join(sp_parts))
+
+    if summary["probe_alerts"]:
+        out.append("  ** TEST_DIR probe alerts: %d **" % len(summary["probe_alerts"]))
+        for alert in summary["probe_alerts"]:
+            out.append("    %s" % alert)
+
+    # Consistent timing movers
+    if opts["movers"] and summary["common_configs"] >= 3:
+        movers = result["consistent_movers"]
+        out.append("")
+        out.append(
+            "Consistent timing movers (|delta| >= %s in same direction on >= %d configs):"
+            % (format_secs(opts["min_delta"]), 3)
+        )
+        if movers:
+            cap = opts["top"] if opts["top"] > 0 else len(movers)
+            for m in movers[:cap]:
+                out.append(
+                    "  %-16s median %+6.0fs (%+6.1f%%)  across %2d/%-2d configs  (total %+ds)"
+                    % (
+                        m["test"],
+                        m["median_delta_s"],
+                        m["median_pct"],
+                        m["matching_configs"],
+                        m["total_configs"],
+                        int(round(m["total_delta_s"])),
+                    )
+                )
+            if len(movers) > cap:
+                out.append("  ... %d more consistent movers" % (len(movers) - cap))
+        else:
+            out.append("  (none)")
+
+    # Per-config sections
+    out.append("")
+    for cr in result["configs"]:
+        cfg = cr["config"]
+        pres = cr["presence"]
+        if pres != "common":
+            side_txt = "only in baseline" if pres == "baseline_only" else "only in candidate"
+            w_txt = (", %s" % format_secs(cr["wall_time"])) if cr["wall_time"] is not None else ""
+            out.append(
+                "== %s: %s (%d tests, %d skipped%s)"
+                % (cfg, side_txt, cr["tests"], cr["skipped"], w_txt)
+            )
+            continue
+
+        has_changes = bool(
+            cr["status_changes"]
+            or cr["event_notes"]
+            or cr["probe_notes"]
+            or (cr["space_skips_base"] != cr["space_skips_cand"])
+            or (not opts["no_times"] and cr["time_deltas"])
+        )
+        if only_changes and not has_changes:
+            continue
+
+        hdr_parts: List[str] = []
+        if cr["wall_base_s"] is not None and cr["wall_cand_s"] is not None:
+            hdr_parts.append(
+                "wall %s -> %s (%s)"
+                % (
+                    format_secs(cr["wall_base_s"], whole=True),
+                    format_secs(cr["wall_cand_s"], whole=True),
+                    format_pct(cr["wall_base_s"], cr["wall_cand_s"]),
+                )
+            )
+        if cr["common_tests"] > 0:
+            hdr_parts.append(
+                "common %s -> %s (%s)"
+                % (
+                    format_secs(cr["common_base_s"], whole=True),
+                    format_secs(cr["common_cand_s"], whole=True),
+                    format_pct(cr["common_base_s"], cr["common_cand_s"]),
+                )
+            )
+        if cr["space_skips_base"] or cr["space_skips_cand"]:
+            hdr_parts.append(
+                "space-skips %d -> %d" % (cr["space_skips_base"], cr["space_skips_cand"])
+            )
+        note_str = ""
+        if cr["meta_notes"]:
+            note_str = "  [%s]" % "; ".join(cr["meta_notes"])
+        out.append("== %s: %s%s" % (cfg, "  ".join(hdr_parts), note_str))
+
+        for ev in cr["event_notes"]:
+            out.append("   event   %s" % ev)
+        for pn in cr["probe_notes"]:
+            out.append("   ** TEST_DIR %s **" % pn)
+
+        if verbose:
+            for side_lbl, td in (("baseline", cr["test_dir_base"]), ("candidate", cr["test_dir_cand"])):
+                if td and td.get("samples", 0) > 0:
+                    pk = (
+                        "%d MiB" % (td["peak_used_kb"] // 1024)
+                        if td.get("peak_used_kb") is not None
+                        else "?"
+                    )
+                    av = (
+                        "%d MiB" % (td["min_avail_kb"] // 1024)
+                        if td.get("min_avail_kb") is not None
+                        else "?"
+                    )
+                    sz = (
+                        "%d MiB" % (td["total_kb"] // 1024)
+                        if td.get("total_kb") is not None
+                        else "?"
+                    )
+                    out.append(
+                        "   testdir %-9s size=%s  peak=%s  min-avail=%s"
+                        % (side_lbl, sz, pk, av)
+                    )
+
+        added_shown = 0
+        removed_shown = 0
+        added_total = sum(1 for x in cr["status_changes"] if x["kind"] == "added")
+        removed_total = sum(1 for x in cr["status_changes"] if x["kind"] == "removed")
+        add_rm_cap = 0 if verbose else 20
+        for sc_item in cr["status_changes"]:
+            kind = sc_item["kind"]
+            if kind == "added" and add_rm_cap and added_shown >= add_rm_cap:
+                continue
+            if kind == "removed" and add_rm_cap and removed_shown >= add_rm_cap:
+                continue
+            if kind == "added":
+                added_shown += 1
+            elif kind == "removed":
+                removed_shown += 1
+            det = ("  (%s)" % sc_item["detail"]) if sc_item["detail"] else ""
+            out.append(
+                "   status  %-16s %s -> %s%s"
+                % (sc_item["test"], sc_item["baseline"], sc_item["candidate"], det)
+            )
+        if add_rm_cap and added_total > added_shown:
+            out.append(
+                "   ... %d more tests only in candidate (use -v to list all)"
+                % (added_total - added_shown)
+            )
+        if add_rm_cap and removed_total > removed_shown:
+            out.append(
+                "   ... %d more tests only in baseline (use -v to list all)"
+                % (removed_total - removed_shown)
+            )
+
+        if not opts["no_times"] and cr["time_deltas"]:
+            tds = cr["time_deltas"]
+            cap = opts["top"] if opts["top"] > 0 else len(tds)
+            for td_item in tds[:cap]:
+                pct_s = (
+                    (", %+.1f%%" % td_item["pct"]) if td_item["pct"] is not None else ""
+                )
+                out.append(
+                    "   time    %-16s %6s -> %6s (%+ds%s)"
+                    % (
+                        td_item["test"],
+                        format_secs(td_item["baseline_s"]),
+                        format_secs(td_item["candidate_s"]),
+                        int(round(td_item["delta_s"])),
+                        pct_s,
+                    )
+                )
+            if len(tds) > cap:
+                out.append(
+                    "   ... %d more tests moved by >= %s"
+                    % (len(tds) - cap, format_secs(opts["min_delta"]))
+                )
+
+    return "\n".join(out) + "\n"
+
+
+def build_arg_parser(prog: str, include_gce_help: bool = False) -> argparse.ArgumentParser:
+    epilog = (
+        "Examples:\n"
+        "  %(prog)s /tmp/results-ltm-20261125221427 /tmp/results-ltm-20261202003103\n"
+        "  %(prog)s -c ext4/4k,ext4/adv --min-delta 5 run1.tar.xz run2.tar.xz\n"
+    )
+    if include_gce_help:
+        epilog = (
+            "Examples:\n"
+            "  %(prog)s 20261125221427 20261202003103\n"
+            "  %(prog)s /tmp/results-ltm-20261125221427 20261202003103\n"
+            "  %(prog)s --bucket-subdir 7.4-rc4 -c ext4/adv --no-movers ID1 ID2\n"
+        )
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Compare two xfstests-bld test runs (unpacked directories, results "
+            "tarballs, standalone results.xml files"
+            + (", or GCS test-run-ids / gs:// URIs)." if include_gce_help else ").")
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    if include_gce_help:
+        gce_grp = parser.add_argument_group("GCE fetch options")
+        gce_grp.add_argument(
+            "--bucket-subdir",
+            metavar="DIR",
+            help="restrict GCS test-run-id lookup to gs://$GS_BUCKET/DIR/",
+        )
+        gce_grp.add_argument(
+            "--checksum",
+            action="store_true",
+            help="verify MD5 hash against GCS before reusing cached /tmp tarballs",
+        )
+        gce_grp.add_argument(
+            "--no-cache",
+            action="store_true",
+            help="delete tarballs downloaded during this run on exit",
+        )
+        gce_grp.add_argument(
+            "--unpack",
+            action="store_true",
+            help="also unpack fetched GCS tarballs to /tmp/results-<id>",
+        )
+        gce_grp.add_argument(
+            "--unpack-dir",
+            metavar="DIR",
+            help="unpack fetched GCS tarballs under DIR instead of /tmp",
+        )
+
+    cmp_grp = parser.add_argument_group("Comparison and display options")
+    cmp_grp.add_argument(
+        "-c",
+        "--config",
+        action="append",
+        default=[],
+        metavar="CFG[,...]",
+        help="filter to matching configs (repeatable; comma-separated; globs allowed)",
+    )
+    cmp_grp.add_argument(
+        "--min-delta",
+        type=float,
+        default=10.0,
+        metavar="SECS",
+        help="minimum absolute timing delta in seconds (default: 10)",
+    )
+    cmp_grp.add_argument(
+        "--min-pct",
+        type=float,
+        default=0.0,
+        metavar="PCT",
+        help="minimum absolute relative timing change in percent (default: 0)",
+    )
+    cmp_grp.add_argument(
+        "--top",
+        type=int,
+        default=15,
+        metavar="N",
+        help="max timing deltas shown per config; 0 = unlimited (default: 15)",
+    )
+    cmp_grp.add_argument(
+        "--movers",
+        dest="movers",
+        action="store_true",
+        default=True,
+        help="show cross-config consistent timing movers table (default)",
+    )
+    cmp_grp.add_argument(
+        "--no-movers",
+        dest="movers",
+        action="store_false",
+        help="suppress the cross-config consistent timing movers table",
+    )
+    cmp_grp.add_argument(
+        "--no-times",
+        action="store_true",
+        help="omit per-test timing deltas and consistent timing movers",
+    )
+    cmp_grp.add_argument(
+        "--only-changes",
+        action="store_true",
+        help="omit configs with no status, event, space-skip, or timing changes",
+    )
+    cmp_grp.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="show all metadata (including unchanged FSTESTVER, full KCONFIG diff, TEST_DIR stats)",
+    )
+    cmp_grp.add_argument(
+        "--json",
+        action="store_true",
+        help="emit structured JSON output on stdout",
+    )
+
+    # Internal options used by gce-xfstests / kvm-xfstests wrappers.
+    parser.add_argument("--prog", default=prog, help=argparse.SUPPRESS)
+    parser.add_argument("--gce-help", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--base-label", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--cand-label", default=None, help=argparse.SUPPRESS)
+
+    parser.add_argument("baseline", help="baseline run path, tarball, XML, or test-run-id")
+    parser.add_argument("candidate", help="candidate run path, tarball, XML, or test-run-id")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Pre-scan --prog and --gce-help so -h displays the right wrapper usage.
+    prog = "compare-runs"
+    include_gce_help = False
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--":
+            break
+        if tok == "--prog" and i + 1 < len(raw_argv):
+            prog = raw_argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--prog="):
+            prog = tok.split("=", 1)[1]
+        elif tok == "--gce-help":
+            include_gce_help = True
+        i += 1
+
+    parser = build_arg_parser(prog, include_gce_help=include_gce_help)
+    args = parser.parse_args(raw_argv)
+
+    if args.min_delta < 0:
+        parser.error("--min-delta must be >= 0")
+    if args.min_pct < 0:
+        parser.error("--min-pct must be >= 0")
+    if args.top < 0:
+        parser.error("--top must be >= 0")
+
+    cfg_filters: List[str] = []
+    for item in args.config:
+        for part in item.split(","):
+            p = part.strip()
+            if p:
+                cfg_filters.append(p)
+
+    try:
+        base_run = load_run(args.baseline, label=args.base_label)
+        cand_run = load_run(args.candidate, label=args.cand_label)
+    except RuntimeError as e:
+        sys.stderr.write("%s: %s\n" % (prog, e))
+        return 1
+
+    result = compare_runs(
+        base_run,
+        cand_run,
+        config_filters=cfg_filters,
+        min_delta=args.min_delta,
+        min_pct=args.min_pct,
+        top=args.top,
+        show_movers=args.movers,
+        no_times=args.no_times,
+    )
+
+    if args.json:
+        json.dump(result, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+    else:
+        sys.stdout.write(
+            format_text_report(
+                result, verbose=args.verbose, only_changes=args.only_changes
+            )
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
