@@ -184,3 +184,23 @@ The get-results command will summarize the output from the log file.
 It takes as an argument the name of the log file; if no log file is
 specified, then the get-results command will display a summary of the
 most recent log file.
+
+### Comparing two test runs
+
+When results archives are saved with `--archive` (in
+`run-fstests/logs/results-<TESTRUNID>.tar.xz`) or unpacked to local
+directories, you can compare two runs with `kvm-xfstests compare-runs`:
+
+        kvm-xfstests compare-runs [OPTIONS] BASELINE CANDIDATE
+
+`BASELINE` and `CANDIDATE` may each be an unpacked results directory,
+a results tarball (`.tar.xz`, `.tar.gz`, `.tgz`, `.tar`), or a
+standalone `results.xml` file (including unpacked GCE/LTM runs for
+KVM-vs-GCE comparisons).  It highlights metadata differences
+(`CMDLINE`, `KERNEL`, kernel `.config`, `FSTESTVER`, per-config
+mkfs/mount options), status transitions (including flaky rates),
+space-skip changes, timing deltas, and (for ≥3 common configs) a
+cross-config consistent timing movers table (`--movers`/`--no-movers`).
+Run `kvm-xfstests compare-runs --help` for the full list of comparison
+and filtering options (`-c/--config`, `--min-delta`, `--min-pct`,
+`--top`, `--no-times`, `--only-changes`, `-v/--verbose`, `--json`).

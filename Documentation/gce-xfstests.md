@@ -479,6 +479,63 @@ option.
 The `--unpack` option will cause the complete results directory
 to be unpacked into a directory in `/tmp` instead.
 
+### gce-xfstests compare-runs [OPTIONS] BASELINE CANDIDATE
+
+Compare two test runs and report metadata differences, status
+transitions, space-skip changes, and timing deltas.  `BASELINE` and
+`CANDIDATE` may each be any combination of:
+
+* A local pathname to an unpacked results directory (LTM multi-shard,
+  direct GCE/KVM, or a single `results-<cfg>` directory), a results
+  tarball (`.tar.xz`, `.tar.gz`, `.tgz`, `.tar` — streamed directly
+  without unpacking), or a standalone `results.xml` file.
+* A GCS test-run-id or `gs://` URI resolved using the same rules as
+  `gce-xfstests get-results` (for example, `20261202003103`,
+  `ltm-20261202003103`, `subdir/results.*`, or `gs://...`).  Bare IDs
+  are resolved via GCS first (preserving ambiguity checks and
+  `--bucket-subdir`), reusing any cached `/tmp/results.*.tar.xz`
+  tarball or existing `/tmp/results-<id>` unpacked directory instead of
+  re-downloading.  Pass a local pathname directly to compare locally
+  cached runs without contacting GCS.
+
+The report begins with a **Metadata differences** section highlighting
+changes in the normalized invocation `CMDLINE`, `KERNEL` (distinguishing
+release changes, same-release rebuilds, and architecture changes),
+kernel `.config` (`config.gz` compact diff, full diff with `-v`),
+`FSTESTIMG`, changed `FSTESTVER` components, LV/scratch PD sizes,
+hardware/zone placement, and per-config mkfs/mount options.  It then
+prints an aggregate summary (suite wall time, common-test runtime,
+regressions including flaky rates such as `flaky(4/5)`, fixes, skip
+transitions, space skips split by `TEST_DIR` vs `SCRATCH_MNT`, and any
+`TEST_DIR` probe alerts), a cross-config **Consistent timing movers**
+table when comparing three or more common configs, and per-config
+details.
+
+Examples:
+
+        gce-xfstests compare-runs 20261125221427 20261202003103
+        gce-xfstests compare-runs /tmp/results-ltm-20261125221427 20261202003103
+        gce-xfstests compare-runs -c ext4/4k,ext4/adv --min-delta 5 ID1 ID2
+        gce-xfstests compare-runs --no-times --only-changes ID1 ID2
+
+Options:
+
+* **GCE fetch options**:
+  * `--bucket-subdir DIR`: Restrict GCS lookup for bare IDs to `gs://$GS_BUCKET/DIR/`.
+  * `--checksum`: Verify MD5 hash against GCS before reusing cached `/tmp` tarballs.
+  * `--no-cache`: Delete tarballs downloaded during this run on exit (preserves pre-existing files).
+  * `--unpack` / `--unpack-dir DIR`: Also unpack fetched GCS tarballs to `/tmp/results-<id>` (or `DIR/results-<id>`).
+* **Comparison and display options**:
+  * `-c, --config CFG[,...]`: Filter to matching configs (repeatable; comma-separated; globs allowed).
+  * `--min-delta SECS`: Minimum `|delta|` in seconds for per-test timing lines (default `10`).
+  * `--min-pct PCT`: Minimum `|percent|` change for per-test timing lines (default `0`).
+  * `--top N`: Maximum per-test timing deltas shown per config; `0` = unlimited (default `15`).
+  * `--movers` / `--no-movers`: Show (default) or suppress the cross-config consistent timing movers table.
+  * `--no-times`: Omit per-test timing deltas and consistent timing movers.
+  * `--only-changes`: Omit configs with no status, event, space-skip, or qualifying timing changes.
+  * `-v, --verbose`: Show all metadata (including unchanged `FSTESTVER`, full `KCONFIG` diff, and `TEST_DIR` usage metrics).
+  * `--json`: Emit structured JSON output on stdout.
+
 ## Managing multiple tests with LTM server
 
 Gce-xfstests provides a service called Lightweight Test Manager (LTM) to launch and manage multiple tests automatically. It can parallelize tests, monitor test progress, aggregate test results and do more. To launch the LTM server, use the following command:
