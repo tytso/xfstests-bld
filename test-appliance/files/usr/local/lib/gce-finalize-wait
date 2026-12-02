@@ -1,9 +1,29 @@
 #!/bin/bash
+# Wait for /run/gce-finalize-wait to be removed, then run gce-finalize.
+#
+# Sleep with a bash builtin and stay silent: when the root file system
+# can no longer be read, /usr/bin/sleep cannot be exec'd, and the old
+# loop then spun and flooded the serial console (github issue #62).
+#
+# The only way out of the loop is the wait file going away.  Leaving it
+# for any other reason would shut the VM down in the middle of a run.
+WAIT_FILE=${GCE_FINALIZE_WAIT_FILE:-/run/gce-finalize-wait}
+FINALIZE=${GCE_FINALIZE_CMD:-/usr/local/lib/gce-finalize}
 
-touch /run/gce-finalize-wait
-while test -f /run/gce-finalize-wait
+: > "$WAIT_FILE"
+snooze=
+if test -z "${GCE_FINALIZE_WAIT_NO_FD:-}" ; then
+    { exec {snooze}<> <(:) ; } 2>/dev/null || snooze=
+fi
+while test -f "$WAIT_FILE"
 do
-    sleep 1
+    if test -n "$snooze" ; then
+	# A timeout returns more than 128; anything else means the
+	# descriptor is unusable, so fall back to sleep(1).
+	read -r -t 1 -u "$snooze" 2>/dev/null
+	test $? -gt 128 && continue
+    fi
+    sleep 1 2>/dev/null
 done
 
-exec /usr/local/lib/gce-finalize
+exec "$FINALIZE"

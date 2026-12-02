@@ -9,6 +9,7 @@ offline tests:
 * appliance
 * ltm-kcs
 * run-all-offline-tests
+* appliance-scripts/test_gce_finalize_wait.py
 * bash-completion/test_bash_completion.py
 * curl-relay/test_gcs_relay.py
 * curl-relay/test_ssh_curl.py
@@ -61,6 +62,14 @@ gce-xfstests.
 ## ltm-kcs
 
 This test script will run self-tests for the LTM and KCS server.
+
+## appliance-scripts
+
+`appliance-scripts/test_gce_finalize_wait.py` runs offline tests for
+`test-appliance/files/usr/local/lib/gce-finalize-wait`, verifying that
+it sleeps silently using bash builtins when `PATH` is empty (so
+`/usr/bin/sleep` cannot be exec'd), falls back to `sleep` when the
+descriptor is unavailable, and never exits the wait loop early.
 
 ## bash-completion
 
