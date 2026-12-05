@@ -856,6 +856,76 @@ func TestMonitorCircuitBreakers(t *testing.T) {
 			t.Fatalf("expected 4 resets + 1 delete, got resets=%d deletes=%d", resets, deletes)
 		}
 	})
+
+	t.Run("RepeatedStuckTestWithInterveningTestsAbortsHang", func(t *testing.T) {
+		objs := map[string][]byte{
+			"test-times/xfs.logdev": []byte("generic/001 5.00\nxfs/137 5.00\n"), // 5m timeout
+		}
+		_, shard, gce, state, t0 := newTestMonitorHarness(t, "xfs/logdev", objs, nil)
+
+		now := t0
+		for i := 1; i <= 5; i++ {
+			now = now.Add(1 * time.Minute)
+			gce.appendSerial(
+				"[ 0.000] Linux version 7.4.0\n" +
+					evStatusLine("", "", "14:01 disk setup") +
+					evTestLine("xfs/logdev", "", "generic/001", "67%", "14:01 xfs/logdev 67% generic/001") +
+					evTestLine("xfs/logdev", "", "xfs/137", "67%", "14:02 xfs/logdev 67% xfs/137"),
+			)
+			if done := shard.monitorStep(state, now); done {
+				t.Fatalf("unexpected exit on pass %d start", i)
+			}
+			now = now.Add(5*time.Minute + 30*time.Second)
+			done := shard.monitorStep(state, now)
+			if i < 5 && done {
+				t.Fatalf("unexpected abort on pass %d", i)
+			}
+			if i == 5 && !done {
+				t.Fatal("expected 5th stuck timeout on xfs/137 across intervening tests to abort monitor")
+			}
+		}
+		if shard.getResult() != server.Hang {
+			t.Fatalf("result = %v, want server.Hang", shard.getResult())
+		}
+		if got := shard.getStatus(); got != "stuck loop on xfs/logdev xfs/137" {
+			t.Fatalf("status = %q, want %q", got, "stuck loop on xfs/logdev xfs/137")
+		}
+		if resets, _, deletes := gce.counts(); resets != 4 || deletes != 1 {
+			t.Fatalf("expected 4 resets + 1 delete, got resets=%d deletes=%d", resets, deletes)
+		}
+	})
+
+	t.Run("RepeatedPanicWithInterveningTestsAbortsHang", func(t *testing.T) {
+		_, shard, gce, state, t0 := newTestMonitorHarness(t, "xfs/logdev", nil, nil)
+
+		now := t0
+		for i := 1; i <= 5; i++ {
+			now = now.Add(2 * time.Minute)
+			gce.appendSerial(
+				"[ 0.000] Linux version 7.4.0\n" +
+					evStatusLine("", "", "14:01 disk setup") +
+					evTestLine("xfs/logdev", "", "generic/001", "67%", "14:01 xfs/logdev 67% generic/001") +
+					evTestLine("xfs/logdev", "", "xfs/137", "67%", "14:02 xfs/logdev 67% xfs/137") +
+					"[ 40.000] Kernel panic - not syncing: fatal\n",
+			)
+			done := shard.monitorStep(state, now)
+			if i < 5 && done {
+				t.Fatalf("unexpected abort on panic pass %d", i)
+			}
+			if i == 5 && !done {
+				t.Fatal("expected 5th panic on xfs/137 across intervening tests to abort monitor")
+			}
+		}
+		if shard.getResult() != server.Hang {
+			t.Fatalf("result = %v, want server.Hang", shard.getResult())
+		}
+		if got := shard.getStatus(); got != "stuck panic loop on xfs/logdev xfs/137" {
+			t.Fatalf("status = %q, want %q", got, "stuck panic loop on xfs/logdev xfs/137")
+		}
+		if _, _, deletes := gce.counts(); deletes != 1 {
+			t.Fatalf("expected 1 delete, got %d", deletes)
+		}
+	})
 }
 
 func TestMonitorSpotTerminatedAndSerialGapDrain(t *testing.T) {

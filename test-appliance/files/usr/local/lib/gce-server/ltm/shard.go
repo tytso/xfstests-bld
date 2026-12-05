@@ -71,8 +71,7 @@ type monitorState struct {
 
 	panicsWithoutTest          int
 	resetsWithoutTest          int
-	sameTestStuckKey           string
-	sameTestStuckCount         int
+	testIncidentCounts         map[string]int
 	countedCurrentTestIncident bool
 	bootCount                  int
 }
@@ -152,7 +151,7 @@ const (
 	serialDrainChunkThreshold       = 512 * 1024
 	maxConsecutivePanicsWithoutTest = 3
 	maxConsecutiveResetsWithoutTest = 3
-	maxConsecutiveSameTestStuck     = 5
+	maxSameTestStuckIncidents       = 5
 	maxShardEventRecords            = 20
 )
 
@@ -466,6 +465,7 @@ func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
 			state.immediateResetConfig = ""
 			state.immediateResetTest = ""
 			state.immediateResetProgress = ""
+			state.countedCurrentTestIncident = false
 			shard.recordEvent(now, "VM terminated; waiting to restart")
 			log.Debug("VM Terminated")
 			return false
@@ -516,10 +516,7 @@ func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
 			state.activeAnomaly = nil
 		}
 		if metaTestStarted {
-			shard.mu.RLock()
-			curCfg, curTest, curProg := shard.currentConfig, shard.currentTest, shard.currentProgress
-			shard.mu.RUnlock()
-			onTestStarted(state, curCfg, curTest, curProg)
+			onTestStarted(state)
 		}
 	}
 	if metaFlavorChanged {
@@ -648,15 +645,10 @@ func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
 	return false
 }
 
-func onTestStarted(state *monitorState, cfg, testName, progress string) {
+func onTestStarted(state *monitorState) {
 	state.panicsWithoutTest = 0
 	state.resetsWithoutTest = 0
 	state.countedCurrentTestIncident = false
-	key := stuckTestKey(cfg, testName, progress)
-	if state.sameTestStuckKey != "" && key != state.sameTestStuckKey {
-		state.sameTestStuckKey = ""
-		state.sameTestStuckCount = 0
-	}
 }
 
 func stuckTestKey(cfg, testName, progress string) string {
@@ -666,18 +658,19 @@ func stuckTestKey(cfg, testName, progress string) string {
 	return cfg + "|" + testName + "|" + progress
 }
 
-func recordTestIncident(state *monitorState, cfg, testName, progress string) {
+func recordTestIncident(state *monitorState, cfg, testName, progress string) int {
 	key := stuckTestKey(cfg, testName, progress)
-	if key == "" || state.countedCurrentTestIncident {
-		return
+	if key == "" {
+		return 0
 	}
-	state.countedCurrentTestIncident = true
-	if key == state.sameTestStuckKey {
-		state.sameTestStuckCount++
-	} else {
-		state.sameTestStuckKey = key
-		state.sameTestStuckCount = 1
+	if state.testIncidentCounts == nil {
+		state.testIncidentCounts = make(map[string]int)
 	}
+	if !state.countedCurrentTestIncident {
+		state.countedCurrentTestIncident = true
+		state.testIncidentCounts[key]++
+	}
+	return state.testIncidentCounts[key]
 }
 
 func formatAnomalySummary(kind AnomalyKind, cfg, testName string) string {
@@ -695,7 +688,7 @@ func formatAnomalySummary(kind AnomalyKind, cfg, testName string) string {
 
 func (shard *ShardWorker) triggerReset(state *monitorState, metadata *compute.Metadata, now time.Time, reason string, incCfg, incTest, incProg string, log *logrus.Entry) bool {
 	state.resetsWithoutTest++
-	recordTestIncident(state, incCfg, incTest, incProg)
+	stuckCount := recordTestIncident(state, incCfg, incTest, incProg)
 
 	if state.resetsWithoutTest >= maxConsecutiveResetsWithoutTest {
 		msg := fmt.Sprintf("boot loop: %d consecutive resets without test progress (%s)", state.resetsWithoutTest, reason)
@@ -705,9 +698,9 @@ func (shard *ShardWorker) triggerReset(state *monitorState, metadata *compute.Me
 		shard.setStatusAndResult("hung in boot loop", server.Hang)
 		return true
 	}
-	if state.sameTestStuckCount >= maxConsecutiveSameTestStuck {
+	if stuckCount >= maxSameTestStuckIncidents {
 		target := strings.TrimSpace(incCfg + " " + incTest)
-		msg := fmt.Sprintf("stuck loop: %d consecutive resets on %s (%s)", state.sameTestStuckCount, target, reason)
+		msg := fmt.Sprintf("stuck loop: %d repeated incidents on %s (%s)", stuckCount, target, reason)
 		log.Error(msg)
 		shard.recordEvent(now, msg)
 		shard.shutdownVM(metadata, "LTM detected repeated hang on same test")
@@ -875,7 +868,7 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 			shard.mu.Unlock()
 
 			timeoutDirty = true
-			onTestStarted(state, ev.Config, ev.TestName, ev.Progress)
+			onTestStarted(state)
 			if state.activeAnomaly != nil {
 				log.WithFields(logrus.Fields{
 					"anomaly": state.activeAnomaly.kind,
@@ -933,7 +926,7 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 			shard.mu.Unlock()
 
 			timeoutDirty = true
-			onTestStarted(state, cfg, ev.TestName, prog)
+			onTestStarted(state)
 			if state.activeAnomaly != nil {
 				log.WithFields(logrus.Fields{
 					"anomaly": state.activeAnomaly.kind,
@@ -986,7 +979,7 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 						testName:  curTest,
 					}
 					state.panicsWithoutTest++
-					recordTestIncident(state, curCfg, curTest, curProg)
+					stuckCount := recordTestIncident(state, curCfg, curTest, curProg)
 
 					log.WithFields(logrus.Fields{
 						"anomaly": summary,
@@ -1000,7 +993,7 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 							"LTM detected kernel panic boot loop",
 							server.Crash
 					}
-					if state.sameTestStuckCount >= maxConsecutiveSameTestStuck {
+					if stuckCount >= maxSameTestStuckIncidents {
 						target := strings.TrimSpace(curCfg + " " + curTest)
 						return timeoutDirty,
 							"stuck panic loop on " + target,
