@@ -46,6 +46,11 @@ GCE_SERIAL_PORT_ACCESS=TRUE
 # for when it is not possible to connect to the server VMs directly;
 # see Documentation/gce-xfstests.md for the details.
 # GCE_CURL=curl
+#
+# How long (in seconds) LTM/KCS requests wait for a server to come online
+# (0 disables retries), and the per-attempt curl --connect-timeout.
+# GCE_CURL_RETRY_TIMEOUT=300
+# GCE_CURL_CONNECT_TIMEOUT=10
 
 # GIT_REPOS can be used to define user-specific git repository aliases
 # in ~/.config/gce-xfstests.  It will override any default mappings defined

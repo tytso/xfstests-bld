@@ -368,6 +368,137 @@ if test "$XFSTESTS_FLAVOR" = "gce" ; then
 	    GCE_ACCOUNT="$GCE_ACCOUNT" "$curl" "$@"
     }
 
+    # Run run_gce_curl with transport-failure retries while an LTM or KCS
+    # server is coming online.
+    #
+    # Usage: run_gce_curl_retry <safe|once> <instance> <curl arguments...>
+    #   safe: the request has no side effects (/login, /status); resend on
+    #         any transport failure (exit 7, 28, 35, 52, 55, 56).
+    #   once: the request must not be delivered twice (/gce-xfstests);
+    #         resend only when the failed attempt cannot have reached the
+    #         server (exit 7, 35).
+    #
+    # Controlled by GCE_CURL_RETRY_TIMEOUT (default 300 s; 0 disables
+    # retries) and GCE_CURL_CONNECT_TIMEOUT (default 10 s).  Callers may
+    # scope a shared deadline across multiple requests via a local
+    # _gce_curl_deadline variable.
+    function run_gce_curl_retry ()
+    {
+	local mode="$1" instance="$2"
+	shift 2
+	case "$mode" in
+	    safe|once) ;;
+	    *)
+		echo "Invalid run_gce_curl_retry mode '$mode': expected 'safe' or 'once'" >&2
+		return 2
+		;;
+	esac
+	local retry_timeout="${GCE_CURL_RETRY_TIMEOUT:-300}"
+	local connect_timeout="${GCE_CURL_CONNECT_TIMEOUT:-10}"
+	if [[ ! "$retry_timeout" =~ ^[0-9]+$ ]]; then
+	    echo "Invalid GCE_CURL_RETRY_TIMEOUT '$retry_timeout': expected non-negative integer" >&2
+	    return 2
+	fi
+	if [[ ! "$connect_timeout" =~ ^[1-9][0-9]*$ ]]; then
+	    echo "Invalid GCE_CURL_CONNECT_TIMEOUT '$connect_timeout': expected positive integer" >&2
+	    return 2
+	fi
+	local deadline
+	if test -n "${_gce_curl_deadline:-}"; then
+	    deadline="$_gce_curl_deadline"
+	else
+	    deadline=$(( SECONDS + 10#$retry_timeout ))
+	fi
+	local out="" rc=0 delay=2 waited=0 start_s=$SECONDS remaining sleep_for
+	local errf desc_out desc_err="" desc_rc last_err
+	errf=$(mktemp "${TMPDIR:-/tmp}/gce-curl-err.XXXXXX") || return 1
+	(
+	    trap 'rm -f "$errf" "$desc_err"' EXIT
+	    trap 'rm -f "$errf" "$desc_err"; exit 130' INT
+	    trap 'rm -f "$errf" "$desc_err"; exit 143' TERM
+	    while : ; do
+		rc=0
+		out=$(run_gce_curl "$instance" \
+		      --connect-timeout "$connect_timeout" "$@" 2>"$errf") || rc=$?
+		case "$rc" in
+		    0)           break ;;
+		    7|35)        ;;
+		    28|52|55|56) test "$mode" = safe || break ;;
+		    *)           break ;;
+		esac
+		remaining=$(( deadline - SECONDS ))
+		if (( remaining <= 0 )); then
+		    break
+		fi
+		if test "$waited" -eq 0; then
+		    desc_err=$(mktemp "${TMPDIR:-/tmp}/gce-desc-err.XXXXXX") || desc_err=""
+		    desc_rc=0
+		    if test -n "$desc_err"; then
+			if test -n "${GCE_ZONE:-}"; then
+			    desc_out=$(run_gcloud_always compute instances describe \
+				"$instance" --zone "$GCE_ZONE" \
+				--format='value(status)' 2>"$desc_err") || desc_rc=$?
+			else
+			    desc_out=$(run_gcloud_always compute instances describe \
+				"$instance" --format='value(status)' 2>"$desc_err") || desc_rc=$?
+			fi
+			desc_out="${desc_out//$'\r'/}"
+			if test "$desc_rc" -eq 0; then
+			    case "$desc_out" in
+				STOPPING|STOPPED|SUSPENDING|SUSPENDED|TERMINATED)
+				    rm -f "$desc_err"
+				    desc_err=""
+				    break
+				    ;;
+			    esac
+			elif test "$desc_rc" -ne 127 && \
+			     ! grep -iq 'command not found' "$desc_err" && \
+			     grep -iq 'not found' "$desc_err"; then
+			    rm -f "$desc_err"
+			    desc_err=""
+			    break
+			fi
+			rm -f "$desc_err"
+			desc_err=""
+		    fi
+		    remaining=$(( deadline - SECONDS ))
+		    if (( remaining <= 0 )); then
+			break
+		    fi
+		    last_err=$(awk 'NF { line = $0 } END { print line }' "$errf")
+		    if test -n "$last_err"; then
+			printf '%s is not answering yet (%s); retrying for up to %d seconds\n' \
+			    "$instance" "$last_err" "$remaining" >&2
+		    else
+			printf '%s is not answering yet; retrying for up to %d seconds\n' \
+			    "$instance" "$remaining" >&2
+		    fi
+		    waited=1
+		fi
+		sleep_for=$delay
+		if (( sleep_for > remaining )); then
+		    sleep_for=$remaining
+		fi
+		sleep "$sleep_for"
+		delay=$(( delay * 3 / 2 ))
+		if (( delay > 15 )); then
+		    delay=15
+		fi
+	    done
+	    if test "$rc" -eq 0 -a "$waited" -eq 1; then
+		printf '%s answered after %d seconds\n' \
+		    "$instance" "$(( SECONDS - start_s ))" >&2
+	    fi
+	    if test -s "$errf"; then
+		cat "$errf" >&2
+	    fi
+	    if test -n "$out"; then
+		printf '%s\n' "$out"
+	    fi
+	    exit "$rc"
+	)
+    }
+
     GCE_DASHBOARD_SERVICE_IAM=dashboard
     SERVICE_ACCOUNT_VM="test-vm@$GCE_PROJECT.iam.gserviceaccount.com"
     SERVICE_ACCOUNT_LTM="ltm-kcs@$GCE_PROJECT.iam.gserviceaccount.com"
