@@ -5,17 +5,25 @@
 KCS_HOSTNAME="a.${GCE_PROJECT//:/-}.gce-xfstests"
 function kcs_post_json() {
     local target_ip="${GCE_KCS_EXT_IP:-}"
-    local resp rc
+    local retry_mode="once"
+    local resp rc=0
+
+    if test "${1:-}" = "--retry-mode"; then
+	retry_mode="${2:-}"
+	shift 2
+    fi
 
     KCS_POST_RESP=""
 
     if test -n "${GCE_KCS_INT_IP:-}"; then
 	target_ip="$GCE_KCS_INT_IP"
     fi
-    resp=$(run_gce_curl "${GCE_KCS_NAME:-xfstests-kcs}" -s -S \
+    resp=$(run_gce_curl_retry "$retry_mode" "${GCE_KCS_NAME:-xfstests-kcs}" -s -S \
 	--cacert "$GCE_KCS_SERVER_CERT" -H "Content-Type: application/json" \
-	--resolve "$KCS_HOSTNAME:443:$target_ip" -X POST "$@")
-    rc=$?
+	--resolve "$KCS_HOSTNAME:443:$target_ip" -X POST "$@") || rc=$?
+    if test "$rc" -eq 2 -a -z "$resp"; then
+	return 3
+    fi
     if test "$rc" -ne 0 -o -z "$resp"; then
 	if test -n "$resp"; then
 	    printf '%s\n' "$resp" >&2
@@ -37,7 +45,12 @@ function kcs_post_json() {
 }
 
 function kcs_post_failed() {
-    if run_gcloud compute instances describe "xfstests-kcs" &> /dev/null; then
+    local instance="${GCE_KCS_NAME:-xfstests-kcs}"
+    local desc_args=(compute instances describe "$instance")
+    if test -n "${GCE_ZONE:-}"; then
+	desc_args+=(--zone "$GCE_ZONE")
+    fi
+    if run_gcloud "${desc_args[@]}" &> /dev/null; then
 	echo "The build server instance seems to be running. Try deleting the"
 	echo "$DIR/.kcs_instance_$GCE_PROJECT file and re-running launch-kcs to recreate"
 	echo "the file. If the issue persists, try relaunching the build server"
@@ -114,14 +127,21 @@ function kcs_report_failure() {
 function send_to_kcs() {
     local cmd_to_send="$1"
     local cookie_file="$DIR/.kcs_cookie_$GCE_PROJECT"
+    local retry_timeout="${GCE_CURL_RETRY_TIMEOUT:-300}"
     local login_payload payload rc
     shift
 
+    if [[ ! "$retry_timeout" =~ ^[0-9]+$ ]]; then
+	echo "Invalid GCE_CURL_RETRY_TIMEOUT '$retry_timeout': expected non-negative integer" >&2
+	return 1
+    fi
+    local _gce_curl_deadline=$(( SECONDS + 10#$retry_timeout ))
+
     if test ! -f "$cookie_file" || ! grep -Fq "$KCS_HOSTNAME" "$cookie_file" 2>/dev/null; then
 	login_payload=$(jq -cn --arg password "${GCE_KCS_PWD:-}" '{password: $password}')
-	kcs_post_json -c "$cookie_file" -d "$login_payload" \
-	    "https://$KCS_HOSTNAME/login"
-	rc=$?
+	rc=0
+	kcs_post_json --retry-mode safe -c "$cookie_file" -d "$login_payload" \
+	    "https://$KCS_HOSTNAME/login" || rc=$?
 	if test "$rc" -ne 0; then
 	    rm -f "$cookie_file"
 	    kcs_report_failure login "$rc"
@@ -157,9 +177,9 @@ function send_to_kcs() {
 	     {orig_cmdline: $orig_cmdline}
 	   end')
 
-    kcs_post_json -b "$cookie_file" -d "$payload" \
-	"https://$KCS_HOSTNAME/gce-xfstests"
-    rc=$?
+    rc=0
+    kcs_post_json --retry-mode once -b "$cookie_file" -d "$payload" \
+	"https://$KCS_HOSTNAME/gce-xfstests" || rc=$?
     if test "$rc" -ne 0; then
 	kcs_report_failure request "$rc" "${SUBMIT_FORMAT:-}"
 	return 1

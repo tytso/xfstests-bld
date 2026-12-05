@@ -265,8 +265,11 @@ exit 1
             "GCE_ACCOUNT=\n"
             f"GCE_CURL={str(self.fake_curl)!r}\n"
             'run_gcloud() { gcloud "$@"; }\n'
+            'run_gcloud_always() { gcloud "$@"; }\n'
             'run_gce_curl() { local inst="$1"; shift; '
             'GCE_INSTANCE="$inst" "$GCE_CURL" "$@"; }\n'
+            'eval "$(sed -n \'/^    function run_gce_curl_retry ()/,/^    }/p\' '
+            '"$DIR/util/get-config")"\n'
             '. "$DIR/util/gce-kcs-funcs"\n'
             + script_tail
         )

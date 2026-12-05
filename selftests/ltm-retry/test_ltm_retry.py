@@ -789,6 +789,8 @@ class DirectLtmHarness:
 
         self.ltm_inst = self.fake_run / ".ltm_instance_testproj"
         self.write_ltm_instance(self.cert)
+        self.kcs_inst = self.fake_run / ".kcs_instance_testproj"
+        self.write_kcs_instance(self.cert)
 
         self.bin_dir = tmp / "bin"
         self.bin_dir.mkdir()
@@ -797,6 +799,17 @@ class DirectLtmHarness:
         make_executable(
             self.bin_dir / "curl",
             f'#!/bin/sh\nexec {shlex.quote(real_curl)} --connect-to "::127.0.0.1:{port}" "$@"\n',
+        )
+        make_executable(
+            self.bin_dir / "git",
+            """#!/bin/bash
+if test "${1:-}" = "ls-remote"; then
+    printf '0123456789abcdef0123456789abcdef01234567\\trefs/heads/master\\n'
+    printf '2222222222222222222222222222222222222222\\trefs/tags/v6.12\\n'
+    exit 0
+fi
+exit 1
+""",
         )
 
         self.gcloud_spec = tmp / "gcloud_spec.json"
@@ -828,7 +841,8 @@ sys.exit(spec.get("rc", 0))
             "GS_BUCKET=test-bucket\n"
             "GCE_PROJECT=testproj\n"
             "GCE_ZONE=us-central1-c\n"
-            "GCE_KERNEL=gs://test-bucket/bzImage\n",
+            "GCE_KERNEL=gs://test-bucket/bzImage\n"
+            "GIT_REPO=https://example.com/linux.git\n",
             encoding="utf-8",
         )
 
@@ -852,6 +866,10 @@ sys.exit(spec.get("rc", 0))
     def ltm_cookie(self) -> Path:
         return self.fake_run / ".ltm_cookie_testproj"
 
+    @property
+    def kcs_cookie(self) -> Path:
+        return self.fake_run / ".kcs_cookie_testproj"
+
     def write_ltm_instance(self, cert_path: Path) -> None:
         self.ltm_inst.write_text(
             f"GCE_LTM_SERVER_CERT={cert_path}\n"
@@ -861,8 +879,23 @@ sys.exit(spec.get("rc", 0))
             encoding="utf-8",
         )
 
+    def write_kcs_instance(self, cert_path: Path) -> None:
+        self.kcs_inst.write_text(
+            f"GCE_KCS_SERVER_CERT={cert_path}\n"
+            "GCE_KCS_NAME=xfstests-kcs\n"
+            "GCE_KCS_EXT_IP=127.0.0.1\n"
+            "GCE_KCS_PWD=sekrit-pw\n",
+            encoding="utf-8",
+        )
+
     def write_valid_cookie(self, token: str = "VALIDTOKEN123") -> None:
         self.ltm_cookie.write_text(
+            f"a.testproj.gce-xfstests\tFALSE\t/\tTRUE\t0\tsingle-session\t{token}\n",
+            encoding="utf-8",
+        )
+
+    def write_valid_kcs_cookie(self, token: str = "VALIDTOKEN123") -> None:
+        self.kcs_cookie.write_text(
             f"a.testproj.gce-xfstests\tFALSE\t/\tTRUE\t0\tsingle-session\t{token}\n",
             encoding="utf-8",
         )
@@ -1365,6 +1398,129 @@ os.execv({sys.executable!r}, [{sys.executable!r}, {str(CURL_RELAY_DIR / "fake_ss
             self.assertEqual(res.stdout, "Launching tests (test ID 20261204120000)\n")
             self.assertIn("xfstests-ltm is not answering yet (curl: (35)", res.stderr)
             self.assertEqual([r["path"] for r in srv_holder[0].requests], ["/login", "/gce-xfstests"])
+
+
+class TestKcsDirectRetry(unittest.TestCase):
+    def test_kcs_delayed_start_summary_and_raw(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                port = reserve_loopback_port()
+                h = DirectLtmHarness(Path(tmp), port)
+                srv_holder: list[MockJsonServer] = []
+
+                def delayed_start():
+                    time.sleep(1.2)
+                    srv = MockJsonServer(
+                        port,
+                        h.cert,
+                        h.key,
+                        config={"ok_msg": "Building kernel for user", "test_id": "20261204130000"},
+                    )
+                    srv.start()
+                    srv_holder.append(srv)
+
+                t = threading.Thread(target=delayed_start, daemon=True)
+                t.start()
+                try:
+                    cmd = ["kcs", "--raw", "--commit", "v6.12"] if raw else ["kcs", "--commit", "v6.12"]
+                    res = h.run_cli(cmd, extra_env={"GCE_CURL_RETRY_TIMEOUT": "15"})
+                finally:
+                    t.join(timeout=5)
+                    for srv in srv_holder:
+                        srv.stop()
+
+                self.assertEqual(res.returncode, 0, f"out={res.stdout!r} err={res.stderr!r}")
+                self.assertIn("xfstests-kcs is not answering yet", res.stderr)
+                self.assertIn("xfstests-kcs answered after", res.stderr)
+                if raw:
+                    reply = json.loads(res.stdout)
+                    self.assertEqual(reply["msg"], "Building kernel for user")
+                    self.assertEqual(reply["testID"], "20261204130000")
+                else:
+                    self.assertEqual(res.stdout, "Building kernel for user (test ID 20261204130000)\n")
+                self.assertEqual([r["path"] for r in srv_holder[0].requests], ["/login", "/gce-xfstests"])
+
+    def test_kcs_timeout_missing_rejection_and_once_semantics(self):
+        # Timeout when server never starts.
+        with tempfile.TemporaryDirectory() as tmp:
+            port = reserve_loopback_port()
+            h = DirectLtmHarness(Path(tmp), port)
+            res = h.run_cli(["kcs", "--commit", "v6.12"], extra_env={"GCE_CURL_RETRY_TIMEOUT": "3"})
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(res.stdout, "")
+            self.assertIn("xfstests-kcs is not answering yet", res.stderr)
+            self.assertIn("launch-kcs", res.stderr)
+
+            # Missing instance stops immediately.
+            h.set_describe(
+                rc=1,
+                stdout="",
+                stderr="ERROR: (gcloud.compute.instances.describe) The resource 'xfstests-kcs' was not found\n",
+            )
+            t0 = time.monotonic()
+            res2 = h.run_cli(["kcs", "--commit", "v6.12"], extra_env={"GCE_CURL_RETRY_TIMEOUT": "30"})
+            self.assertEqual(res2.returncode, 1)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertNotIn("is not answering yet", res2.stderr)
+
+        # Rejection (e.g. KCS shutting down) and close-after-request are never retried.
+        with tempfile.TemporaryDirectory() as tmp:
+            port = reserve_loopback_port()
+            h = DirectLtmHarness(Path(tmp), port)
+            srv = MockJsonServer(port, h.cert, h.key, config={"reject_msg": "KCS server is shutting down"})
+            srv.start()
+            try:
+                res = h.run_cli(["kcs", "--commit", "v6.12"], extra_env={"GCE_CURL_RETRY_TIMEOUT": "15"})
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("KCS rejected the request: KCS server is shutting down", res.stderr)
+                self.assertNotIn("is not answering yet", res.stderr)
+                self.assertEqual([r["path"] for r in srv.requests], ["/login", "/gce-xfstests"])
+            finally:
+                srv.stop()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            port = reserve_loopback_port()
+            h = DirectLtmHarness(Path(tmp), port)
+            h.write_valid_kcs_cookie()
+            srv = MockJsonServer(port, h.cert, h.key, config={"close_after_request": True})
+            srv.start()
+            try:
+                res = h.run_cli(["kcs", "--commit", "v6.12"], extra_env={"GCE_CURL_RETRY_TIMEOUT": "15"})
+                self.assertEqual(res.returncode, 1)
+                self.assertNotIn("is not answering yet", res.stderr)
+                self.assertEqual([r["path"] for r in srv.requests], ["/gce-xfstests"])
+            finally:
+                srv.stop()
+
+        # Cookie present + refused -> retried once and succeeds.
+        with tempfile.TemporaryDirectory() as tmp:
+            port = reserve_loopback_port()
+            h = DirectLtmHarness(Path(tmp), port)
+            h.write_valid_kcs_cookie()
+            srv_holder: list[MockJsonServer] = []
+
+            def delayed_start():
+                time.sleep(1.2)
+                srv = MockJsonServer(
+                    port,
+                    h.cert,
+                    h.key,
+                    config={"ok_msg": "Building kernel for user", "test_id": "20261204130001"},
+                )
+                srv.start()
+                srv_holder.append(srv)
+
+            t = threading.Thread(target=delayed_start, daemon=True)
+            t.start()
+            try:
+                res = h.run_cli(["kcs", "--commit", "v6.12"], extra_env={"GCE_CURL_RETRY_TIMEOUT": "15"})
+            finally:
+                t.join(timeout=5)
+                for srv in srv_holder:
+                    srv.stop()
+            self.assertEqual(res.returncode, 0, f"out={res.stdout!r} err={res.stderr!r}")
+            self.assertEqual(res.stdout, "Building kernel for user (test ID 20261204130001)\n")
+            self.assertEqual([r["path"] for r in srv_holder[0].requests], ["/gce-xfstests"])
 
 
 if __name__ == "__main__":
