@@ -542,8 +542,13 @@ class TestApplianceScriptsOffline(unittest.TestCase):
             '    fi\n'
             '    echo "SECTION       -- default"\n'
             '    echo ""\n'
+            '    pad="${STUB_CHECK_N_PAD:-12}"\n'
             '    for t in ${STUB_CHECK_N_TESTS:-generic/001}; do\n'
-            '        echo "$t"\n'
+            '        if test "$pad" -gt 0; then\n'
+            '            printf "%-*s\\n" "$pad" "$t"\n'
+            '        else\n'
+            '            echo "$t"\n'
+            '        fi\n'
             '    done\n'
             '    exit "${STUB_CHECK_N_EXIT:-0}"\n'
             'fi\n'
@@ -1115,6 +1120,91 @@ class TestApplianceScriptsOffline(unittest.TestCase):
             ts = JUnitXml.fromfile(str(res_base / "results.xml"))
             by_name = {tc.name: tc for tc in ts}
             self.assertEqual(by_name["generic/005"].time, 0.0)
+
+        # 6. Padded ./check -n output (matching real xfstests max_test_namelen=12)
+        # must have trailing spaces stripped in tests-to-run so --run-once skips
+        # completed and crashed short-named tests on resume instead of looping.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sb = self._build_sandbox(t)
+            self._enable_gce_run_once(sb)
+            proc_stat = t / "proc_stat"
+            proc_stat.write_text("btime 1700000100\n", encoding="utf-8")
+            res_base = sb["results"] / "ext4" / "results-4k"
+
+            # First boot: generate tests-to-run from padded ./check -n, simulate
+            # generic/001 passing and ext4/001 crashing before finishing.
+            sb["env"].update({
+                "FSTESTCFG": "ext4/4k",
+                "FSTESTSET": "ext4/001 ext4/002 generic/001",
+                "STUB_CHECK_N_TESTS": "ext4/001 ext4/002 generic/001",
+                "STUB_CHECK_N_PAD": "12",
+                "STUB_CHECK_NO_XML": "1",
+                "STUB_CHECK_RUN_EXIT": "1",
+                "PROC_STAT": str(proc_stat),
+            })
+            # Pre-seed a crashed run: run ./check -n via runtests.sh once, then
+            # reset completed/result.xml as if the VM rebooted mid-ext4/001.
+            subprocess.run(["bash", str(RUNTESTS_SH), "--run-once"], env=sb["env"], capture_output=True, text=True)
+            ttr_lines = (res_base / "tests-to-run").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(ttr_lines, ["ext4/001", "ext4/002", "generic/001"])
+
+            # Simulate crash right after ext4/001 started (removing fstest-completed
+            # and results.xml from the aborted setup pass).
+            (sb["results"] / "fstest-completed").write_text("", encoding="utf-8")
+            for p in (res_base / "results.xml", res_base / "result.xml"):
+                if p.exists():
+                    p.unlink()
+            (res_base / "completed").write_text("generic/001\next4/001\n", encoding="utf-8")
+            (res_base / "last-test-start").write_text("ext4/001 1700000040\n", encoding="utf-8")
+            sb["env"].pop("STUB_CHECK_NO_XML", None)
+            sb["env"].pop("STUB_CHECK_RUN_EXIT", None)
+            sb["env"]["STUB_CHECK_TEST_TIME"] = "3"
+            res = subprocess.run(["bash", str(RUNTESTS_SH), "--run-once"], env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            ts = JUnitXml.fromfile(str(res_base / "results.xml"))
+            by_name = {tc.name: tc for tc in ts}
+            # Only ext4/001 (error) and ext4/002 (remaining pass) should be present;
+            # generic/001 must NOT have been re-run.
+            self.assertEqual(sorted(by_name.keys()), ["ext4/001", "ext4/002"])
+            self.assertEqual(len(by_name["ext4/001"].result), 1)
+            self.assertEqual(by_name["ext4/001"].time, 60.0)
+            self.assertEqual(by_name["ext4/002"].result, [])
+            self.assertEqual(by_name["ext4/002"].time, 3.0)
+
+        # 7. Defensive resume: pre-existing space-padded tests-to-run (e.g. from an
+        # older image) and duplicate/padded entries in completed (e.g. -L fail-loop)
+        # must still skip completed tests cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sb = self._build_sandbox(t)
+            self._enable_gce_run_once(sb)
+            proc_stat = t / "proc_stat"
+            proc_stat.write_text("btime 1700000090\n", encoding="utf-8")
+            res_base = sb["results"] / "ext4" / "results-4k"
+            res_base.mkdir(parents=True)
+            (res_base / "tests-to-run").write_text(
+                "ext4/001    \next4/002    \ngeneric/001 \n", encoding="utf-8"
+            )
+            (res_base / "completed").write_text(
+                "generic/001 \ngeneric/001\next4/001   \n", encoding="utf-8"
+            )
+            (res_base / "last-test-start").write_text("ext4/001 1700000030\n", encoding="utf-8")
+            sb["env"].update({
+                "FSTESTCFG": "ext4/4k",
+                "FSTESTSET": "ext4/001 ext4/002 generic/001",
+                "PROC_STAT": str(proc_stat),
+                "STUB_CHECK_TEST_TIME": "2",
+            })
+            res = subprocess.run(["bash", str(RUNTESTS_SH), "--run-once"], env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            ts = JUnitXml.fromfile(str(res_base / "results.xml"))
+            by_name = {tc.name: tc for tc in ts}
+            self.assertEqual(sorted(by_name.keys()), ["ext4/001", "ext4/002"])
+            self.assertEqual(len(by_name["ext4/001"].result), 1)
+            self.assertEqual(by_name["ext4/001"].time, 60.0)
+            self.assertEqual(by_name["ext4/002"].result, [])
+            self.assertEqual(by_name["ext4/002"].time, 2.0)
 
     def test_gce_shutdown_interrupted_test_elapsed_time(self):
         for mode in ("manual_stop", "timeout"):

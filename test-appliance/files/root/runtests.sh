@@ -461,8 +461,8 @@ do
 	    if test -s "/tmp/exclude" ; then
 		EXSET=$(sort -u "/tmp/exclude")
 		bash ./check -n $EXSET | \
-		    sed -e '1,/^$/d' -e '/^$/d' | \
-		    sort -u > "$RESULT_BASE/exclude"
+		    sed -e '1,/^$/d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' | \
+		    LC_ALL=C sort -u > "$RESULT_BASE/exclude"
 		AEX="-E $RESULT_BASE/exclude"
 	    fi
         fi
@@ -512,9 +512,9 @@ do
 		continue
 	    fi
 	    echo "Exit status $ret" >> /tmp/tests-to-run.stderr
-	    sed -e '1,/^$/d' -e '/^$/d' < /tmp/tests-to-run | \
+	    sed -e '1,/^$/d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' < /tmp/tests-to-run | \
 		grep -E "$tests_regexp" | \
-		sort > "$RESULT_BASE/tests-to-run"
+		LC_ALL=C sort -u > "$RESULT_BASE/tests-to-run"
 	    nr_tests=$(wc -l < "$RESULT_BASE/tests-to-run")
 	    if test "$nr_tests" -ne 1
 	    then
@@ -556,7 +556,7 @@ do
 		    last_test="preempted"
 		elif test -f "$RESULT_BASE/completed"
 		then
-		    last_test="$(tail -n 1 "$RESULT_BASE/completed")"
+		    last_test="$(tail -n 1 "$RESULT_BASE/completed" | awk '{print $1}')"
 		    if test -n "$last_test" ; then
 			last_test_elapsed="$(get_test_elapsed_time "$last_test" "$(get_boot_time)")"
 		    fi
@@ -569,8 +569,11 @@ do
 		fi
 		rm -f "$RESULT_BASE/last-test-start"
 		test -x "$XFSTESTS_DIR/bin/syncfs" && "$XFSTESTS_DIR/bin/syncfs" "$RESULT_BASE"
-		sort "$RESULT_BASE/completed" > /tmp/completed
-		comm -23 "$RESULT_BASE/tests-to-run" /tmp/completed \
+		sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' \
+		    "$RESULT_BASE/tests-to-run" | LC_ALL=C sort -u > /tmp/all-tests-to-run
+		sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' \
+		    "$RESULT_BASE/completed" | LC_ALL=C sort -u > /tmp/completed
+		LC_ALL=C comm -23 /tmp/all-tests-to-run /tmp/completed \
 		     > /tmp/tests-to-run
 	    else
 		cp "$RESULT_BASE/tests-to-run" /tmp/tests-to-run

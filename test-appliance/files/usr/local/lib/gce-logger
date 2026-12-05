@@ -94,7 +94,9 @@ if printf '%s' "$raw_msg" | grep -q "^run xfstest "
 then
     is_test="y"
     test_name=$(printf '%s' "$status" | awk '{print $1}')
-    echo "$status" >> "$RESULT_BASE/completed"
+    if test -n "$test_name" ; then
+	echo "$test_name" >> "$RESULT_BASE/completed"
+    fi
     if test -n "$test_name" -a -n "${RESULT_BASE:-}" -a -d "$RESULT_BASE" ; then
 	if printf '%s %s\n' "$test_name" "$ts" > "$RESULT_BASE/.last-test-start.tmp" 2>/dev/null ; then
 	    mv -f "$RESULT_BASE/.last-test-start.tmp" "$RESULT_BASE/last-test-start" 2>/dev/null || \

@@ -181,15 +181,20 @@ class TestGceLoggerConsoleEvents(unittest.TestCase):
                 "generic/001\ngeneric/002\n", encoding="utf-8"
             )
 
-            # Simulate -L fail-loop running generic/002 twice.
+            # Simulate -L fail-loop running generic/002 twice (including trailing whitespace).
             subprocess.run(
-                [str(GCE_LOGGER), "run xfstest generic/002"], env=env, check=True
+                [str(GCE_LOGGER), "run xfstest generic/002   "], env=env, check=True
             )
             subprocess.run(
                 [str(GCE_LOGGER), "run xfstest generic/002"], env=env, check=True
             )
             lines = console.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 2)
+            # completed must strip any trailing whitespace and keep bare test names.
+            self.assertEqual(
+                (result_base / "completed").read_text(encoding="utf-8").splitlines(),
+                ["generic/002", "generic/002"],
+            )
             # Deduplicated completed count must stay at 50%, not 100%.
             self.assertIn("progress=50%", lines[1])
             m2 = re.search(r"\bts=([0-9]+)\b", lines[1])
