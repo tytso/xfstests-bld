@@ -926,6 +926,191 @@ func TestMonitorCircuitBreakers(t *testing.T) {
 			t.Fatalf("expected 1 delete, got %d", deletes)
 		}
 	})
+
+	t.Run("PostResetResumeLoopReplayingCompletedTestsAbortsFast", func(t *testing.T) {
+		objs := map[string][]byte{
+			"test-times/xfs.logdev": []byte("xfs/137 5.00\n"), // 5m timeout
+		}
+		_, shard, gce, state, t0 := newTestMonitorHarness(t, "xfs/logdev", objs, nil)
+
+		// Pass 1: run generic/001..003 and hang on xfs/137 at 67%.
+		t1 := t0.Add(1 * time.Minute)
+		gce.appendSerial(
+			evStatusLine("xfs/logdev", "", "14:01 xfs/logdev setup config") +
+				evTestLine("xfs/logdev", "", "generic/001", "1%", "14:01 xfs/logdev 1% generic/001") +
+				evTestLine("xfs/logdev", "", "generic/002", "2%", "14:01 xfs/logdev 2% generic/002") +
+				evTestLine("xfs/logdev", "", "generic/003", "3%", "14:01 xfs/logdev 3% generic/003") +
+				evTestLine("xfs/logdev", "", "xfs/137", "67%", "14:02 xfs/logdev 67% xfs/137"),
+		)
+		if done := shard.monitorStep(state, t1); done {
+			t.Fatal("unexpected exit on pass 1 start")
+		}
+
+		// xfs/137 times out -> LTM resets VM (1st reset).
+		t2 := t1.Add(5*time.Minute + 30*time.Second)
+		if done := shard.monitorStep(state, t2); done {
+			t.Fatal("unexpected abort on first xfs/137 timeout")
+		}
+		if resets, _, deletes := gce.counts(); resets != 1 || deletes != 0 {
+			t.Fatalf("expected 1 reset and 0 deletes, got resets=%d deletes=%d", resets, deletes)
+		}
+
+		// Pass 2: broken runtests.sh fails to skip completed tests and restarts
+		// generic/001..003 at 67%. LTM must abort immediately on the 3rd replayed test.
+		t3 := t2.Add(2 * time.Minute)
+		gce.appendSerial(
+			"[ 0.000] Linux version 7.4.0\n" +
+				evStatusLine("", "", "14:09 disk setup") +
+				evStatusLine("xfs/logdev", "", "14:09 xfs/logdev setup config") +
+				evTestLine("xfs/logdev", "", "generic/001", "67%", "14:09 xfs/logdev 67% generic/001") +
+				evTestLine("xfs/logdev", "", "generic/002", "67%", "14:09 xfs/logdev 67% generic/002") +
+				evTestLine("xfs/logdev", "", "generic/003", "67%", "14:09 xfs/logdev 67% generic/003"),
+		)
+		if done := shard.monitorStep(state, t3); !done {
+			t.Fatal("expected post-reset resume loop to abort monitor on 3rd replayed test")
+		}
+		if shard.getResult() != server.Hang {
+			t.Fatalf("result = %v, want server.Hang", shard.getResult())
+		}
+		if got := shard.getStatus(); got != "resume loop on xfs/logdev" {
+			t.Fatalf("status = %q, want %q", got, "resume loop on xfs/logdev")
+		}
+		if resets, _, deletes := gce.counts(); resets != 1 || deletes != 1 {
+			t.Fatalf("expected 1 reset + 1 delete, got resets=%d deletes=%d", resets, deletes)
+		}
+		shard.mu.RLock()
+		evs := append([]shardEventRecord(nil), shard.eventHistory...)
+		shard.mu.RUnlock()
+		foundDetail := false
+		for _, e := range evs {
+			if strings.Contains(e.Summary, "VM re-ran 3 already-completed tests in xfs/logdev at 67%") {
+				foundDetail = true
+			}
+		}
+		if !foundDetail {
+			t.Fatalf("expected detailed resume-loop record in eventHistory, got %+v", evs)
+		}
+	})
+
+	t.Run("PostPanicResumeLoopReplayingCompletedTestsAbortsFast", func(t *testing.T) {
+		_, shard, gce, state, t0 := newTestMonitorHarness(t, "xfs/logdev", nil, nil)
+
+		t1 := t0.Add(1 * time.Minute)
+		gce.appendSerial(
+			evStatusLine("xfs/logdev", "", "14:01 xfs/logdev setup config") +
+				evTestLine("xfs/logdev", "", "generic/001", "1%", "14:01 xfs/logdev 1% generic/001") +
+				evTestLine("xfs/logdev", "", "generic/002", "2%", "14:01 xfs/logdev 2% generic/002") +
+				evTestLine("xfs/logdev", "", "generic/003", "3%", "14:01 xfs/logdev 3% generic/003") +
+				evTestLine("xfs/logdev", "", "xfs/137", "67%", "14:02 xfs/logdev 67% xfs/137") +
+				"[ 40.000] Kernel panic - not syncing: fatal\n",
+		)
+		if done := shard.monitorStep(state, t1); done {
+			t.Fatal("unexpected abort on first panic")
+		}
+
+		// Kernel self-reboots and broken runtests.sh replays generic/001..003 at 67%.
+		t2 := t1.Add(2 * time.Minute)
+		gce.appendSerial(
+			"[ 0.000] Linux version 7.4.0\n" +
+				evStatusLine("xfs/logdev", "", "14:04 xfs/logdev setup config") +
+				evTestLine("xfs/logdev", "", "generic/001", "67%", "14:04 xfs/logdev 67% generic/001") +
+				evTestLine("xfs/logdev", "", "generic/002", "67%", "14:04 xfs/logdev 67% generic/002") +
+				evTestLine("xfs/logdev", "", "generic/003", "67%", "14:04 xfs/logdev 67% generic/003"),
+		)
+		if done := shard.monitorStep(state, t2); !done {
+			t.Fatal("expected post-panic resume loop to abort monitor on 3rd replayed test")
+		}
+		if shard.getResult() != server.Hang {
+			t.Fatalf("result = %v, want server.Hang", shard.getResult())
+		}
+		if got := shard.getStatus(); got != "resume loop on xfs/logdev" {
+			t.Fatalf("status = %q, want %q", got, "resume loop on xfs/logdev")
+		}
+	})
+
+	t.Run("HealthyResumeRepeatCleanupAndFailLoopDoNotTripResumeBreaker", func(t *testing.T) {
+		objs := map[string][]byte{
+			"test-times/ext4.4k": []byte("generic/004 5.00\n"), // 5m timeout
+		}
+		_, shard, gce, state, t0 := newTestMonitorHarness(t, "ext4/4k", objs, nil)
+
+		// Repeat 1 runs generic/001..004, times out on generic/004 (last test of repeat 1 at 50%).
+		t1 := t0.Add(1 * time.Minute)
+		gce.appendSerial(
+			evStatusLine("ext4/4k", "", "14:01 ext4/4k setup config") +
+				evTestLine("ext4/4k", "", "generic/001", "12%", "14:01 ext4/4k 12% generic/001") +
+				evTestLine("ext4/4k", "", "generic/002", "25%", "14:01 ext4/4k 25% generic/002") +
+				evTestLine("ext4/4k", "", "generic/003", "37%", "14:01 ext4/4k 37% generic/003") +
+				evTestLine("ext4/4k", "", "generic/004", "50%", "14:01 ext4/4k 50% generic/004"),
+		)
+		if done := shard.monitorStep(state, t1); done {
+			t.Fatal("unexpected exit on repeat 1")
+		}
+		t2 := t1.Add(5*time.Minute + 30*time.Second)
+		if done := shard.monitorStep(state, t2); done {
+			t.Fatal("unexpected abort on generic/004 timeout")
+		}
+
+		// After reset, repeat 1 finishes with post-test cleanup, then repeat 2 legitimately
+		// re-runs generic/001..003 (even while progress stays at 50% on a large suite)
+		// plus a -L 4 fail-loop on generic/003.
+		t3 := t2.Add(2 * time.Minute)
+		gce.appendSerial(
+			"[ 0.000] Linux version 7.4.0\n" +
+				evStatusLine("ext4/4k", "", "14:09 ext4/4k setup config") +
+				evStatusLine("ext4/4k", "", "14:09 ext4/4k post-test cleanup") +
+				evTestLine("ext4/4k", "", "generic/001", "50%", "14:09 ext4/4k 50% generic/001") +
+				evTestLine("ext4/4k", "", "generic/002", "50%", "14:09 ext4/4k 50% generic/002") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:09 ext4/4k 50% generic/003") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:09 ext4/4k 50% generic/003") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:09 ext4/4k 50% generic/003") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:09 ext4/4k 50% generic/003"),
+		)
+		if done := shard.monitorStep(state, t3); done {
+			t.Fatal("post-test cleanup repeat boundary must not trip resume-loop breaker")
+		}
+
+		// Now simulate another crash on generic/003 followed by a -L 4 retry on the single
+		// unsynced test generic/003 and then forward progress to unseen generic/005.
+		t4 := t3.Add(6 * time.Minute)
+		gce.appendSerial("[ 50.000] Kernel panic - not syncing: transient\n")
+		if done := shard.monitorStep(state, t4); done {
+			t.Fatal("unexpected abort on transient panic")
+		}
+		t5 := t4.Add(2 * time.Minute)
+		gce.appendSerial(
+			"[ 0.000] Linux version 7.4.0\n" +
+				evStatusLine("ext4/4k", "", "14:17 ext4/4k setup config") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:17 ext4/4k 50% generic/003") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:17 ext4/4k 50% generic/003") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:17 ext4/4k 50% generic/003") +
+				evTestLine("ext4/4k", "", "generic/003", "50%", "14:17 ext4/4k 50% generic/003") +
+				evTestLine("ext4/4k", "", "generic/005", "62%", "14:17 ext4/4k 62% generic/005"),
+		)
+		if done := shard.monitorStep(state, t5); done {
+			t.Fatal("single-test fail-loop followed by unseen test must not trip resume-loop breaker")
+		}
+		if state.postIncidentResumeActive {
+			t.Fatal("expected unseen test generic/005 to disarm postIncidentResumeActive")
+		}
+
+		// Spot preemption (TERMINATED) must disarm any pending post-incident resume watch.
+		t6 := t5.Add(1 * time.Minute)
+		gce.appendSerial("[ 60.000] Kernel panic - not syncing: pre-preempt\n")
+		if done := shard.monitorStep(state, t6); done {
+			t.Fatal("unexpected abort on pre-preempt panic")
+		}
+		if !state.postIncidentResumeActive {
+			t.Fatal("expected panic to arm postIncidentResumeActive")
+		}
+		gce.setInstanceStatus("TERMINATED")
+		if done := shard.monitorStep(state, t6.Add(30*time.Second)); done {
+			t.Fatal("unexpected exit on TERMINATED")
+		}
+		if state.postIncidentResumeActive {
+			t.Fatal("expected Spot TERMINATED to disarm postIncidentResumeActive")
+		}
+	})
 }
 
 func TestMonitorSpotTerminatedAndSerialGapDrain(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +75,14 @@ type monitorState struct {
 	testIncidentCounts         map[string]int
 	countedCurrentTestIncident bool
 	bootCount                  int
+
+	seenTestsConfig          string
+	seenTestsInConfig        map[string]bool
+	postIncidentResumeActive bool
+	postIncidentConfig       string
+	postIncidentProgress     int
+	postIncidentHasProgress  bool
+	resumeLoopReplayed       map[string]bool
 }
 
 // ShardWorker manages a single test VM.
@@ -152,6 +161,7 @@ const (
 	maxConsecutivePanicsWithoutTest = 3
 	maxConsecutiveResetsWithoutTest = 3
 	maxSameTestStuckIncidents       = 5
+	maxResumeLoopReplayedTests      = 3
 	maxShardEventRecords            = 20
 )
 
@@ -466,6 +476,7 @@ func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
 			state.immediateResetTest = ""
 			state.immediateResetProgress = ""
 			state.countedCurrentTestIncident = false
+			disarmPostIncidentResume(state)
 			shard.recordEvent(now, "VM terminated; waiting to restart")
 			log.Debug("VM Terminated")
 			return false
@@ -524,13 +535,17 @@ func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
 	}
 
 	events := shard.pollSerialConsole(state, log)
-	serialDirty, abortStatus, abortReason, abortResult := shard.applySerialEvents(state, events, now, log)
+	serialDirty, abortStatus, abortReason, abortDetail, abortResult := shard.applySerialEvents(state, events, now, log)
 	if serialDirty {
 		timeoutDirty = true
 	}
 	if abortResult != server.DefaultResult {
-		log.Error(abortStatus)
-		shard.recordEvent(now, abortStatus)
+		eventMsg := abortDetail
+		if eventMsg == "" {
+			eventMsg = abortStatus
+		}
+		log.Error(eventMsg)
+		shard.recordEvent(now, eventMsg)
 		shard.shutdownVM(instanceInfo.Metadata, abortReason)
 		shard.setStatusAndResult(abortStatus, abortResult)
 		return true
@@ -673,6 +688,92 @@ func recordTestIncident(state *monitorState, cfg, testName, progress string) int
 	return state.testIncidentCounts[key]
 }
 
+func parseProgressPercent(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasSuffix(raw, "%") {
+		return 0, false
+	}
+	v, err := strconv.Atoi(strings.TrimSuffix(raw, "%"))
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func disarmPostIncidentResume(state *monitorState) {
+	state.postIncidentResumeActive = false
+	state.postIncidentConfig = ""
+	state.postIncidentProgress = 0
+	state.postIncidentHasProgress = false
+	state.resumeLoopReplayed = nil
+}
+
+func resetSeenTestsForConfig(state *monitorState, cfg string) {
+	state.seenTestsConfig = cfg
+	state.seenTestsInConfig = nil
+	disarmPostIncidentResume(state)
+}
+
+func armPostIncidentResume(state *monitorState, cfg, progress string) {
+	if cfg == "" || cfg != state.seenTestsConfig || len(state.seenTestsInConfig) == 0 {
+		return
+	}
+	pct, hasPct := parseProgressPercent(progress)
+	state.postIncidentResumeActive = true
+	state.postIncidentConfig = cfg
+	state.postIncidentProgress = pct
+	state.postIncidentHasProgress = hasPct
+	state.resumeLoopReplayed = nil
+}
+
+func isRepeatBoundaryStatus(display string) bool {
+	return strings.HasSuffix(display, " post-test cleanup") ||
+		display == "post-test cleanup" ||
+		strings.HasSuffix(display, " tests complete") ||
+		display == "tests complete" ||
+		strings.HasSuffix(display, " already run") ||
+		display == "already run"
+}
+
+func recordSeenTestAndCheckResumeLoop(state *monitorState, cfg, testName, progress string) (bool, string) {
+	if cfg == "" || testName == "" {
+		return false, ""
+	}
+	if state.seenTestsConfig != cfg {
+		resetSeenTestsForConfig(state, cfg)
+	}
+	if state.seenTestsInConfig == nil {
+		state.seenTestsInConfig = make(map[string]bool)
+	}
+
+	alreadySeen := state.seenTestsInConfig[testName]
+	state.seenTestsInConfig[testName] = true
+
+	if !state.postIncidentResumeActive || state.postIncidentConfig != cfg {
+		return false, ""
+	}
+
+	curPct, curHasPct := parseProgressPercent(progress)
+	if !alreadySeen || (state.postIncidentHasProgress && curHasPct && curPct > state.postIncidentProgress) {
+		disarmPostIncidentResume(state)
+		return false, ""
+	}
+
+	if state.resumeLoopReplayed == nil {
+		state.resumeLoopReplayed = make(map[string]bool)
+	}
+	state.resumeLoopReplayed[testName] = true
+	if len(state.resumeLoopReplayed) >= maxResumeLoopReplayedTests {
+		progSuffix := ""
+		if progress != "" {
+			progSuffix = " at " + progress
+		}
+		return true, fmt.Sprintf("resume loop: VM re-ran %d already-completed tests in %s%s after reset/panic (latest: %s)",
+			len(state.resumeLoopReplayed), cfg, progSuffix, testName)
+	}
+	return false, ""
+}
+
 func formatAnomalySummary(kind AnomalyKind, cfg, testName string) string {
 	switch {
 	case cfg != "" && testName != "":
@@ -723,6 +824,7 @@ func (shard *ShardWorker) triggerReset(state *monitorState, metadata *compute.Me
 	state.immediateResetConfig = ""
 	state.immediateResetTest = ""
 	state.immediateResetProgress = ""
+	armPostIncidentResume(state, incCfg, incProg)
 
 	shard.mu.Lock()
 	shard.vmReset = true
@@ -811,7 +913,7 @@ func parseKmsgHHMM(display string, fallback time.Time) string {
 	return fallback.UTC().Format("15:04")
 }
 
-func (shard *ShardWorker) applySerialEvents(state *monitorState, events []SerialEvent, now time.Time, log *logrus.Entry) (timeoutDirty bool, abortStatus string, abortReason string, abortResult server.ResultType) {
+func (shard *ShardWorker) applySerialEvents(state *monitorState, events []SerialEvent, now time.Time, log *logrus.Entry) (timeoutDirty bool, abortStatus string, abortReason string, abortDetail string, abortResult server.ResultType) {
 	stallGate := shard.effectiveStallGate()
 
 	for _, ev := range events {
@@ -839,6 +941,11 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 			shard.mu.Unlock()
 
 			timeoutDirty = true
+			if isRepeatBoundaryStatus(ev.Display) {
+				resetSeenTestsForConfig(state, ev.Config)
+			} else if ev.Config != "" && state.seenTestsConfig != "" && ev.Config != state.seenTestsConfig {
+				resetSeenTestsForConfig(state, ev.Config)
+			}
 			if state.activeAnomaly != nil {
 				log.WithFields(logrus.Fields{
 					"anomaly": state.activeAnomaly.kind,
@@ -875,6 +982,13 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 					"test":    ev.TestName,
 				}).Info("New test started on serial console; disarming pending anomaly")
 				state.activeAnomaly = nil
+			}
+			if tripped, detail := recordSeenTestAndCheckResumeLoop(state, ev.Config, ev.TestName, ev.Progress); tripped {
+				return timeoutDirty,
+					"resume loop on " + ev.Config,
+					"LTM detected VM resume loop re-running completed tests",
+					detail,
+					server.Hang
 			}
 
 		case SerialEventWarn:
@@ -991,6 +1105,7 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 						return timeoutDirty,
 							"kernel panic boot loop",
 							"LTM detected kernel panic boot loop",
+							"",
 							server.Crash
 					}
 					if stuckCount >= maxSameTestStuckIncidents {
@@ -998,8 +1113,10 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 						return timeoutDirty,
 							"stuck panic loop on " + target,
 							"LTM detected repeated panic on same test",
+							"",
 							server.Hang
 					}
+					armPostIncidentResume(state, curCfg, curProg)
 				}
 				continue
 			}
@@ -1047,7 +1164,7 @@ func (shard *ShardWorker) applySerialEvents(state *monitorState, events []Serial
 		}
 	}
 
-	return timeoutDirty, "", "", server.DefaultResult
+	return timeoutDirty, "", "", "", server.DefaultResult
 }
 
 func parseMetadataKernelVersion(raw string) (string, bool) {
