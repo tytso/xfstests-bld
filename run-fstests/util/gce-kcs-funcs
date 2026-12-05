@@ -14,6 +14,7 @@ function kcs_post_json() {
     fi
 
     KCS_POST_RESP=""
+    KCS_SESSION_EXPIRED=0
 
     if test -n "${GCE_KCS_INT_IP:-}"; then
 	target_ip="$GCE_KCS_INT_IP"
@@ -38,6 +39,7 @@ function kcs_post_json() {
     if printf '%s\n' "$resp" | jq -e 'type == "object" and has("status") and (.status == false)' >/dev/null 2>&1 ; then
 	if printf '%s\n' "$resp" | jq -e '.msg == "Login failed" or .msg == "Failed to retrieve user session"' >/dev/null 2>&1 ; then
 	    rm -f "$DIR/.kcs_cookie_$GCE_PROJECT"
+	    KCS_SESSION_EXPIRED=1
 	fi
 	return 2
     fi
@@ -124,11 +126,35 @@ function kcs_report_failure() {
     fi
 }
 
+function kcs_login() {
+    local cookie_file="$DIR/.kcs_cookie_$GCE_PROJECT"
+    local login_payload rc=0
+    local _gce_curl_deadline="${_gce_curl_deadline:-}"
+
+    if test -z "$_gce_curl_deadline"; then
+	local retry_timeout="${GCE_CURL_RETRY_TIMEOUT:-300}"
+	if [[ ! "$retry_timeout" =~ ^[0-9]+$ ]]; then
+	    echo "Invalid GCE_CURL_RETRY_TIMEOUT '$retry_timeout': expected non-negative integer" >&2
+	    return 1
+	fi
+	_gce_curl_deadline=$(( SECONDS + 10#$retry_timeout ))
+    fi
+    login_payload=$(jq -cn --arg password "${GCE_KCS_PWD:-}" '{password: $password}')
+    kcs_post_json --retry-mode safe -c "$cookie_file" -d "$login_payload" \
+	"https://$KCS_HOSTNAME/login" || rc=$?
+    if test "$rc" -ne 0; then
+	rm -f "$cookie_file"
+	kcs_report_failure login "$rc"
+	return 1
+    fi
+    return 0
+}
+
 function send_to_kcs() {
     local cmd_to_send="$1"
     local cookie_file="$DIR/.kcs_cookie_$GCE_PROJECT"
     local retry_timeout="${GCE_CURL_RETRY_TIMEOUT:-300}"
-    local login_payload payload rc
+    local payload rc did_login=0
     shift
 
     if [[ ! "$retry_timeout" =~ ^[0-9]+$ ]]; then
@@ -138,15 +164,10 @@ function send_to_kcs() {
     local _gce_curl_deadline=$(( SECONDS + 10#$retry_timeout ))
 
     if test ! -f "$cookie_file" || ! grep -Fq "$KCS_HOSTNAME" "$cookie_file" 2>/dev/null; then
-	login_payload=$(jq -cn --arg password "${GCE_KCS_PWD:-}" '{password: $password}')
-	rc=0
-	kcs_post_json --retry-mode safe -c "$cookie_file" -d "$login_payload" \
-	    "https://$KCS_HOSTNAME/login" || rc=$?
-	if test "$rc" -ne 0; then
-	    rm -f "$cookie_file"
-	    kcs_report_failure login "$rc"
+	if ! kcs_login; then
 	    return 1
 	fi
+	did_login=1
     fi
 
     payload=$(jq -cn \
@@ -180,6 +201,15 @@ function send_to_kcs() {
     rc=0
     kcs_post_json --retry-mode once -b "$cookie_file" -d "$payload" \
 	"https://$KCS_HOSTNAME/gce-xfstests" || rc=$?
+    if test "$rc" -eq 2 -a "${KCS_SESSION_EXPIRED:-0}" -eq 1 -a "$did_login" -eq 0; then
+	if ! kcs_login; then
+	    return 1
+	fi
+	did_login=1
+	rc=0
+	kcs_post_json --retry-mode once -b "$cookie_file" -d "$payload" \
+	    "https://$KCS_HOSTNAME/gce-xfstests" || rc=$?
+    fi
     if test "$rc" -ne 0; then
 	kcs_report_failure request "$rc" "${SUBMIT_FORMAT:-}"
 	return 1

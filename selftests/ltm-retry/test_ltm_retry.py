@@ -695,8 +695,10 @@ class MockJsonHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path in ("/status", "/gce-xfstests"):
-            if not self._has_valid_cookie():
-                self._reply_json(403, {"status": False, "testID": "", "msg": "Login failed"})
+            if cfg.get("always_reject_session") or not self._has_valid_cookie():
+                err_msg = cfg.get("session_error_msg", "Login failed")
+                status_code = 500 if err_msg == "Failed to retrieve user session" else 403
+                self._reply_json(status_code, {"status": False, "testID": "", "msg": err_msg})
                 return
             if self.path == "/gce-xfstests":
                 if cfg.get("close_after_request"):
@@ -1521,6 +1523,147 @@ class TestKcsDirectRetry(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"out={res.stdout!r} err={res.stderr!r}")
             self.assertEqual(res.stdout, "Building kernel for user (test ID 20261204130001)\n")
             self.assertEqual([r["path"] for r in srv_holder[0].requests], ["/gce-xfstests"])
+
+
+class TestSessionRelogin(unittest.TestCase):
+    def test_ltm_submit_relogin_on_both_session_errors_default_and_raw(self):
+        for err_msg in ("Login failed", "Failed to retrieve user session"):
+            for raw in (False, True):
+                with self.subTest(err_msg=err_msg, raw=raw), tempfile.TemporaryDirectory() as tmp:
+                    port = reserve_loopback_port()
+                    h = DirectLtmHarness(Path(tmp), port)
+                    h.write_valid_cookie(token="STALE_TOKEN")
+                    srv = MockJsonServer(
+                        port, h.cert, h.key, token="FRESH_TOKEN", config={"session_error_msg": err_msg}
+                    )
+                    srv.start()
+                    try:
+                        cmd = ["ltm", "--raw", *LTM_CLI_ARGS] if raw else ["ltm", *LTM_CLI_ARGS]
+                        res = h.run_cli(cmd, extra_env={"GCE_CURL_RETRY_TIMEOUT": "10"})
+                    finally:
+                        srv.stop()
+
+                    self.assertEqual(res.returncode, 0, f"out={res.stdout!r} err={res.stderr!r}")
+                    self.assertEqual(res.stderr, "")
+                    if raw:
+                        reply = json.loads(res.stdout)
+                        self.assertEqual(reply["msg"], "Launching tests")
+                    else:
+                        self.assertEqual(res.stdout, "Launching tests (test ID 20261204120000)\n")
+                    self.assertEqual(
+                        [r["path"] for r in srv.requests],
+                        ["/gce-xfstests", "/login", "/gce-xfstests"],
+                    )
+                    self.assertIn("FRESH_TOKEN", h.ltm_cookie.read_text(encoding="utf-8"))
+
+    def test_ltm_info_and_kcs_relogin_default_and_raw(self):
+        for raw in (False, True):
+            with self.subTest(kind="ltm-info", raw=raw), tempfile.TemporaryDirectory() as tmp:
+                port = reserve_loopback_port()
+                h = DirectLtmHarness(Path(tmp), port)
+                h.write_valid_cookie(token="STALE_TOKEN")
+                srv = MockJsonServer(port, h.cert, h.key, token="FRESH_TOKEN")
+                srv.start()
+                try:
+                    cmd = ["ltm-info", "--raw"] if raw else ["ltm-info"]
+                    res = h.run_cli(cmd, extra_env={"GCE_CURL_RETRY_TIMEOUT": "10"})
+                finally:
+                    srv.stop()
+                self.assertEqual(res.returncode, 0, f"out={res.stdout!r} err={res.stderr!r}")
+                self.assertEqual(res.stderr, "")
+                if raw:
+                    self.assertEqual(json.loads(res.stdout), {"sharders": [], "watchers": [], "bisectors": []})
+                else:
+                    self.assertEqual(res.stdout, "No active tests.\n")
+                self.assertEqual([r["path"] for r in srv.requests], ["/status", "/login", "/status"])
+                self.assertIn("FRESH_TOKEN", h.ltm_cookie.read_text(encoding="utf-8"))
+
+            with self.subTest(kind="kcs", raw=raw), tempfile.TemporaryDirectory() as tmp:
+                port = reserve_loopback_port()
+                h = DirectLtmHarness(Path(tmp), port)
+                h.write_valid_kcs_cookie(token="STALE_TOKEN")
+                srv = MockJsonServer(
+                    port,
+                    h.cert,
+                    h.key,
+                    token="FRESH_TOKEN",
+                    config={"ok_msg": "Building kernel for user", "test_id": "20261204140000"},
+                )
+                srv.start()
+                try:
+                    cmd = ["kcs", "--raw", "--commit", "v6.12"] if raw else ["kcs", "--commit", "v6.12"]
+                    res = h.run_cli(cmd, extra_env={"GCE_CURL_RETRY_TIMEOUT": "10"})
+                finally:
+                    srv.stop()
+                self.assertEqual(res.returncode, 0, f"out={res.stdout!r} err={res.stderr!r}")
+                self.assertEqual(res.stderr, "")
+                if raw:
+                    self.assertEqual(json.loads(res.stdout)["testID"], "20261204140000")
+                else:
+                    self.assertEqual(res.stdout, "Building kernel for user (test ID 20261204140000)\n")
+                self.assertEqual(
+                    [r["path"] for r in srv.requests],
+                    ["/gce-xfstests", "/login", "/gce-xfstests"],
+                )
+                self.assertIn("FRESH_TOKEN", h.kcs_cookie.read_text(encoding="utf-8"))
+
+    def test_relogin_wrong_password_stops_without_resending(self):
+        for kind, args in (("ltm", ["ltm", *LTM_CLI_ARGS]), ("kcs", ["kcs", "--commit", "v6.12"])):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                port = reserve_loopback_port()
+                h = DirectLtmHarness(Path(tmp), port)
+                if kind == "ltm":
+                    h.write_valid_cookie(token="STALE_TOKEN")
+                else:
+                    h.write_valid_kcs_cookie(token="STALE_TOKEN")
+                srv = MockJsonServer(port, h.cert, h.key, password="different-password")
+                srv.start()
+                try:
+                    res = h.run_cli(args, extra_env={"GCE_CURL_RETRY_TIMEOUT": "10"})
+                finally:
+                    srv.stop()
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.stdout, "")
+                prefix = "LTM" if kind == "ltm" else "KCS"
+                self.assertEqual(res.stderr, f"{prefix} login failed: Wrong password\n")
+                self.assertEqual([r["path"] for r in srv.requests], ["/gce-xfstests", "/login"])
+                cookie = h.ltm_cookie if kind == "ltm" else h.kcs_cookie
+                self.assertFalse(cookie.exists())
+
+    def test_persistent_session_rejection_stops_after_one_relogin(self):
+        cases = [
+            ("ltm_default", ["ltm", *LTM_CLI_ARGS], True, False, "LTM", "/gce-xfstests"),
+            ("ltm_raw", ["ltm", "--raw", *LTM_CLI_ARGS], True, True, "LTM", "/gce-xfstests"),
+            ("ltm_info_raw", ["ltm-info", "--raw"], True, True, "LTM", "/status"),
+            ("kcs_raw", ["kcs", "--raw", "--commit", "v6.12"], True, True, "KCS", "/gce-xfstests"),
+            # Fresh login (no pre-existing cookie) must NOT re-login a second time.
+            ("ltm_fresh_login", ["ltm", *LTM_CLI_ARGS], False, False, "LTM", "/gce-xfstests"),
+        ]
+        for name, args, seed_cookie, expect_raw, prefix, endpoint in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                port = reserve_loopback_port()
+                h = DirectLtmHarness(Path(tmp), port)
+                if seed_cookie:
+                    if prefix == "LTM":
+                        h.write_valid_cookie(token="STALE_TOKEN")
+                    else:
+                        h.write_valid_kcs_cookie(token="STALE_TOKEN")
+                srv = MockJsonServer(port, h.cert, h.key, config={"always_reject_session": True})
+                srv.start()
+                try:
+                    res = h.run_cli(args, extra_env={"GCE_CURL_RETRY_TIMEOUT": "10"})
+                finally:
+                    srv.stop()
+                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.stderr, f"{prefix} rejected the request: Login failed\n")
+                if expect_raw:
+                    self.assertEqual(json.loads(res.stdout)["msg"], "Login failed")
+                else:
+                    self.assertEqual(res.stdout, "")
+                expected_paths = [endpoint, "/login", endpoint] if seed_cookie else ["/login", endpoint]
+                self.assertEqual([r["path"] for r in srv.requests], expected_paths)
+                cookie = h.ltm_cookie if prefix == "LTM" else h.kcs_cookie
+                self.assertFalse(cookie.exists())
 
 
 if __name__ == "__main__":
