@@ -152,6 +152,19 @@ server rejections and stale-cookie cleanup, transport/non-JSON failures,
 `SUBMIT_FORMAT` environment isolation, and control-character
 sanitization.
 
+## ltm-retry
+
+`ltm-retry/test_ltm_retry.py` runs offline tests for client-side LTM/KCS
+request retries, session re-login, and `launch-ltm --wait` /
+`launch-kcs --wait` (`run_gce_curl_retry` in `run-fstests/util/get-config`,
+`gce-ltm-funcs`, `gce-kcs-funcs`, `gce-launch-ltm`, and `gce-launch-kcs`).
+It covers `safe` vs `once` curl exit-code classification, backoff and
+shared deadlines, `GCE_CURL_RETRY_TIMEOUT` / `GCE_CURL_CONNECT_TIMEOUT`
+validation, GCE instance-state early-stop checks, `SIGINT` tempfile
+cleanup, direct/GCS-relay/SSH-tunnel retry flows against loopback HTTPS
+and relay/SSH fakes, one-shot re-login on stale sessions, and `launch-*
+--wait` fresh/existing/failure paths.
+
 ## ltm-serial
 
 `ltm-serial/test_gce_logger.py` runs offline tests for `gce-logger`

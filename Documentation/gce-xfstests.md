@@ -308,6 +308,18 @@ Other optional parameters include:
     the LTM and KCS
     servers](#using-an-ssh-tunnel-to-reach-the-ltm-and-kcs-servers)
     below).
+* GCE_CURL_RETRY_TIMEOUT
+  * How long (in seconds) `gce-xfstests ltm`, `gce-xfstests ltm-info`,
+    and `gce-xfstests kcs` keep retrying when the LTM or KCS server is
+    not answering yet (for example, right after `launch-ltm` or
+    `launch-kcs`).  The default is `300`.  Set to `0` to disable
+    retries and fail immediately on the first transport error.
+    (Explicitly passing `--wait` to `launch-ltm` or `launch-kcs`
+    overrides `0` to `300`.)  Client-local; not uploaded to GCS.
+* GCE_CURL_CONNECT_TIMEOUT
+  * Per-attempt connection timeout in seconds passed to `curl` as
+    `--connect-timeout` when talking to the LTM or KCS server.  The
+    default is `10`.  Client-local; not uploaded to GCS.
 * GIT_REPO
   * Optional git repo url. If specified, all kernel building requests
     will use this repo be default. It can be overridden by command
@@ -540,13 +552,15 @@ Options:
 
 Gce-xfstests provides a service called Lightweight Test Manager (LTM) to launch and manage multiple tests automatically. It can parallelize tests, monitor test progress, aggregate test results and do more. To launch the LTM server, use the following command:
 
-        gce-xfstests launch-ltm
+        gce-xfstests launch-ltm [--wait]
 
-It launches a VM named "xfstests-ltm" in your GCE project. Then you can run tests through LTM server by adding `ltm` to the regular command:
+It launches a VM named "xfstests-ltm" in your GCE project.  Passing `--wait` blocks after VM creation until the LTM server answers a login request (and when the LTM instance already exists, prints the existing message, waits for login, and exits 0 once the server answers).  Without `--wait`, `launch-ltm` returns as soon as the VM is created.  Then you can run tests through LTM server by adding `ltm` to the regular command:
 
         gce-xfstests ltm [--raw] [-c <cfg>] [-g <group>]|[<tests>] ...
 
 By default, `gce-xfstests ltm` suppresses the `/login` JSON reply and prints a single human-readable line containing the server's response message and assigned test ID (for example, `Launching tests (test ID 20261201011510)`). Rejections and transport errors are written to stderr and exit non-zero. Pass `--raw` directly after `ltm` to print the raw JSON document returned by the server on stdout (useful for scripts that parse the reply; `--raw` is only accepted as the first argument after `ltm`). Scripts that previously parsed `gce-xfstests ltm` stdout as JSON must add `--raw`.
+
+If the LTM server is still booting when `gce-xfstests ltm` or `gce-xfstests ltm-info` runs, the client automatically retries with exponential backoff for up to `GCE_CURL_RETRY_TIMEOUT` seconds (default `300`; set to `0` to disable retries), printing progress to stderr so stdout remains parseable.  If the VM does not exist or is stopped/terminated, the command fails immediately instead of waiting.  Submissions (`/gce-xfstests`) are only resent when the failed attempt could not have reached the server, avoiding duplicate test runs.  If the server rejects a stale session cookie, the client automatically logs in once and resends the request.
 
 The LTM server attempts to split your config into smaller tests, one `cfg` for each. For example, it splits the config `full` into `-c ext4/data_journal full, -c ext4/encrypt full, -c ext4/ext3 full...` For more details about how LTM splits the config, check [parser.go](../test-appliance/files/usr/local/lib/gce-server/util/parser/parser.go).
 
@@ -662,13 +676,13 @@ kernel config using `--config <filepath>`.
 
 Under rare conditions you might want to build the kernel image only. First make sure the KCS server is running with the command:
 
-        gce-xfstests launch-kcs
+        gce-xfstests launch-kcs [--wait]
 
 Then use the following command to build the kernel:
 
         gce-xfstests kcs [--raw] --repo <url> --commit <rev>
 
-Like `gce-xfstests ltm`, `gce-xfstests kcs` prints a one-line summary with the server's message and test ID by default (and writes errors to stderr), or the raw JSON response on stdout when `--raw` is passed directly after `kcs`.
+Like `gce-xfstests ltm`, `gce-xfstests kcs` automatically retries while KCS is coming online (for up to `GCE_CURL_RETRY_TIMEOUT` seconds), re-logs in once if a cached session cookie is rejected, and prints a one-line summary with the server's message and test ID by default (writing errors and retry progress to stderr), or the raw JSON response on stdout when `--raw` is passed directly after `kcs`.
 
 After the compilation finishes, you will find the built kernel under GCS path `BUCKET_ROOT/kernels/`.
 

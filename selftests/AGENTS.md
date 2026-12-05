@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `bash-completion/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `appliance-scripts/`, `bash-completion/`, `compare-runs/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-retry/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -93,4 +93,9 @@ Offline self-test suite for `run-fstests/bash-completion`.
 Offline self-test suites for LTM/KCS client formatting (`run-fstests/util/gce-ltm-info`, `gce-ltm-funcs`, and `gce-kcs-funcs`).
 - **Prerequisites**: Python 3 (stdlib only), `bash`, and `jq`. No GCP credentials, VMs, or network access required.
 - **Behavior**: `test_ltm_info.py` exercises the 80-column `ltm-info` formatter (compact summary, `-l`/`--long` per-shard monitor timeouts and `last anomaly:` lines, watcher/bisection history, version-skew fallbacks, CLI option validation, and `get-results` bare LTM ID fallback). `test_ltm_submit.py` exercises `gce-xfstests ltm`, `gce-xfstests kcs`, `gce-xfstests ltm-info`, and `send_to_kcs` output formatting (one-line summaries, suppressed `/login` output, leading `--raw` mode, rejection/error stderr handling, stale-cookie removal, and control-character sanitization).
+
+### 14. ltm-retry/test_ltm_retry.py
+Offline self-test suite for client-side LTM/KCS request retries, session re-login, and `launch-ltm --wait` / `launch-kcs --wait` (`run_gce_curl_retry`, `gce-ltm-funcs`, `gce-kcs-funcs`, `gce-launch-ltm`, `gce-launch-kcs`).
+- **Prerequisites**: Python 3 (stdlib only), `bash`, `curl`, `jq`, and `openssl`. No GCP credentials, VMs, or external network access required.
+- **Behavior**: Exercises `run_gce_curl_retry` (`safe` vs `once` exit-code rules, backoff progression, shared deadlines, timeout validation, instance-state early-stop checks, and `SIGINT` tempfile cleanup), end-to-end LTM and KCS retries across direct `curl`, GCS relay (`gce-gcs-curl` + `gce-gcs-relay`), and SSH tunnel (`gce-ssh-curl` + `fake_ssh.py`), one-shot session re-login on stale cookies, and `launch-ltm --wait` / `launch-kcs --wait` fresh, existing, terminated, wrong-arch, and timeout paths.
 
