@@ -109,6 +109,7 @@ elif ! $GCE_XFSTESTS describe-vm xfstests-ltm >& /dev/null; then
 fi
 
 echo "Launching tests: "
+# generic/001: fast pass (< max_test_namelen=12, ensures ./check -n padding is stripped)
 # selftest/001: pass
 # selftest/002: fail
 # selftest/003: fail
@@ -118,7 +119,7 @@ echo "Launching tests: "
 declare -a test_sets=("selftest/005"
 		      "selftest/006"
 		      "selftest/005 selftest/006"
-		      "selftest/001 selftest/002 selftest/003 selftest/004 selftest/005 selftest/006")
+		      "generic/001 selftest/001 selftest/002 selftest/003 selftest/004 selftest/005 selftest/006")
 declare -a runs_flags=("-C 2" "--fail-loop-count 2")
 
 configs="ext4/4k,ext4/1k"
