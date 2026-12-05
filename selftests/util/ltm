@@ -3,48 +3,19 @@
 # Helper functions for ltm testing
 #
 
-function wait_ltm_online ()
-{
-    log_debug "wait_ltm_online"
-
-    local cnt=0
-    while /bin/true; do
-	if get_ltm_info &> /dev/null; then
-	    break
-	fi
-	let cnt=$cnt+1
-	if [ $cnt -gt 5 ]; then     # 5 min timeout
-	    echo "Timed out waiting for LTM to come online"
-	    return 1
-	fi
-    done
-
-    return 0
-}
-
 function get_ltm_info ()
 {
     log_debug "get_ltm_info"
 
-    local cnt=0
-    while /bin/true
-    do
-	# must pre-declare as local
-	# using local with command makes return value always 1, ah bash
-	local ltm_info
-	ltm_info=$($GCE_XFSTESTS ltm-info --raw)
-	if test $? -eq 0 -a -n "$ltm_info"; then
-	    log_debug "ltm-info success!"
-	    break
-	fi
-	let cnt=$cnt+1
-	if [ $cnt -ge 12 ]; then     # 1m timeout
-	     echo "Timed out attempting to get ltm-info"
-	     return 1
-	fi
-	log_debug "ltm-info failed, trying again..."
-	sleep 5s
-    done
+    # must pre-declare as local
+    # using local with command makes return value always 1, ah bash
+    local ltm_info
+    ltm_info=$($GCE_XFSTESTS ltm-info --raw)
+    if test $? -ne 0 -o -z "$ltm_info"; then
+	log_debug "Failed to get ltm-info"
+	return 1
+    fi
+    log_debug "ltm-info success!"
 
     echo "$ltm_info"
 }
@@ -117,14 +88,9 @@ function relaunch_ltm ()
     fi
 
     echo -n "Launching LTM server... "
-
-    $GCE_XFSTESTS launch-ltm --skip-rc &>> $DEBUG_OUTPUT
-
-    echo "Done!"
-
-    echo -n "Waiting for LTM to come online... "
-    if ! wait_ltm_online; then
-	echo "Could not connect to LTM"
+    if ! $GCE_XFSTESTS launch-ltm --skip-rc --wait &>> $DEBUG_OUTPUT; then
+	echo "Failed!"
+	echo "Could not launch or connect to LTM"
 	exit 1
     fi
     echo "Done!"
