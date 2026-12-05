@@ -18,6 +18,7 @@ fi
 . "$DIR/util/get-config"
 . "$DIR/util/arch-funcs"
 
+DO_WAIT=
 while (( $# >= 1 )); do
     case $1 in
 	--image-project) shift
@@ -51,6 +52,9 @@ while (( $# >= 1 )); do
 	--skip-rc)
 	    SKIP_RC=TRUE
 	    ;;
+	--wait)
+	    DO_WAIT=yes
+	    ;;
 	*)
 	    echo "Invalid option \"$1\""
 	    exit 1
@@ -58,6 +62,23 @@ while (( $# >= 1 )); do
     esac
     shift
 done
+
+function wait_for_ltm() {
+    local retry_timeout="${GCE_CURL_RETRY_TIMEOUT:-300}"
+    if [[ ! "$retry_timeout" =~ ^[0-9]+$ ]]; then
+	echo "Invalid GCE_CURL_RETRY_TIMEOUT '$retry_timeout': expected non-negative integer" >&2
+	exit 1
+    fi
+    if (( 10#$retry_timeout == 0 )); then
+	GCE_CURL_RETRY_TIMEOUT=300
+    fi
+    echo "Waiting for LTM server to come online..."
+    . "$DIR/util/gce-ltm-funcs"
+    if ! ltm_login; then
+	exit 1
+    fi
+    echo "LTM server is online."
+}
 
 set_canonicalized_arch "$ARCH"
 
@@ -81,9 +102,13 @@ NO_ACTION=
 if run_gcloud compute instances describe --zone $GCE_ZONE \
     $INSTANCE >& /dev/null
 then
-    if [ -f $DIR/.ltm_instance_$GCE_PROJECT ]
+    if [ -f "$DIR/.ltm_instance_$GCE_PROJECT" ]
     then
 	echo "The LTM instance already exists!"
+	if test -n "$DO_WAIT" ; then
+	    wait_for_ltm
+	    exit 0
+	fi
 	echo "Launch new tests on the ltm with gce-xfstests ltm <more>"
 	exit 1
     else
@@ -238,3 +263,6 @@ echo -n "GCE_LTM_PWD=" >> "$TMP_LTM_INSTANCE"
 gcs_cat gs://$GS_BUCKET/ltm-pass >> "$TMP_LTM_INSTANCE"
 mv -f "$TMP_LTM_INSTANCE" "$DIR/.ltm_instance_$GCE_PROJECT"
 echo "Done!"
+if test -n "$DO_WAIT" ; then
+    wait_for_ltm
+fi

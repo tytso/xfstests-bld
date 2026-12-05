@@ -1666,5 +1666,275 @@ class TestSessionRelogin(unittest.TestCase):
                 self.assertFalse(cookie.exists())
 
 
+class LaunchWaitHarness:
+    """Offline harness for gce-xfstests launch-ltm / launch-kcs --wait."""
+
+    def __init__(self, tmp: Path, port: int):
+        self.tmp = tmp
+        self.port = port
+        self.fake_root = tmp / "repo"
+        self.fake_run = self.fake_root / "run-fstests"
+        self.fake_run.mkdir(parents=True)
+        (self.fake_root / "test-appliance").symlink_to(REPO_ROOT / "test-appliance")
+        for entry in RUN_FSTESTS.iterdir():
+            if (
+                entry.name.startswith(".")
+                or entry.name in ("disks", "logs")
+                or entry.name.endswith("~")
+            ):
+                continue
+            (self.fake_run / entry.name).symlink_to(entry)
+
+        self.pki = tmp / "pki"
+        self.pki.mkdir(mode=0o700)
+        self.cert = self.pki / "cert.pem"
+        self.key = self.pki / "key.pem"
+        generate_test_cert(self.cert, self.key, "*.testproj.gce-xfstests")
+        (self.fake_run / ".gce_xfstests_cert_testproj.pem").write_text(
+            self.cert.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+        self.state_path = tmp / "gcloud_state.json"
+        self.set_instances({})
+
+        self.bin_dir = tmp / "bin"
+        self.bin_dir.mkdir()
+        real_curl = shutil.which("curl")
+        assert real_curl is not None, "curl binary not found"
+        make_executable(
+            self.bin_dir / "curl",
+            f'#!/bin/sh\nexec {shlex.quote(real_curl)} --connect-to "::127.0.0.1:{port}" "$@"\n',
+        )
+        make_executable(
+            self.bin_dir / "gcloud",
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+state_path = Path({str(self.state_path)!r})
+state = json.loads(state_path.read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+
+# Strip global flags and extract --format.
+args = []
+fmt = ""
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a in ("--project", "--account", "--zone", "--machine-type", "--network",
+             "--boot-disk-size", "--maintenance-policy", "--scopes", "--metadata",
+             "--tags", "--image-project", "--image-family", "--image",
+             "--service-account"):
+        i += 2
+        continue
+    if a == "--format" and i + 1 < len(argv):
+        fmt = argv[i + 1]
+        i += 2
+        continue
+    if a.startswith("--format="):
+        fmt = a.split("=", 1)[1]
+        i += 1
+        continue
+    if a.startswith("--"):
+        i += 1
+        continue
+    args.append(a)
+    i += 1
+
+if args[:2] == ["storage", "ls"]:
+    url = args[2] if len(args) > 2 else ""
+    if url.endswith("/ltm-pass") or url.endswith("/gce_xfstests.config"):
+        print(url)
+        sys.exit(0)
+    sys.stderr.write("ERROR: matched no objects\\n")
+    sys.exit(1)
+
+if args[:2] == ["storage", "cat"]:
+    url = args[2] if len(args) > 2 else ""
+    if url.endswith("/ltm-pass"):
+        print("sekrit-pw")
+        sys.exit(0)
+    if url.endswith("/gce_xfstests.config"):
+        print('declare -- GCE_PROJECT="testproj"')
+        sys.exit(0)
+    sys.exit(1)
+
+if args[:2] == ["storage", "rm"]:
+    sys.exit(0)
+
+if args[:3] == ["compute", "instances", "create"]:
+    inst = args[3]
+    arch = "ARM64" if "arm64" in " ".join(argv) else "X86_64"
+    state["instances"][inst] = {{"status": "RUNNING", "arch": arch, "ip": "127.0.0.1"}}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:3] == ["compute", "instances", "describe"]:
+    inst = args[3]
+    info = state["instances"].get(inst)
+    if not info:
+        sys.stderr.write(
+            f"ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\\n"
+            f" - The resource 'projects/testproj/zones/us-central1-c/instances/{{inst}}' was not found\\n"
+        )
+        sys.exit(1)
+    if "natIP" in fmt or "networkIP" in fmt:
+        print(info.get("ip", "127.0.0.1"))
+    elif "status" in fmt:
+        print(info.get("status", "RUNNING"))
+    else:
+        print(f"name: {{inst}}\\nstatus: {{info.get('status', 'RUNNING')}}\\narchitecture: {{info.get('arch', 'X86_64')}}")
+    sys.exit(0)
+
+sys.exit(0)
+""",
+        )
+
+        self.fake_home = tmp / "home"
+        cfg_dir = self.fake_home / ".config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "gce-xfstests").write_text(
+            "GS_BUCKET=test-bucket\n"
+            "GCE_PROJECT=testproj\n"
+            "GCE_ZONE=us-central1-c\n",
+            encoding="utf-8",
+        )
+
+        self.env = clean_proxy_env()
+        self.env.update(
+            {
+                "HOME": str(self.fake_home),
+                "GCE_XFSTESTS_DIR": str(self.fake_run),
+                "SKIP_GS_CONFIG_UPDATE": "yes",
+                "GCE_NO_NETWORK_PROBES": "yes",
+                "PATH": f"{self.bin_dir}:{self.env.get('PATH', '')}",
+            }
+        )
+        self.env.pop("XFSTESTS_CONFIG", None)
+        self.env.pop("GCE_CURL", None)
+        self.env.pop("GCE_CURL_RETRY_TIMEOUT", None)
+        self.env.pop("GCE_CURL_CONNECT_TIMEOUT", None)
+
+    def set_instances(self, instances: dict) -> None:
+        self.state_path.write_text(json.dumps({"instances": instances}), encoding="utf-8")
+
+    def run_cli(self, args: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [str(self.fake_run / "gce-xfstests"), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+
+class TestLaunchWait(unittest.TestCase):
+    def test_launch_ltm_and_kcs_wait_fresh_and_existing(self):
+        for kind, inst in (("ltm", "xfstests-ltm"), ("kcs", "xfstests-kcs")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                port = reserve_loopback_port()
+                h = LaunchWaitHarness(Path(tmp), port)
+                inst_file = h.fake_run / f".{kind}_instance_testproj"
+                cookie_file = h.fake_run / f".{kind}_cookie_testproj"
+
+                # 1. Fresh launch WITHOUT --wait does not contact the server.
+                res0 = h.run_cli([f"launch-{kind}"])
+                self.assertEqual(res0.returncode, 0, f"out={res0.stdout!r} err={res0.stderr!r}")
+                self.assertTrue(inst_file.exists())
+                self.assertFalse(cookie_file.exists())
+
+                # 2. Existing instance WITHOUT --wait keeps original exit 1 behaviour.
+                res1 = h.run_cli([f"launch-{kind}"])
+                self.assertEqual(res1.returncode, 1)
+                self.assertIn("already exists!", res1.stdout)
+
+                # 3. Existing instance WITH --wait waits for login and exits 0.
+                srv_holder: list[MockJsonServer] = []
+
+                def delayed_start():
+                    time.sleep(1.2)
+                    srv = MockJsonServer(port, h.cert, h.key)
+                    srv.start()
+                    srv_holder.append(srv)
+
+                t = threading.Thread(target=delayed_start, daemon=True)
+                t.start()
+                try:
+                    # Also verify GCE_CURL_RETRY_TIMEOUT=0 is overridden by --wait.
+                    res2 = h.run_cli(
+                        [f"launch-{kind}", "--wait"],
+                        extra_env={"GCE_CURL_RETRY_TIMEOUT": "0"},
+                    )
+                finally:
+                    t.join(timeout=5)
+
+                try:
+                    self.assertEqual(res2.returncode, 0, f"out={res2.stdout!r} err={res2.stderr!r}")
+                    self.assertIn("already exists!", res2.stdout)
+                    self.assertIn("is online.", res2.stdout)
+                    self.assertTrue(cookie_file.exists())
+                    self.assertEqual([r["path"] for r in srv_holder[0].requests], ["/login"])
+
+                    # 4. Existing instance WITHOUT instance file + --wait recreates file and waits.
+                    inst_file.unlink()
+                    cookie_file.unlink()
+                    res3 = h.run_cli([f"launch-{kind}", "--wait"])
+                    self.assertEqual(res3.returncode, 0, f"out={res3.stdout!r} err={res3.stderr!r}")
+                    self.assertTrue(inst_file.exists())
+                    self.assertTrue(cookie_file.exists())
+
+                    # 5. Fresh launch WITH --wait creates instance, logs in, writes cookie.
+                    h.set_instances({})
+                    inst_file.unlink()
+                    cookie_file.unlink()
+                    res4 = h.run_cli([f"launch-{kind}", "--wait"])
+                    self.assertEqual(res4.returncode, 0, f"out={res4.stdout!r} err={res4.stderr!r}")
+                    self.assertTrue(inst_file.exists())
+                    self.assertTrue(cookie_file.exists())
+                    self.assertIn("is online.", res4.stdout)
+                finally:
+                    for srv in srv_holder:
+                        srv.stop()
+
+    def test_launch_wait_failure_modes(self):
+        # (a) Existing TERMINATED instance fails fast even with --wait.
+        with tempfile.TemporaryDirectory() as tmp:
+            port = reserve_loopback_port()
+            h = LaunchWaitHarness(Path(tmp), port)
+            h.set_instances({"xfstests-ltm": {"status": "TERMINATED", "arch": "X86_64", "ip": "127.0.0.1"}})
+            (h.fake_run / ".ltm_instance_testproj").write_text(
+                f"GCE_LTM_SERVER_CERT={h.cert}\n"
+                "GCE_LTM_NAME=xfstests-ltm\n"
+                "GCE_LTM_EXT_IP=127.0.0.1\n"
+                "GCE_LTM_PWD=sekrit-pw\n",
+                encoding="utf-8",
+            )
+            t0 = time.monotonic()
+            res = h.run_cli(["launch-ltm", "--wait"], extra_env={"GCE_CURL_RETRY_TIMEOUT": "30"})
+            self.assertEqual(res.returncode, 1)
+            self.assertLess(time.monotonic() - t0, 4.0)
+            self.assertNotIn("is not answering yet", res.stderr)
+
+        # (b) Existing KCS instance with wrong arch still exits 1 even with --wait.
+        with tempfile.TemporaryDirectory() as tmp:
+            port = reserve_loopback_port()
+            h = LaunchWaitHarness(Path(tmp), port)
+            h.set_instances({"xfstests-kcs": {"status": "RUNNING", "arch": "ARM64", "ip": "127.0.0.1"}})
+            res = h.run_cli(["launch-kcs", "--wait", "--arch", "amd64"])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("already running on ARM64", res.stdout)
+
+        # (c) Fresh launch-ltm --wait times out cleanly when server never answers.
+        with tempfile.TemporaryDirectory() as tmp:
+            port = reserve_loopback_port()
+            h = LaunchWaitHarness(Path(tmp), port)
+            res = h.run_cli(["launch-ltm", "--wait"], extra_env={"GCE_CURL_RETRY_TIMEOUT": "2"})
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("xfstests-ltm is not answering yet", res.stderr)
+            self.assertIn("Login failed.", res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

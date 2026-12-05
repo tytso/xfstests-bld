@@ -208,6 +208,8 @@ class TestSubCommands(unittest.TestCase):
         self.assertEqual(complete("gce-xfstests", "setup", "--"), ["--regenerate-ssl-cert"])
         self.assertEqual(complete("gce-xfstests", "launch-ltm", "--s"), ["--skip-rc"])
         self.assertEqual(complete("gce-xfstests", "launch-kcs", "--s"), [])
+        self.assertEqual(complete("gce-xfstests", "launch-ltm", "--w"), ["--wait"])
+        self.assertEqual(complete("gce-xfstests", "launch-kcs", "--w"), ["--wait"])
         self.assertEqual(complete("gce-xfstests", "ltm-info", "--r"), ["--raw"])
         self.assertIn("--add-package", complete("gce-xfstests", "create-image", "--"))
         self.assertIn("--dest_project", complete("gce-xfstests", "copy-image", "--"))
@@ -225,6 +227,8 @@ class TestSubCommands(unittest.TestCase):
             ["--project", "--image-project"],
         )
         self.assertEqual(complete("gce-xfstests", "--no-action", "launch-ltm", "--s"), ["--skip-rc"])
+        self.assertEqual(complete("gce-xfstests", "--no-action", "launch-ltm", "--w"), ["--wait"])
+        self.assertEqual(complete("gce-xfstests", "--no-action", "launch-kcs", "--w"), ["--wait"])
         offered = complete("gce-xfstests", "--no-action", "")
         self.assertIn("ls-instances", offered)
         self.assertIn("smoke", offered)
