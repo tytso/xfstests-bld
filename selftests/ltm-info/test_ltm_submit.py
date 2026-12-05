@@ -193,6 +193,7 @@ exit 1
                 "GCE_XFSTESTS_DIR": str(self.fake_run),
                 "SKIP_GS_CONFIG_UPDATE": "yes",
                 "GCE_NO_NETWORK_PROBES": "yes",
+                "GCE_CURL_RETRY_TIMEOUT": "0",
                 "PATH": f"{self.fake_bin}:{self.env.get('PATH', '')}",
             }
         )

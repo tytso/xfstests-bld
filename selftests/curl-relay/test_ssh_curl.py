@@ -272,7 +272,10 @@ GS_BUCKET=test-bucket
 GCE_ACCOUNT=
 eval "$(sed -n '/^    function run_gce_curl ()/,/^    }/p' \\
         %(get_config)s)"
+eval "$(sed -n '/^    function run_gce_curl_retry ()/,/^    }/p' \\
+        %(get_config)s)"
 function run_gcloud () { false; }
+function run_gcloud_always () { false; }
 """ % {"rundir": shlex.quote(self.rundir),
        "get_config": shlex.quote(
            os.path.join(REPO, "run-fstests", "util", "get-config"))}
@@ -674,7 +677,8 @@ def ssh_fails(env):
     # In the pipeline which gce-xfstests uses, with stderr captured too
     t0 = time.time()
     rc, out, err = env.bash(
-        "GCE_CURL=gce-ssh-curl\n. $DIR/util/gce-ltm-funcs\n"
+        "GCE_CURL=gce-ssh-curl\nGCE_CURL_RETRY_TIMEOUT=0\n"
+        ". $DIR/util/gce-ltm-funcs\n"
         "x=$(ltm_post_json https://$LTM_HOSTNAME/ 2>&1); echo \"[$x]\"\n", e)
     check("Permission denied" in out and time.time() - t0 < 3, out + err)
     # The command can't even be run

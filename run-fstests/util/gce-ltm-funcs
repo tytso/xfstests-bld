@@ -5,17 +5,25 @@
 LTM_HOSTNAME="a.${GCE_PROJECT//:/-}.gce-xfstests"
 function ltm_post_json() {
     local target_ip="${GCE_LTM_EXT_IP:-}"
-    local resp rc
+    local retry_mode="once"
+    local resp rc=0
+
+    if test "${1:-}" = "--retry-mode"; then
+	retry_mode="${2:-}"
+	shift 2
+    fi
 
     LTM_POST_RESP=""
 
     if test -n "${GCE_LTM_INT_IP:-}"; then
 	target_ip="$GCE_LTM_INT_IP"
     fi
-    resp=$(run_gce_curl "${GCE_LTM_NAME:-xfstests-ltm}" -s -S \
+    resp=$(run_gce_curl_retry "$retry_mode" "${GCE_LTM_NAME:-xfstests-ltm}" -s -S \
 	--cacert "$GCE_LTM_SERVER_CERT" -H "Content-Type: application/json" \
-	--resolve "$LTM_HOSTNAME:443:$target_ip" -X POST "$@")
-    rc=$?
+	--resolve "$LTM_HOSTNAME:443:$target_ip" -X POST "$@") || rc=$?
+    if test "$rc" -eq 2 -a -z "$resp"; then
+	return 3
+    fi
     if test "$rc" -ne 0 -o -z "$resp"; then
 	if test -n "$resp"; then
 	    printf '%s\n' "$resp" >&2
@@ -37,7 +45,12 @@ function ltm_post_json() {
 }
 
 function ltm_post_failed() {
-    if run_gcloud compute instances describe "xfstests-ltm" &> /dev/null; then
+    local instance="${GCE_LTM_NAME:-xfstests-ltm}"
+    local desc_args=(compute instances describe "$instance")
+    if test -n "${GCE_ZONE:-}"; then
+	desc_args+=(--zone "$GCE_ZONE")
+    fi
+    if run_gcloud "${desc_args[@]}" &> /dev/null; then
 	echo "The ltm instance seems to be running. Try deleting the"
 	echo "$DIR/.ltm_instance_$GCE_PROJECT file and re-running launch-ltm to recreate"
 	echo "the file. If the issue persists, try relaunching the LTM"
@@ -114,15 +127,22 @@ function ltm_report_failure() {
 function send_to_ltm() {
     local cmd_to_send="$1"
     local cookie_file="$DIR/.ltm_cookie_$GCE_PROJECT"
+    local retry_timeout="${GCE_CURL_RETRY_TIMEOUT:-300}"
     local login_payload payload rc
     shift
+
+    if [[ ! "$retry_timeout" =~ ^[0-9]+$ ]]; then
+	echo "Invalid GCE_CURL_RETRY_TIMEOUT '$retry_timeout': expected non-negative integer" >&2
+	return 1
+    fi
+    local _gce_curl_deadline=$(( SECONDS + 10#$retry_timeout ))
 
     if test ! -f "$cookie_file" || ! grep -Fq "$LTM_HOSTNAME" "$cookie_file" 2>/dev/null
     then
 	login_payload=$(jq -cn --arg password "${GCE_LTM_PWD:-}" '{password: $password}')
-	ltm_post_json -c "$cookie_file" -d "$login_payload" \
-	    "https://$LTM_HOSTNAME/login"
-	rc=$?
+	rc=0
+	ltm_post_json --retry-mode safe -c "$cookie_file" -d "$login_payload" \
+	    "https://$LTM_HOSTNAME/login" || rc=$?
 	if test "$rc" -ne 0; then
 	    rm -f "$cookie_file"
 	    ltm_report_failure login "$rc"
@@ -131,8 +151,9 @@ function send_to_ltm() {
     fi
 
     if test -n "${LTM_INFO:-}"; then
-	ltm_post_json -b "$cookie_file" "https://$LTM_HOSTNAME/status"
-	rc=$?
+	rc=0
+	ltm_post_json --retry-mode safe -b "$cookie_file" \
+	    "https://$LTM_HOSTNAME/status" || rc=$?
 	if test "$rc" -ne 0; then
 	    ltm_report_failure request "$rc" "${LTM_INFO_FORMAT:-}"
 	    return 1
@@ -215,9 +236,9 @@ function send_to_ltm() {
 		 {orig_cmdline: $orig_cmdline}
 	       end')
 
-	ltm_post_json -b "$cookie_file" -d "$payload" \
-	    "https://$LTM_HOSTNAME/gce-xfstests"
-	rc=$?
+	rc=0
+	ltm_post_json --retry-mode once -b "$cookie_file" -d "$payload" \
+	    "https://$LTM_HOSTNAME/gce-xfstests" || rc=$?
 	if test "$rc" -ne 0; then
 	    ltm_report_failure request "$rc" "${SUBMIT_FORMAT:-}"
 	    return 1

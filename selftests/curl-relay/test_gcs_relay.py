@@ -196,7 +196,10 @@ GS_BUCKET=test-bucket
 GCE_ACCOUNT=
 eval "$(sed -n '/^    function run_gce_curl ()/,/^    }/p' \\
         %(get_config)s)"
+eval "$(sed -n '/^    function run_gce_curl_retry ()/,/^    }/p' \\
+        %(get_config)s)"
 function run_gcloud () { gcloud --project "$GCE_PROJECT" "$@"; }
+function run_gcloud_always () { gcloud --project "$GCE_PROJECT" "$@"; }
 """ % {"rundir": shlex.quote(self.rundir),
        "get_config": shlex.quote(
            os.path.join(REPO, "run-fstests", "util", "get-config"))}
@@ -613,6 +616,7 @@ def no_relay(env):
     t0 = time.time()
     rc, out, err = env.bash(
         "GCE_CURL=gce-gcs-curl\nexport GCE_GCS_CURL_TIMEOUT=5\n"
+        "export GCE_CURL_RETRY_TIMEOUT=0\n"
         ". $DIR/util/gce-ltm-funcs\n"
         "ltm_post_json -c $DIR/.ltm_cookie_test-proj -d '{}' "
         "https://$LTM_HOSTNAME/login; echo \"rc=${PIPESTATUS[0]}\"\n"
