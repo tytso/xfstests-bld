@@ -1,15 +1,20 @@
 package main
 
 import (
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"thunk.org/gce-server/util/gcp"
 	"thunk.org/gce-server/util/logging"
 	"thunk.org/gce-server/util/server"
+
+	"google.golang.org/api/compute/v1"
 )
 
 func TestParseDiskSpec(t *testing.T) {
@@ -907,6 +912,7 @@ fi
 			validArgs:           []string{"-g", "quick"},
 			configs:             configs,
 			gceShardingOverride: fakeGCE,
+			quotaLedgerOverride: newQuotaLedger(),
 			log:                 log,
 			logDir:              dir + "/",
 		}
@@ -982,5 +988,446 @@ func TestNewShardSchedulerAndMockMaxShardsValidation(t *testing.T) {
 	}
 	if mockSharder.maxShards != 3 {
 		t.Fatalf("mockSharder.maxShards = %d, want 3", mockSharder.maxShards)
+	}
+}
+
+func TestQuotaLedgerTwoPhaseMaterializationAndExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 5, 18, 30, 0, 0, time.UTC)
+	ledger := newQuotaLedger()
+	ledger.nowFn = func() time.Time { return now }
+	ledger.grace = 30 * time.Second
+
+	regions := []*gcp.RegionQuota{
+		makeRegionQuota("us-west8", []string{"us-west8-a", "us-west8-c"}, map[string]int{
+			"E2_CPUS": 24, "IN_USE_ADDRESSES": 8, "INSTANCES": 8,
+			"SSD_TOTAL_GB": 500, "DISKS_TOTAL_GB": 2000,
+		}),
+	}
+	globalQuotas := map[string]gcp.MetricQuota{
+		"CPUS_ALL_REGIONS": {Limit: 100, Remaining: 100},
+	}
+
+	req := e2Std2Req() // 2 CPUs, 100 GB SSD, 10 GB boot disk
+	plans := []ShardPlan{
+		{Configs: []string{"ext4/4k"}, Zone: "us-west8-a", Region: "us-west8", Req: req},
+		{Configs: []string{"ext4/1k"}, Zone: "us-west8-c", Region: "us-west8", Req: req},
+	}
+	ids := ledger.Reserve(plans, regions)
+	if len(ids) != 2 {
+		t.Fatalf("expected 2 reservation IDs, got %d", len(ids))
+	}
+
+	// Phase 0: Both VM and deferred SSD quotas are pending.
+	adjR, adjG, active := ledger.ApplyAndCount(regions, globalQuotas)
+	if active["us-west8"] != 2 {
+		t.Fatalf("active[us-west8] = %d, want 2", active["us-west8"])
+	}
+	if got := adjR[0].Metrics["E2_CPUS"].Remaining; got != 20 {
+		t.Fatalf("pending E2_CPUS = %d, want 20", got)
+	}
+	if got := adjR[0].Metrics["IN_USE_ADDRESSES"].Remaining; got != 6 {
+		t.Fatalf("pending IN_USE_ADDRESSES = %d, want 6", got)
+	}
+	if got := adjR[0].Metrics["DISKS_TOTAL_GB"].Remaining; got != 1980 {
+		t.Fatalf("pending DISKS_TOTAL_GB = %d, want 1980", got)
+	}
+	if got := adjR[0].Metrics["SSD_TOTAL_GB"].Remaining; got != 300 {
+		t.Fatalf("pending SSD_TOTAL_GB = %d, want 300", got)
+	}
+	if got := adjG["CPUS_ALL_REGIONS"].Remaining; got != 96 {
+		t.Fatalf("pending CPUS_ALL_REGIONS = %d, want 96", got)
+	}
+	// Verify original regions slice was not mutated.
+	if regions[0].Metrics["SSD_TOTAL_GB"].Remaining != 500 {
+		t.Fatalf("ApplyAndCount mutated input RegionQuota")
+	}
+
+	// Phase 1: VMs materialize; deductions stay active during grace window.
+	ledger.MarkVMMaterialized(ids[0])
+	ledger.MarkVMMaterialized(ids[1])
+	now = now.Add(15 * time.Second)
+	adjR, adjG, _ = ledger.ApplyAndCount(regions, globalQuotas)
+	if got := adjR[0].Metrics["E2_CPUS"].Remaining; got != 20 {
+		t.Fatalf("within VM grace E2_CPUS = %d, want 20", got)
+	}
+	if got := adjR[0].Metrics["SSD_TOTAL_GB"].Remaining; got != 300 {
+		t.Fatalf("within VM grace SSD_TOTAL_GB = %d, want 300", got)
+	}
+
+	// Calling MarkVMMaterialized again must NOT extend the grace window.
+	ledger.MarkVMMaterialized(ids[0])
+	ledger.MarkVMMaterialized(ids[1])
+
+	// Past VM grace: VM quotas stop being deducted (no double-counting),
+	// while deferred SSD scratch disks remain reserved and active count stays 2.
+	now = now.Add(20 * time.Second)
+	adjR, adjG, active = ledger.ApplyAndCount(regions, globalQuotas)
+	if active["us-west8"] != 2 {
+		t.Fatalf("after VM grace active[us-west8] = %d, want 2", active["us-west8"])
+	}
+	if got := adjR[0].Metrics["E2_CPUS"].Remaining; got != 24 {
+		t.Fatalf("after VM grace E2_CPUS = %d, want 24 (no double-counting)", got)
+	}
+	if got := adjR[0].Metrics["DISKS_TOTAL_GB"].Remaining; got != 2000 {
+		t.Fatalf("after VM grace DISKS_TOTAL_GB = %d, want 2000", got)
+	}
+	if got := adjG["CPUS_ALL_REGIONS"].Remaining; got != 100 {
+		t.Fatalf("after VM grace CPUS_ALL_REGIONS = %d, want 100", got)
+	}
+	if got := adjR[0].Metrics["SSD_TOTAL_GB"].Remaining; got != 300 {
+		t.Fatalf("before disk attach SSD_TOTAL_GB = %d, want 300", got)
+	}
+
+	// Phase 2: Scratch disks attach; deduction stays during grace then expires.
+	ledger.MarkDiskMaterialized(ids[0])
+	ledger.MarkDiskMaterialized(ids[1])
+	now = now.Add(10 * time.Second)
+	adjR, _, _ = ledger.ApplyAndCount(regions, globalQuotas)
+	if got := adjR[0].Metrics["SSD_TOTAL_GB"].Remaining; got != 300 {
+		t.Fatalf("within disk grace SSD_TOTAL_GB = %d, want 300", got)
+	}
+	now = now.Add(25 * time.Second)
+	adjR, _, active = ledger.ApplyAndCount(regions, globalQuotas)
+	if got := adjR[0].Metrics["SSD_TOTAL_GB"].Remaining; got != 500 {
+		t.Fatalf("after disk grace SSD_TOTAL_GB = %d, want 500 (no double-counting)", got)
+	}
+	if active["us-west8"] != 2 {
+		t.Fatalf("while still running active[us-west8] = %d, want 2", active["us-west8"])
+	}
+
+	// Release removes active counts immediately.
+	ledger.Release(ids[0])
+	ledger.Release(ids[1])
+	_, _, active = ledger.ApplyAndCount(regions, globalQuotas)
+	if active["us-west8"] != 0 {
+		t.Fatalf("after Release active[us-west8] = %d, want 0", active["us-west8"])
+	}
+}
+
+func TestQuotaLedgerNonSSDLocalSSDAndCrossRegionGlobalCPU(t *testing.T) {
+	now := time.Date(2026, 12, 5, 18, 30, 0, 0, time.UTC)
+	ledger := newQuotaLedger()
+	ledger.nowFn = func() time.Time { return now }
+	ledger.grace = 30 * time.Second
+
+	regions := []*gcp.RegionQuota{
+		makeRegionQuota("us-west8", []string{"us-west8-a"}, map[string]int{
+			"E2_CPUS": 24, "N1_CPUS": 24, "IN_USE_ADDRESSES": 8,
+			"DISKS_TOTAL_GB": 1000, "LOCAL_SSD_TOTAL_GB": 1500, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	globalQuotas := map[string]gcp.MetricQuota{
+		"CPUS_ALL_REGIONS": {Limit: 20, Remaining: 20},
+	}
+
+	pdStdReq := ResourceReq{
+		MachineType: "e2-standard-2", CPUFamily: "E2", CPUs: 2, MemoryMB: 8192,
+		DiskGB: defaultBootDiskGB + 200, // 10 GB boot (VM phase) + 200 GB scratch (disk phase)
+	}
+	localSSDReq := ResourceReq{
+		MachineType: "n1-standard-4", CPUFamily: "N1", CPUs: 4, MemoryMB: 15360,
+		DiskGB: defaultBootDiskGB, LocalSSDGB: localSSDPartitionGB,
+	}
+	ids := ledger.Reserve([]ShardPlan{
+		{Configs: []string{"ext4/4k"}, Zone: "us-west8-a", Region: "us-west8", Req: pdStdReq},
+		{Configs: []string{"ext4/1k"}, Zone: "us-west8-a", Region: "us-west8", Req: localSSDReq},
+	}, regions)
+
+	// Immediately: boot(10)+scratch(200)+boot(10)=220 DISKS_TOTAL_GB, 375 LOCAL_SSD_TOTAL_GB.
+	adjR, adjG, _ := ledger.ApplyAndCount(regions, globalQuotas)
+	if got := adjR[0].Metrics["DISKS_TOTAL_GB"].Remaining; got != 780 {
+		t.Fatalf("pending DISKS_TOTAL_GB = %d, want 780", got)
+	}
+	if got := adjR[0].Metrics["LOCAL_SSD_TOTAL_GB"].Remaining; got != 1125 {
+		t.Fatalf("pending LOCAL_SSD_TOTAL_GB = %d, want 1125", got)
+	}
+	if got := adjG["CPUS_ALL_REGIONS"].Remaining; got != 14 {
+		t.Fatalf("pending CPUS_ALL_REGIONS = %d, want 14", got)
+	}
+
+	// Local-only query for another region (us-central1) still deducts global CPUS_ALL_REGIONS.
+	otherRegion := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"E2_CPUS": 24, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	_, adjOtherG, _ := ledger.ApplyAndCount(otherRegion, globalQuotas)
+	if got := adjOtherG["CPUS_ALL_REGIONS"].Remaining; got != 14 {
+		t.Fatalf("cross-region CPUS_ALL_REGIONS = %d, want 14", got)
+	}
+
+	// After VM phase materializes + expires: local-SSD shard has no deferred disk,
+	// while pd-standard shard still reserves its 200 GB deferred scratch disk.
+	ledger.MarkVMMaterialized(ids[0])
+	ledger.MarkVMMaterialized(ids[1])
+	now = now.Add(35 * time.Second)
+	adjR, _, _ = ledger.ApplyAndCount(regions, globalQuotas)
+	if got := adjR[0].Metrics["LOCAL_SSD_TOTAL_GB"].Remaining; got != 1500 {
+		t.Fatalf("after VM grace LOCAL_SSD_TOTAL_GB = %d, want 1500", got)
+	}
+	if got := adjR[0].Metrics["DISKS_TOTAL_GB"].Remaining; got != 800 {
+		t.Fatalf("before pd-standard disk attach DISKS_TOTAL_GB = %d, want 800", got)
+	}
+
+	ledger.MarkDiskMaterialized(ids[0])
+	now = now.Add(35 * time.Second)
+	adjR, _, _ = ledger.ApplyAndCount(regions, globalQuotas)
+	if got := adjR[0].Metrics["DISKS_TOTAL_GB"].Remaining; got != 1000 {
+		t.Fatalf("after pd-standard disk grace DISKS_TOTAL_GB = %d, want 1000", got)
+	}
+}
+
+func TestHasAttachedScratchDisk(t *testing.T) {
+	if hasAttachedScratchDisk(nil) {
+		t.Fatal("nil instance must return false")
+	}
+	bootAndLocal := &compute.Instance{
+		Disks: []*compute.AttachedDisk{
+			{Boot: true, Type: "PERSISTENT", DeviceName: "xfstests-boot"},
+			{Boot: false, Type: "SCRATCH", DeviceName: "local-ssd-0"},
+		},
+	}
+	if hasAttachedScratchDisk(bootAndLocal) {
+		t.Fatal("boot + local SSD should not count as attached persistent scratch disk")
+	}
+	withScratch := &compute.Instance{
+		Disks: []*compute.AttachedDisk{
+			{Boot: true, Type: "PERSISTENT", DeviceName: "xfstests-boot"},
+			{Boot: false, Type: "PERSISTENT", DeviceName: "scratch"},
+		},
+	}
+	if !hasAttachedScratchDisk(withScratch) {
+		t.Fatal("attached persistent scratch disk should return true")
+	}
+	withPTS := &compute.Instance{
+		Disks: []*compute.AttachedDisk{
+			{Boot: true, Type: "PERSISTENT", DeviceName: "xfstests-boot"},
+			{Boot: false, DeviceName: "pts"},
+		},
+	}
+	if !hasAttachedScratchDisk(withPTS) {
+		t.Fatal("attached pts disk should return true")
+	}
+}
+
+func TestConcurrentInitShardingRespectsDeferredSSDQuota(t *testing.T) {
+	// Reproduces the ltm-auto-resume overcommit scenario: multiple concurrent
+	// ShardSchedulers each requesting 2x 100 GB pd-ssd shards while GCE still
+	// reports 0 GB SSD usage (because gce-setup-scratch runs minutes later).
+	stubDir := t.TempDir()
+	stubScript := filepath.Join(stubDir, "gce-xfstests-stub")
+	stubContent := `#!/bin/bash
+echo "Would execute:"
+echo "  gcloud --project test-proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-standard-2 --network default --metadata ^ ^fstestcfg=ext4/4k --tags http-server"
+`
+	if err := os.WriteFile(stubScript, []byte(stubContent), 0755); err != nil {
+		t.Fatal(err)
+	}
+	origPath := gceXfstestsPath
+	origAvoid := avoidZonesPath
+	gceXfstestsPath = stubScript
+	avoidZonesPath = filepath.Join(stubDir, "no-such-avoid-list")
+	t.Cleanup(func() {
+		gceXfstestsPath = origPath
+		avoidZonesPath = origAvoid
+	})
+
+	fakeGCE := &fakeShardingGCE{
+		mtInfos: map[string]*gcp.MachineTypeInfo{
+			"e2-standard-2": {
+				Name: "e2-standard-2", Family: "E2", CPUs: 2, MemoryMB: 8192,
+				Zones: map[string]bool{
+					"us-west8-a": true, "us-west8-c": true,
+					"us-west4-a": true, "us-west4-b": true,
+				},
+			},
+		},
+		// Two regions with 500 GB SSD quota each => total capacity = 10 shards.
+		// GCE keeps returning the full 500 GB remaining on every call.
+		regions: []*gcp.RegionQuota{
+			makeRegionQuota("us-west8", []string{"us-west8-a", "us-west8-c"}, map[string]int{
+				"E2_CPUS": 24, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+			}),
+			makeRegionQuota("us-west4", []string{"us-west4-a", "us-west4-b"}, map[string]int{
+				"E2_CPUS": 24, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+			}),
+		},
+	}
+
+	sharedLedger := newQuotaLedger()
+	const numRuns = 5
+	sharders := make([]*ShardScheduler, numRuns)
+	errs := make([]error, numRuns)
+
+	var wg sync.WaitGroup
+	for i := 0; i < numRuns; i++ {
+		dir := t.TempDir()
+		log := logging.InitLogger(filepath.Join(dir, "run.log"))
+		t.Cleanup(func() { logging.CloseLog(log) })
+		sharders[i] = &ShardScheduler{
+			testID:              "concurrent-" + string(rune('a'+i)),
+			projID:              "test-proj",
+			zone:                "us-west8-a",
+			region:              "us-west8",
+			gsBucket:            "bkt",
+			gsKernel:            "gs://bkt/bzImage",
+			bucketSubdir:        "results",
+			arch:                "amd64",
+			validArgs:           []string{"selftest/005"},
+			configs:             []string{"ext4/1k", "ext4/4k"},
+			gceShardingOverride: fakeGCE,
+			quotaLedgerOverride: sharedLedger,
+			log:                 log,
+			logDir:              dir + "/",
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = sharders[idx].initSharding(true)
+		}(i)
+	}
+	wg.Wait()
+
+	perRegionSSD := make(map[string]int)
+	totalShards := 0
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent run %d initSharding failed: %v", i, err)
+		}
+		for _, sh := range sharders[i].shards {
+			reg := sh.zone[:strings.LastIndex(sh.zone, "-")]
+			perRegionSSD[reg] += sh.req.SSDGB
+			totalShards++
+		}
+	}
+	if totalShards != 10 {
+		t.Fatalf("totalShards = %d, want 10", totalShards)
+	}
+	for reg, ssd := range perRegionSSD {
+		if ssd > 500 {
+			t.Fatalf("region %s overcommitted: %d GB > 500 GB quota", reg, ssd)
+		}
+	}
+
+	// A 6th concurrent run while all 10 shards are still pending must fail
+	// cleanly with SSD_TOTAL_GB quota exhaustion rather than overcommitting.
+	dir6 := t.TempDir()
+	log6 := logging.InitLogger(filepath.Join(dir6, "run.log"))
+	t.Cleanup(func() { logging.CloseLog(log6) })
+	s6 := &ShardScheduler{
+		testID:              "concurrent-overflow",
+		projID:              "test-proj",
+		zone:                "us-west8-a",
+		region:              "us-west8",
+		gsBucket:            "bkt",
+		gsKernel:            "gs://bkt/bzImage",
+		bucketSubdir:        "results",
+		arch:                "amd64",
+		validArgs:           []string{"selftest/005"},
+		configs:             []string{"ext4/1k", "ext4/4k"},
+		gceShardingOverride: fakeGCE,
+		quotaLedgerOverride: sharedLedger,
+		log:                 log6,
+		logDir:              dir6 + "/",
+	}
+	if err := s6.initSharding(true); err == nil || !strings.Contains(err.Error(), "SSD_TOTAL_GB") {
+		t.Fatalf("expected 6th concurrent run to fail on SSD_TOTAL_GB, got: %v", err)
+	}
+
+	// Releasing one earlier run frees 200 GB so the 6th run succeeds.
+	sharders[0].releaseQuota()
+	if err := s6.initSharding(true); err != nil {
+		t.Fatalf("6th run should succeed after releasing earlier run: %v", err)
+	}
+	if len(s6.shards) != 2 {
+		t.Fatalf("expected 2 shards after release, got %d", len(s6.shards))
+	}
+}
+
+func TestQuotaAndLoadAwareRegionSpreading(t *testing.T) {
+	req := e2Std2Req()
+	specs := []ConfigSpec{
+		{Config: "ext4/1k", Req: req},
+		{Config: "ext4/4k", Req: req},
+	}
+	avail := map[string]map[string]bool{
+		"e2-standard-2": {
+			"us-central1-a": true,
+			"us-east1-b":    true,
+			"us-west8-a":    true,
+		},
+	}
+
+	// 1. High-quota region (us-central1: 2000 GB SSD => cap=20) vs default-quota
+	// region (us-west8: 500 GB SSD => cap=5) should be chosen ~4x more often
+	// when both are idle.
+	mixedRegions := []*gcp.RegionQuota{
+		makeRegionQuota("us-west8", []string{"us-west8-a"}, map[string]int{
+			"E2_CPUS": 48, "IN_USE_ADDRESSES": 30, "SSD_TOTAL_GB": 500,
+		}),
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"E2_CPUS": 48, "IN_USE_ADDRESSES": 30, "SSD_TOTAL_GB": 2000,
+		}),
+	}
+	rng := rand.New(rand.NewSource(42))
+	picks := make(map[string]int)
+	const trials = 400
+	for i := 0; i < trials; i++ {
+		plans, err := planShardsWithSpread(specs, mixedRegions, nil, avail, "us", nil, 0, nil, rng.Shuffle, rng.Float64)
+		if err != nil {
+			t.Fatalf("planShardsWithSpread failed: %v", err)
+		}
+		picks[plans[0].Region]++
+	}
+	if picks["us-central1"] < 260 {
+		t.Fatalf("expected high-quota us-central1 to dominate over 500GB us-west8 (~80%%), got picks=%v", picks)
+	}
+
+	// 2. When us-central1 already has 6 active shards (2000-600=1400 remaining,
+	// cap=14, weight=14/7=2.0) while us-east1 is idle with 2000 GB (cap=20,
+	// weight=20.0), us-east1 must strongly win (~10:1).
+	loadedRegions := []*gcp.RegionQuota{
+		makeRegionQuota("us-central1", []string{"us-central1-a"}, map[string]int{
+			"E2_CPUS": 48, "IN_USE_ADDRESSES": 30, "SSD_TOTAL_GB": 1400,
+		}),
+		makeRegionQuota("us-east1", []string{"us-east1-b"}, map[string]int{
+			"E2_CPUS": 48, "IN_USE_ADDRESSES": 30, "SSD_TOTAL_GB": 2000,
+		}),
+	}
+	active := map[string]int{"us-central1": 6}
+	rng2 := rand.New(rand.NewSource(7))
+	picks2 := make(map[string]int)
+	for i := 0; i < trials; i++ {
+		plans, err := planShardsWithSpread(specs, loadedRegions, nil, avail, "us", nil, 0, active, rng2.Shuffle, rng2.Float64)
+		if err != nil {
+			t.Fatalf("planShardsWithSpread failed: %v", err)
+		}
+		picks2[plans[0].Region]++
+	}
+	if picks2["us-east1"] < 320 {
+		t.Fatalf("expected idle us-east1 (weight 20) to strongly beat loaded us-central1 (weight 2), got picks=%v", picks2)
+	}
+
+	// 3. Uniform 500 GB regions: idle region (cap=5, active=0 => w=5.0) must
+	// strongly beat a region with 2 in-flight shards (cap=3, active=2 => w=1.0).
+	uniformRegions := []*gcp.RegionQuota{
+		makeRegionQuota("us-west8", []string{"us-west8-a"}, map[string]int{
+			"E2_CPUS": 20, "IN_USE_ADDRESSES": 6, "SSD_TOTAL_GB": 300,
+		}),
+		makeRegionQuota("us-east1", []string{"us-east1-b"}, map[string]int{
+			"E2_CPUS": 24, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	rng3 := rand.New(rand.NewSource(99))
+	picks3 := make(map[string]int)
+	for i := 0; i < trials; i++ {
+		plans, err := planShardsWithSpread(specs, uniformRegions, nil, avail, "us", nil, 0, map[string]int{"us-west8": 2}, rng3.Shuffle, rng3.Float64)
+		if err != nil {
+			t.Fatalf("planShardsWithSpread failed: %v", err)
+		}
+		picks3[plans[0].Region]++
+	}
+	if picks3["us-east1"] < 300 {
+		t.Fatalf("expected idle 500GB region (w=5) to beat 2-shard 300GB region (w=1), got picks=%v", picks3)
 	}
 }

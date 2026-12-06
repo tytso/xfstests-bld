@@ -93,9 +93,11 @@ type ShardWorker struct {
 	shardID     string
 	name        string
 	zone        string
-	config      string
-	req         ResourceReq
-	args        []string
+	config        string
+	req           ResourceReq
+	quotaLedger   *quotaLedger
+	reservationID uint64
+	args          []string
 	vmTimeout   bool
 
 	vmStatus           string
@@ -284,9 +286,28 @@ func (shard *ShardWorker) markDone() {
 	shard.mu.Unlock()
 }
 
+func (shard *ShardWorker) markVMMaterialized() {
+	if shard != nil && shard.quotaLedger != nil && shard.reservationID != 0 {
+		shard.quotaLedger.MarkVMMaterialized(shard.reservationID)
+	}
+}
+
+func (shard *ShardWorker) markDiskMaterialized() {
+	if shard != nil && shard.quotaLedger != nil && shard.reservationID != 0 {
+		shard.quotaLedger.MarkDiskMaterialized(shard.reservationID)
+	}
+}
+
+func (shard *ShardWorker) releaseQuota() {
+	if shard != nil && shard.quotaLedger != nil && shard.reservationID != 0 {
+		shard.quotaLedger.Release(shard.reservationID)
+	}
+}
+
 // Run issues the gce-xfstests command to launch a test VM and monitor its running status.
 func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer shard.releaseQuota()
 	defer shard.markDone()
 	defer shard.exit()
 
@@ -302,6 +323,7 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 	file.Close()
 
 	if err != nil {
+		shard.releaseQuota()
 		shard.log.WithError(err).WithField("cmd", cmd.String()).Error("Failed to start test VM")
 		shard.mu.Lock()
 		shard.vmStatus = "failed to launch"
@@ -310,6 +332,7 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 		shard.resultsInspected = true
 		shard.mu.Unlock()
 	} else {
+		shard.markVMMaterialized()
 		shard.monitor()
 		shard.finish()
 	}
@@ -459,6 +482,11 @@ func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
 		return true
 	}
 
+	shard.markVMMaterialized()
+	if hasAttachedScratchDisk(instanceInfo) {
+		shard.markDiskMaterialized()
+	}
+
 	if instanceInfo.Status == "TERMINATED" {
 		if !shard.vmTerminated {
 			// Drain any final serial console output logged right before preemption/stop.
@@ -553,7 +581,11 @@ func (shard *ShardWorker) monitorStep(state *monitorState, now time.Time) bool {
 
 	shard.mu.RLock()
 	curTimeout := shard.currentTimeout
+	testsStarted := shard.testsStarted
 	shard.mu.RUnlock()
+	if testsStarted {
+		shard.markDiskMaterialized()
+	}
 	if timeoutDirty || curTimeout == 0 {
 		shard.refreshTimeout()
 	}

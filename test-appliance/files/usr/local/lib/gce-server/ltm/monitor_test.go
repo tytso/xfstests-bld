@@ -24,6 +24,7 @@ type fakeShardGCE struct {
 	instanceStatus string
 	notFound       bool
 	metadataItems  map[string]string
+	disks          []*compute.AttachedDisk
 
 	serialBase    int64
 	serialBuf     []byte
@@ -95,6 +96,12 @@ func (f *fakeShardGCE) counts() (resets, starts, deletes int) {
 	return f.resets, f.starts, f.deletes
 }
 
+func (f *fakeShardGCE) setDisks(disks []*compute.AttachedDisk) {
+	f.mu.Lock()
+	f.disks = append([]*compute.AttachedDisk(nil), disks...)
+	f.mu.Unlock()
+}
+
 func (f *fakeShardGCE) GetInstanceInfo(projID, zone, instance string) (*compute.Instance, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -109,6 +116,7 @@ func (f *fakeShardGCE) GetInstanceInfo(projID, zone, instance string) (*compute.
 	return &compute.Instance{
 		Status:   f.instanceStatus,
 		Metadata: &compute.Metadata{Items: items},
+		Disks:    append([]*compute.AttachedDisk(nil), f.disks...),
 	}, nil
 }
 
@@ -1321,5 +1329,57 @@ func TestMonitorWarnEventPreservesStateAndSerialLog(t *testing.T) {
 func TestIsObjectNotExistHelper(t *testing.T) {
 	if !gcp.IsObjectNotExist(gcp.ErrObjectNotExist) {
 		t.Fatal("expected IsObjectNotExist(ErrObjectNotExist) == true")
+	}
+}
+
+func TestMonitorStepMarksQuotaMaterialized(t *testing.T) {
+	now := time.Date(2026, 12, 5, 18, 30, 0, 0, time.UTC)
+	ledger := newQuotaLedger()
+	ledger.nowFn = func() time.Time { return now }
+	ledger.grace = 30 * time.Second
+
+	regions := []*gcp.RegionQuota{
+		makeRegionQuota("us-west8", []string{"us-west8-c"}, map[string]int{
+			"E2_CPUS": 24, "IN_USE_ADDRESSES": 8, "SSD_TOTAL_GB": 500,
+		}),
+	}
+	ids := ledger.Reserve([]ShardPlan{
+		{Configs: []string{"ext4/4k"}, Zone: "us-west8-c", Region: "us-west8", Req: e2Std2Req()},
+	}, regions)
+
+	_, shard, gce, state, _ := newTestMonitorHarness(t, "ext4/4k", nil, nil)
+	shard.quotaLedger = ledger
+	shard.reservationID = ids[0]
+
+	// Boot disk only: monitorStep marks VM materialized, NOT scratch disk.
+	gce.setDisks([]*compute.AttachedDisk{
+		{Boot: true, Type: "PERSISTENT", DeviceName: shard.name},
+	})
+	shard.monitorStep(state, now)
+
+	now = now.Add(35 * time.Second)
+	adjR, _, _ := ledger.ApplyAndCount(regions, nil)
+	if got := adjR[0].Metrics["E2_CPUS"].Remaining; got != 24 {
+		t.Fatalf("after VM materialized + grace E2_CPUS = %d, want 24", got)
+	}
+	if got := adjR[0].Metrics["SSD_TOTAL_GB"].Remaining; got != 400 {
+		t.Fatalf("before scratch disk attached SSD_TOTAL_GB = %d, want 400", got)
+	}
+
+	// Once gce-setup-scratch attaches the persistent scratch disk, monitorStep
+	// marks the deferred disk materialized and it expires after grace.
+	gce.setDisks([]*compute.AttachedDisk{
+		{Boot: true, Type: "PERSISTENT", DeviceName: shard.name},
+		{Boot: false, Type: "PERSISTENT", DeviceName: "scratch"},
+	})
+	shard.monitorStep(state, now)
+
+	now = now.Add(35 * time.Second)
+	adjR, _, active := ledger.ApplyAndCount(regions, nil)
+	if got := adjR[0].Metrics["SSD_TOTAL_GB"].Remaining; got != 500 {
+		t.Fatalf("after scratch disk materialized + grace SSD_TOTAL_GB = %d, want 500", got)
+	}
+	if active["us-west8"] != 1 {
+		t.Fatalf("active[us-west8] = %d, want 1 while shard still running", active["us-west8"])
 	}
 }

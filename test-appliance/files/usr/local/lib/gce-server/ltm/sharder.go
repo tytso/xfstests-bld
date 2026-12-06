@@ -103,6 +103,7 @@ type ShardScheduler struct {
 	configs             []string
 	gce                 *gcp.Service
 	gceShardingOverride shardingGCEClient
+	quotaLedgerOverride *quotaLedger
 	shards              []*ShardWorker
 }
 
@@ -175,9 +176,13 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 
 	var log *logrus.Entry
 	var gceSvc *gcp.Service
+	var createdSharder *ShardScheduler
 	registered := false
 	defer func() {
 		if !registered {
+			if createdSharder != nil {
+				createdSharder.releaseQuota()
+			}
 			sharderLock.Lock()
 			delete(pendingSharders, testID)
 			sharderLock.Unlock()
@@ -323,6 +328,7 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 	}
 
 	regionShard := !c.Options.NoRegionShard
+	createdSharder = &sharder
 	if err := sharder.initSharding(regionShard); err != nil {
 		log.WithError(err).Error("Failed to schedule shards")
 		return nil, err
@@ -411,40 +417,55 @@ func (sharder *ShardScheduler) initSharding(regionShard bool) error {
 		availZones[mt] = info.Zones
 	}
 
-	var regions []*gcp.RegionQuota
 	var avoidZones map[string]bool
 	continent := ""
 	if regionShard {
 		continent = strings.Split(sharder.region, "-")[0]
-		regions, err = gceClient.GetAllRegionsQuota(sharder.projID)
-		if err != nil {
-			return fmt.Errorf("failed to query GCE regional quotas: %w", err)
-		}
 		if content, readErr := os.ReadFile(avoidZonesPath); readErr == nil {
 			avoidZones = parseAvoidZones(string(content))
 		}
-	} else {
-		rq, qErr := gceClient.GetRegionQuota(sharder.projID, sharder.region)
+	}
+
+	ledger := sharder.quotaLedger()
+	ledger.scheduleMu.Lock()
+	plans, resIDs, err := func() ([]ShardPlan, []uint64, error) {
+		defer ledger.scheduleMu.Unlock()
+
+		var regions []*gcp.RegionQuota
+		if regionShard {
+			regions, err = gceClient.GetAllRegionsQuota(sharder.projID)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to query GCE regional quotas: %w", err)
+			}
+		} else {
+			rq, qErr := gceClient.GetRegionQuota(sharder.projID, sharder.region)
+			if qErr != nil {
+				return nil, nil, fmt.Errorf("failed to query GCE quota for region %s: %w", sharder.region, qErr)
+			}
+			if rq == nil {
+				return nil, nil, fmt.Errorf("GCE region %s has no quota information", sharder.region)
+			}
+			if !slices.Contains(rq.Zones, sharder.zone) {
+				return nil, nil, fmt.Errorf("GCE zone %s is not available", sharder.zone)
+			}
+			rq = rq.Clone()
+			rq.Zones = []string{sharder.zone}
+			regions = []*gcp.RegionQuota{rq}
+		}
+
+		globalQuotas, qErr := gceClient.GetProjectQuotas(sharder.projID)
 		if qErr != nil {
-			return fmt.Errorf("failed to query GCE quota for region %s: %w", sharder.region, qErr)
+			log.WithError(qErr).Warn("Failed to query project-level quotas; continuing with regional quotas only")
 		}
-		if rq == nil {
-			return fmt.Errorf("GCE region %s has no quota information", sharder.region)
-		}
-		if !slices.Contains(rq.Zones, sharder.zone) {
-			return fmt.Errorf("GCE zone %s is not available", sharder.zone)
-		}
-		rq = rq.Clone()
-		rq.Zones = []string{sharder.zone}
-		regions = []*gcp.RegionQuota{rq}
-	}
 
-	globalQuotas, err := gceClient.GetProjectQuotas(sharder.projID)
-	if err != nil {
-		log.WithError(err).Warn("Failed to query project-level quotas; continuing with regional quotas only")
-	}
-
-	plans, err := planShards(specs, regions, globalQuotas, availZones, continent, avoidZones, sharder.maxShards, rand.Shuffle)
+		adjRegions, adjGlobal, activeByRegion := ledger.ApplyAndCount(regions, globalQuotas)
+		plans, pErr := planShardsWithSpread(specs, adjRegions, adjGlobal, availZones, continent, avoidZones, sharder.maxShards, activeByRegion, rand.Shuffle, rand.Float64)
+		if pErr != nil {
+			return nil, nil, pErr
+		}
+		resIDs := ledger.Reserve(plans, regions)
+		return plans, resIDs, nil
+	}()
 	if err != nil {
 		return err
 	}
@@ -454,11 +475,31 @@ func (sharder *ShardScheduler) initSharding(regionShard bool) error {
 		shardID := string(rune(i)/26+'a') + string(rune(i)%26+'a')
 		cfgStr := strings.Join(plan.Configs, ",")
 		shard := NewShardWorker(sharder, shardID, cfgStr, plan.Zone, plan.Req)
+		if i < len(resIDs) {
+			shard.quotaLedger = ledger
+			shard.reservationID = resIDs[i]
+		}
 		allShards = append(allShards, shard)
 	}
 
 	sharder.shards = allShards
 	return nil
+}
+
+func (sharder *ShardScheduler) quotaLedger() *quotaLedger {
+	if sharder != nil && sharder.quotaLedgerOverride != nil {
+		return sharder.quotaLedgerOverride
+	}
+	return defaultQuotaLedger
+}
+
+func (sharder *ShardScheduler) releaseQuota() {
+	if sharder == nil {
+		return
+	}
+	for _, shard := range sharder.shards {
+		shard.releaseQuota()
+	}
 }
 
 // Get information about the kernel so that each gce-xfstests invocation
@@ -1184,6 +1225,7 @@ func onerunObjectName(gsBucket string, gsKernel string) (string, bool) {
 // clean removes local result and log files.
 func (sharder *ShardScheduler) clean() {
 	sharder.log.Info("Cleaning up sharder resources")
+	sharder.releaseQuota()
 
 	if objName, ok := onerunObjectName(sharder.gsBucket, sharder.gsKernel); ok && sharder.gce != nil {
 		sharder.log.WithField("gsKernel", sharder.gsKernel).Info("Delete onerun kernel image")

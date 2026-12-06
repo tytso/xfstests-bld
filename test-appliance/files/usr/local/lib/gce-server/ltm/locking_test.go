@@ -81,11 +81,15 @@ func resetSharderGlobals(t *testing.T) {
 	pendingSharders = make(map[string]bool)
 	sharderLock.Unlock()
 
+	origLedger := defaultQuotaLedger
+	defaultQuotaLedger = newQuotaLedger()
+
 	t.Cleanup(func() {
 		sharderLock.Lock()
 		sharderMap = origMap
 		pendingSharders = origPending
 		sharderLock.Unlock()
+		defaultQuotaLedger = origLedger
 	})
 }
 

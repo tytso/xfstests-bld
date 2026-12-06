@@ -372,11 +372,178 @@ type regionPool struct {
 	zoneCursors   map[string]int
 }
 
+func (p *regionPool) shardCapacity(req ResourceReq, availZones map[string]bool) int {
+	if len(p.eligibleZones(availZones)) == 0 {
+		return 0
+	}
+	cpuMetric, _, hasCPU := p.quota.CPUMetricFor(req.CPUFamily, req.Spot)
+	if !hasCPU || req.CPUs <= 0 {
+		return 0
+	}
+	cap := p.quota.Metrics[cpuMetric].Remaining / req.CPUs
+	if cap <= 0 {
+		return 0
+	}
+	if req.CPUFamily != "" && req.MemoryMB > 0 {
+		cand := req.CPUFamily + "_MEMORY"
+		if m, exists := p.quota.Metrics[cand]; exists {
+			needMemGB := (req.MemoryMB + 1023) / 1024
+			if needMemGB > 0 {
+				if c := m.Remaining / needMemGB; c < cap {
+					cap = c
+				}
+			}
+		}
+	}
+	if m, exists := p.quota.Metrics["IN_USE_ADDRESSES"]; !exists {
+		return 0
+	} else if m.Remaining < cap {
+		cap = m.Remaining
+	}
+	if m, exists := p.quota.Metrics["INSTANCES"]; exists && m.Remaining < cap {
+		cap = m.Remaining
+	}
+	if req.SSDGB > 0 {
+		if m, exists := p.quota.Metrics["SSD_TOTAL_GB"]; !exists {
+			return 0
+		} else if c := m.Remaining / req.SSDGB; c < cap {
+			cap = c
+		}
+	}
+	if req.DiskGB > 0 {
+		if m, exists := p.quota.Metrics["DISKS_TOTAL_GB"]; exists {
+			if c := m.Remaining / req.DiskGB; c < cap {
+				cap = c
+			}
+		}
+	}
+	if req.LocalSSDGB > 0 {
+		if mName, exists := p.localSSDMetric(req); exists {
+			if c := p.quota.Metrics[mName].Remaining / req.LocalSSDGB; c < cap {
+				cap = c
+			}
+		}
+	}
+	if cap < 0 {
+		return 0
+	}
+	return cap
+}
+
+// poolWeight returns a region's sampling weight for spreading runs across
+// regions. The weight scales with the region's effective shard capacity for
+// the requested configs (after deducting in-flight reservations) and is
+// penalized by the number of active LTM shards already placed in that region.
+func poolWeight(
+	p *regionPool,
+	groups []*reqGroup,
+	availZones map[string]map[string]bool,
+	activeByRegion map[string]int,
+) float64 {
+	var capSum float64
+	totalConfigs := 0
+	for _, grp := range groups {
+		c := p.shardCapacity(grp.req, availZones[grp.req.MachineType])
+		capSum += float64(c * len(grp.configs))
+		totalConfigs += len(grp.configs)
+	}
+	if totalConfigs == 0 || capSum <= 0 {
+		return 0
+	}
+	avgCap := capSum / float64(totalConfigs)
+	active := activeByRegion[p.quota.Region]
+	if active < 0 {
+		active = 0
+	}
+	return avgCap / float64(1+active)
+}
+
+func weightedOrderPools(
+	pools []*regionPool,
+	groups []*reqGroup,
+	availZones map[string]map[string]bool,
+	activeByRegion map[string]int,
+	shuffle func(n int, swap func(i, j int)),
+	randFloat func() float64,
+) []*regionPool {
+	if len(pools) <= 1 {
+		return pools
+	}
+	if randFloat == nil {
+		if shuffle != nil {
+			shuffle(len(pools), func(i, j int) { pools[i], pools[j] = pools[j], pools[i] })
+		}
+		return pools
+	}
+
+	type weightedPool struct {
+		pool   *regionPool
+		weight float64
+	}
+	var pos []weightedPool
+	var zero []*regionPool
+	totalW := 0.0
+	for _, p := range pools {
+		w := poolWeight(p, groups, availZones, activeByRegion)
+		if w > 0 {
+			pos = append(pos, weightedPool{pool: p, weight: w})
+			totalW += w
+		} else {
+			zero = append(zero, p)
+		}
+	}
+
+	out := make([]*regionPool, 0, len(pools))
+	for len(pos) > 0 {
+		u := randFloat()
+		if u < 0 {
+			u = 0
+		} else if u >= 1 {
+			u = 0.9999999999999999
+		}
+		target := u * totalW
+		chosen := len(pos) - 1
+		acc := 0.0
+		for i, wp := range pos {
+			acc += wp.weight
+			if target < acc {
+				chosen = i
+				break
+			}
+		}
+		out = append(out, pos[chosen].pool)
+		totalW -= pos[chosen].weight
+		if totalW < 0 {
+			totalW = 0
+		}
+		pos = append(pos[:chosen], pos[chosen+1:]...)
+	}
+
+	if shuffle != nil && len(zero) > 1 {
+		shuffle(len(zero), func(i, j int) { zero[i], zero[j] = zero[j], zero[i] })
+	}
+	out = append(out, zero...)
+	return out
+}
+
 func buildRegionPools(
 	regions []*gcp.RegionQuota,
 	continent string,
 	avoidZones map[string]bool,
 	shuffle func(n int, swap func(i, j int)),
+) []*regionPool {
+	return buildRegionPoolsWeighted(regions, continent, avoidZones, nil, nil, nil, shuffle, nil)
+}
+
+func buildRegionPoolsWeighted(
+	regions []*gcp.RegionQuota,
+	continent string,
+	avoidZones map[string]bool,
+	groups []*reqGroup,
+	availZones map[string]map[string]bool,
+	activeByRegion map[string]int,
+	shuffle func(n int, swap func(i, j int)),
+	randFloat func() float64,
 ) []*regionPool {
 	var tier1, tier2 []*regionPool
 	contPrefix := ""
@@ -416,7 +583,10 @@ func buildRegionPools(
 		}
 	}
 
-	if shuffle != nil {
+	if randFloat != nil && len(groups) > 0 {
+		tier1 = weightedOrderPools(tier1, groups, availZones, activeByRegion, shuffle, randFloat)
+		tier2 = weightedOrderPools(tier2, groups, availZones, activeByRegion, shuffle, randFloat)
+	} else if shuffle != nil {
 		if len(tier1) > 1 {
 			shuffle(len(tier1), func(i, j int) { tier1[i], tier1[j] = tier1[j], tier1[i] })
 		}
@@ -640,6 +810,21 @@ func planShards(
 	maxShards int,
 	shuffle func(n int, swap func(i, j int)),
 ) ([]ShardPlan, error) {
+	return planShardsWithSpread(specs, regions, globalQuotas, availZones, continent, avoidZones, maxShards, nil, shuffle, nil)
+}
+
+func planShardsWithSpread(
+	specs []ConfigSpec,
+	regions []*gcp.RegionQuota,
+	globalQuotas map[string]gcp.MetricQuota,
+	availZones map[string]map[string]bool,
+	continent string,
+	avoidZones map[string]bool,
+	maxShards int,
+	activeByRegion map[string]int,
+	shuffle func(n int, swap func(i, j int)),
+	randFloat func() float64,
+) ([]ShardPlan, error) {
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("no test configurations to schedule")
 	}
@@ -672,9 +857,10 @@ func planShards(
 		return compareResourceReqDesc(groups[i].req, groups[j].req) < 0
 	})
 
-	// Build base region order once (shuffled within each continent tier) so
-	// Attempt 1 and Attempt 2 use a consistent region order.
-	basePools := buildRegionPools(regions, continent, avoidZones, shuffle)
+	// Build base region order once (quota- and load-weighted within each
+	// continent tier when randFloat is provided) so Attempt 1 and Attempt 2
+	// use a consistent region order.
+	basePools := buildRegionPoolsWeighted(regions, continent, avoidZones, groups, availZones, activeByRegion, shuffle, randFloat)
 	if len(basePools) == 0 {
 		return nil, fmt.Errorf("no available GCE zones after filtering region and zone avoid lists")
 	}
