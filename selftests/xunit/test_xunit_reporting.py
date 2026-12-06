@@ -32,6 +32,7 @@ PY_JUNIT = PY_DIST / "junitparser"
 RUNTESTS_SH = FILES_ROOT / "root" / "runtests.sh"
 RUNTESTS_UTILS = FILES_ROOT / "root" / "runtests_utils"
 GCE_SHUTDOWN = FILES_ROOT / "usr" / "local" / "sbin" / "gce-shutdown"
+GCE_RECORD_SETUP_ERROR = FILES_ROOT / "usr" / "local" / "lib" / "gce-record-setup-error"
 FS_SRC = FILES_ROOT / "root" / "fs"
 CHECK_RESULTS = REPO_ROOT / "selftests" / "util" / "check_results.py"
 
@@ -458,6 +459,65 @@ class TestXunitToolsAndSummary(unittest.TestCase):
             )
             self.assertEqual(res_zero.returncode, 1)
             self.assertIn("occurrence 2 had 0s", res_zero.stdout)
+
+    def test_check_results_missing_results_config_and_test_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1. Empty directory -> no results found, no traceback.
+            empty_dir = t / "empty"
+            empty_dir.mkdir()
+            res_empty = subprocess.run(
+                [sys.executable, str(CHECK_RESULTS), "--fail", "0", str(empty_dir), "ext4/4k", "selftest/005"],
+                env=py_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_empty.returncode, 1)
+            self.assertIn("no valid test results found", res_empty.stdout)
+            self.assertNotIn("Traceback", res_empty.stderr)
+
+            # 2. Setup-only error for ext4/4k (missing selftest/005) and missing ext4/1k config.
+            res_dir = t / "setup-err"
+            xml_path = res_dir / "ext4" / "results-4k" / "results.xml"
+            xml_path.parent.mkdir(parents=True)
+            xml_path.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<testsuite name="xfstests" hostname="vm-ab" timestamp="2026-12-05T18:32:35-0500" tests="1" errors="1" failures="0" skipped="0" time="0.0">\n'
+                '  <properties><property name="TESTCFG" value="ext4/4k"/></properties>\n'
+                '  <testcase classname="xfstests.global" name="setup" time="0">\n'
+                '    <error message="Failed to create scratch disk vm-ab-scratch (pd-ssd, 100): Quota \'SSD_TOTAL_GB\' exceeded." type="ConfigError"/>\n'
+                '  </testcase>\n'
+                '</testsuite>\n',
+                encoding="utf-8",
+            )
+
+            res_missing_test = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_RESULTS),
+                    "--fail", "0", "--error", "1", "--total", "1",
+                    str(res_dir), "ext4/4k", "selftest/005",
+                ],
+                env=py_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_missing_test.returncode, 1)
+            self.assertNotIn("Traceback", res_missing_test.stderr)
+            self.assertNotIn("KeyError", res_missing_test.stderr)
+            self.assertIn("test not found in ext4/4k results (recorded: setup)", res_missing_test.stdout)
+            self.assertIn("Quota 'SSD_TOTAL_GB' exceeded", res_missing_test.stdout)
+
+            res_missing_cfg = subprocess.run(
+                [sys.executable, str(CHECK_RESULTS), "--fail", "0", str(res_dir), "ext4/1k", "selftest/005"],
+                env=py_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_missing_cfg.returncode, 1)
+            self.assertNotIn("Traceback", res_missing_cfg.stderr)
+            self.assertIn("config ext4/1k not found", res_missing_cfg.stdout)
+            self.assertIn("available configs: ext4/4k", res_missing_cfg.stdout)
 
 
 class TestApplianceScriptsOffline(unittest.TestCase):
@@ -1683,6 +1743,115 @@ class TestTestDirUsageAndSummaryWarnings(unittest.TestCase):
             summary_txt = summary_file.read_text(encoding="utf-8")
             self.assertIn("Mounted samples: 2 (unmounted: 0)", summary_txt)
             self.assertIn("generic/001", summary_txt)
+
+    def test_gce_record_setup_error_produces_xunit_report_and_clean_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = TestApplianceScriptsOffline()._build_sandbox(Path(tmp))
+            uploads = sb["tmp"] / "uploads.log"
+            stub_gce_funcs = sb["tmp"] / "gce-funcs"
+            stub_gce_funcs.write_text(
+                f'GS_BUCKET=test-bucket\n'
+                f'BUCKET_SUBDIR=results\n'
+                f'TESTRUNID=ltm-test-ab\n'
+                f'GCE_ID=12345\n'
+                f'ZONE=us-west8-c\n'
+                f'instance=xfstests-ltm-test-ab\n'
+                f'SEND_MAIL_INI=/nonexistent\n'
+                f'function gce_attribute() {{ :; }}\n'
+                f'function get_metadata_value_with_retries() {{\n'
+                f'  case "$1" in\n'
+                f'    project-id) echo "gce-xfstests" ;;\n'
+                f'    machine-type) echo "zones/us-west8-c/machineTypes/e2-standard-2" ;;\n'
+                f'  esac\n'
+                f'}}\n'
+                f'function run_hooks() {{ :; }}\n'
+                f'function gcs_cp() {{ echo "$1 -> $2" >> "{uploads}"; }}\n',
+                encoding="utf-8",
+            )
+            make_executable(sb["stub_bin"] / "systemctl", "#!/bin/bash\nexit 0\n")
+            make_executable(
+                sb["stub_bin"] / "gcloud",
+                "#!/bin/bash\n"
+                'if test "$1" = "compute" -a "$2" = "disks" -a "$3" = "describe"; then\n'
+                '  echo "https://www.googleapis.com/compute/v1/projects/gce-xfstests/global/images/xfstests-amd64-test"\n'
+                'fi\n'
+                "exit 0\n",
+            )
+            make_executable(sb["stub_bin"] / "sudo", "#!/bin/bash\nexit 1\n")
+            results_tar = sb["tmp"] / "results.tar.xz"
+            env = sb["env"].copy()
+            env.update(
+                {
+                    "GCE_FUNCS": str(stub_gce_funcs),
+                    "GCE_LOCAL_CONFIG": str(sb["tmp"] / "no-local-config"),
+                    "RESULTS_TAR": str(results_tar),
+                    "FSTESTCFG": "ext4/4k ext4/1k",
+                    "FSTESTSET": "selftest/005",
+                    "RUN_ON_GCE": "yes",
+                }
+            )
+            setup_err = (
+                "Failed to create scratch disk xfstests-ltm-ab-scratch (pd-ssd, 100): "
+                "Quota 'SSD_TOTAL_GB' exceeded. Limit: 500.0 in region us-west8."
+            )
+            runtests_log = sb["results"] / "runtests.log"
+            res = subprocess.run(
+                ["bash", str(GCE_RECORD_SETUP_ERROR), setup_err],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            runtests_log.write_text(res.stdout + res.stderr, encoding="utf-8")
+
+            # Both configs get ConfigError setup XML and fstest-completed entries.
+            for cfg_name, tc_name in (("ext4/4k", "4k"), ("ext4/1k", "1k")):
+                xml_path = sb["results"] / "ext4" / f"results-{tc_name}" / "results.xml"
+                self.assertTrue(xml_path.is_file(), f"missing {xml_path}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+                root = ET.parse(xml_path).getroot()
+                tcs = root.findall("testcase")
+                self.assertEqual([tc.attrib["name"] for tc in tcs], ["setup"])
+                err_el = tcs[0].find("error")
+                self.assertIsNotNone(err_el)
+                self.assertEqual(err_el.attrib.get("type"), "ConfigError")
+                self.assertIn("Quota 'SSD_TOTAL_GB' exceeded", err_el.attrib.get("message", ""))
+
+            completed = (sb["results"] / "fstest-completed").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(completed, ["ext4/4k", "ext4/1k"])
+
+            report = (sb["results"] / "report").read_text(encoding="utf-8")
+            self.assertIn("ext4/4k: config did not run: Failed to create scratch disk", report)
+            self.assertIn("ext4/1k: config did not run: Failed to create scratch disk", report)
+            self.assertTrue((sb["results"] / "report.failed").exists())
+            self.assertTrue(Path(env["MERGED_XML"]).is_file())
+
+            # check_results.py must report the exact setup error cleanly instead of KeyError.
+            chk = subprocess.run(
+                [sys.executable, str(CHECK_RESULTS), "--fail", "0", str(sb["results"]), "ext4/4k", "selftest/005"],
+                env=py_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(chk.returncode, 1)
+            self.assertNotIn("Traceback", chk.stderr)
+            self.assertIn("Quota 'SSD_TOTAL_GB' exceeded", chk.stdout)
+
+            # gce-shutdown must upload results tarball + XML without injecting a bogus 'aborted' testcase.
+            env["GCE_SHUTDOWN_SLEEP"] = "0"
+            sh_res = subprocess.run(
+                ["bash", str(GCE_SHUTDOWN)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sh_res.returncode, 0, sh_res.stderr)
+            self.assertTrue(results_tar.is_file())
+            upload_txt = uploads.read_text(encoding="utf-8")
+            self.assertIn(".tar.xz", upload_txt)
+            self.assertIn(".xml", upload_txt)
+            for tc_name in ("4k", "1k"):
+                root = ET.parse(sb["results"] / "ext4" / f"results-{tc_name}" / "results.xml").getroot()
+                self.assertEqual([tc.attrib["name"] for tc in root.findall("testcase")], ["setup"])
 
 
 if __name__ == "__main__":
