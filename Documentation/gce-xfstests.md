@@ -476,7 +476,9 @@ Storage bucket.
 
 ### gce-xfstests rm-results RESULT_FILE
 
-Delete a specified result tarball.
+Delete a specified result tarball, along with its companion aggregate
+JUnit XML file (`results.<id>.<kernel>.xml`) if present (and summary
+text file when `GCE_UPLOAD_SUMMARY` is set).
 
 ### gce-xfstests get-results [--unpack | --summary | --failures ] RESULT_FILE
 

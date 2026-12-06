@@ -1096,6 +1096,149 @@ def get_results_bare_ltm_id_fallback():
         check(len(ls_calls) == 1, "expected 1 ls call, got %r" % ls_calls)
 
 
+@test
+def rm_results_removes_companion_xml():
+    with tempfile.TemporaryDirectory() as tmp:
+        log_path = os.path.join(tmp, "gcloud.log")
+        gcloud_script = (
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "with open(%r, 'a') as f:\n"
+            "    f.write(' '.join(args) + '\\n')\n"
+            "if 'storage' in args and 'ls' in args:\n"
+            "    pat = args[-1]\n"
+            "    if 'results.ltm-20261128120000-654b01c1.' in pat:\n"
+            "        if pat.endswith('.xml'):\n"
+            "            print('gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.xml')\n"
+            "        else:\n"
+            "            print('gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.tar.xz')\n"
+            "        sys.exit(0)\n"
+            "    if 'results.old-run.' in pat:\n"
+            "        print('gs://test-bucket/results/results.old-run.6.6.0.tar.xz')\n"
+            "        sys.exit(0)\n"
+            "    sys.exit(1)\n"
+            "if 'storage' in args and 'rm' in args:\n"
+            "    target = args[-1]\n"
+            "    if target.endswith('results.old-run.6.6.0.xml'):\n"
+            "        sys.stderr.write('ERROR: matched no objects: ' + target + '\\n')\n"
+            "        sys.exit(1)\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n" % log_path
+        )
+        base_env = make_cli_env(tmp, {"sharders": [], "watchers": [], "bisectors": []}, gcloud_script)
+        base_env.pop("GCE_UPLOAD_SUMMARY", None)
+
+        def run_rm(cli_args, extra_env=None):
+            if os.path.exists(log_path):
+                os.remove(log_path)
+            env = dict(base_env)
+            if extra_env:
+                env.update(extra_env)
+            p = subprocess.run(
+                [GCE_XFSTESTS] + list(cli_args),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            calls = open(log_path).read().splitlines() if os.path.exists(log_path) else []
+            rm_targets = [c.split()[-1] for c in calls if "storage rm" in c]
+            return p, rm_targets
+
+        # Bare LTM ID removes both tarball and companion XML, but not summary.
+        p, rm_targets = run_rm(["rm-results", "20261128120000-654b01c1"])
+        check(p.returncode == 0 and p.stderr == "", (p.returncode, p.stdout, p.stderr))
+        check(
+            rm_targets == [
+                "gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.tar.xz",
+                "gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.xml",
+            ],
+            rm_targets,
+        )
+
+        # With GCE_UPLOAD_SUMMARY set, also removes the summary text object.
+        p, rm_targets = run_rm(
+            ["rm-results", "20261128120000-654b01c1"],
+            extra_env={"GCE_UPLOAD_SUMMARY": "yes"},
+        )
+        check(p.returncode == 0 and p.stderr == "", (p.returncode, p.stdout, p.stderr))
+        check(
+            rm_targets == [
+                "gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.tar.xz",
+                "gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.xml",
+                "gs://test-bucket/results/summary.ltm-20261128120000-654b01c1.6.12.0.txt",
+            ],
+            rm_targets,
+        )
+
+        # Missing companion XML (e.g. older run) is ignored without error noise.
+        p, rm_targets = run_rm(["rm-results", "old-run"])
+        check(p.returncode == 0 and p.stderr == "", (p.returncode, p.stdout, p.stderr))
+        check(
+            rm_targets == [
+                "gs://test-bucket/results/results.old-run.6.6.0.tar.xz",
+                "gs://test-bucket/results/results.old-run.6.6.0.xml",
+            ],
+            rm_targets,
+        )
+
+        # Explicit XML object is removed once without companion/summary attempts.
+        p, rm_targets = run_rm(
+            ["rm-results", "results.ltm-20261128120000-654b01c1.6.12.0.xml"],
+            extra_env={"GCE_UPLOAD_SUMMARY": "yes"},
+        )
+        check(p.returncode == 0 and p.stderr == "", (p.returncode, p.stdout, p.stderr))
+        check(
+            rm_targets == [
+                "gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.xml",
+            ],
+            rm_targets,
+        )
+
+        # Non-results tarball via rm-gcs is removed once without XML/summary probes.
+        p, rm_targets = run_rm(
+            ["rm-gcs", "gs://test-bucket/other/archive.tar.xz"],
+            extra_env={"GCE_UPLOAD_SUMMARY": "yes"},
+        )
+        check(p.returncode == 0 and p.stderr == "", (p.returncode, p.stdout, p.stderr))
+        check(
+            rm_targets == ["gs://test-bucket/other/archive.tar.xz"],
+            rm_targets,
+        )
+
+        # Earlier "results." path components are preserved when deriving summary URI.
+        p, rm_targets = run_rm(
+            ["rm-results", "gs://results.bucket/results.sub/results.run1.6.18.0.tar.xz"],
+            extra_env={"GCE_UPLOAD_SUMMARY": "yes"},
+        )
+        check(p.returncode == 0 and p.stderr == "", (p.returncode, p.stdout, p.stderr))
+        check(
+            rm_targets == [
+                "gs://results.bucket/results.sub/results.run1.6.18.0.tar.xz",
+                "gs://results.bucket/results.sub/results.run1.6.18.0.xml",
+                "gs://results.bucket/results.sub/summary.run1.6.18.0.txt",
+            ],
+            rm_targets,
+        )
+
+        # --no-action prints both tarball and XML rm commands without executing rm.
+        p, rm_targets = run_rm(["--no-action", "rm-results", "20261128120000-654b01c1"])
+        check(p.returncode == 0, (p.returncode, p.stdout, p.stderr))
+        check(rm_targets == [], rm_targets)
+        check(
+            "storage rm gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.tar.xz"
+            in p.stdout,
+            p.stdout,
+        )
+        check(
+            "storage rm gs://test-bucket/results/results.ltm-20261128120000-654b01c1.6.12.0.xml"
+            in p.stdout,
+            p.stdout,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Offline tests for gce-ltm-info")
     parser.add_argument("--list", action="store_true", help="List tests and exit")

@@ -592,12 +592,17 @@ case "$1" in
 	do
 	    do_get_results_uri "$i"
 	    gcs_rm "$URI"
-	    if test -n "$GCE_UPLOAD_SUMMARY"
-	    then
-		URI=$(echo $URI | sed -e "s;results\.;summary.;" | \
-		    sed -e "s;\.tar\.xz;.txt;")
-		gcs_rm "$URI" 2> /dev/null
-	    fi
+	    case "$URI" in
+		*/results.*.tar.xz)
+		    gcs_rm "${URI%.tar.xz}.xml" 2> /dev/null
+		    if test -n "$GCE_UPLOAD_SUMMARY"
+		    then
+			summary_uri="${URI%/*}/summary.${URI##*/results.}"
+			summary_uri="${summary_uri%.tar.xz}.txt"
+			gcs_rm "$summary_uri" 2> /dev/null
+		    fi
+		    ;;
+	    esac
 	done
 	exit 0
 	;;

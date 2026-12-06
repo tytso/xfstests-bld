@@ -141,8 +141,9 @@ and LTM), comma-separated group splitting, `--no-group-check` and
 `ltm-info/test_ltm_info.py` runs offline unit and CLI integration tests
 for `gce-xfstests ltm-info` (`run-fstests/util/gce-ltm-info`, CLI option
 parsing, `--raw`, per-shard monitor timeouts and `last anomaly:` lines
-in `-l` mode, version-skew fallbacks, 80-column formatting, and the
-`get-results` bare LTM test ID fallback).
+in `-l` mode, version-skew fallbacks, 80-column formatting, the
+`get-results` bare LTM test ID fallback, and `rm-results` companion
+JUnit XML/summary deletion).
 
 `ltm-info/test_ltm_submit.py` runs offline tests for `gce-xfstests ltm`
 and `gce-xfstests kcs` request output (`run-fstests/util/gce-ltm-funcs`
