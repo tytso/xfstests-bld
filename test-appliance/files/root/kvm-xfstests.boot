@@ -169,13 +169,19 @@ if test -n "$DO_BLKTESTS"
 then
     if test -n "$RUN_ON_GCE"
     then
-	/usr/local/lib/gce-setup || /usr/local/lib/gce-logger "gce-setup failed ($?)"
-	test -f /run/test-env && . /run/test-env
-	/root/runblktests.sh --run-once >> /results/runtests.log 2>&1 || \
-	    echo "runblktests.sh exited with status $?" >> /results/runtests.log
-
-	/usr/local/lib/gce-logger tests complete
-	script -c "/bin/bash -vx /usr/local/sbin/gce-shutdown" /dev/console
+	if ! /usr/local/lib/gce-setup || test -f /run/gce-setup-error ; then
+	    setup_err="gce-setup failed"
+	    test -s /run/gce-setup-error && setup_err="$(cat /run/gce-setup-error)"
+	    /usr/local/lib/gce-logger "setup error: $setup_err"
+	    mkdir -p /results
+	    echo "SETUP ERROR: $setup_err" >> /results/runtests.log
+	else
+	    test -f /run/test-env && . /run/test-env
+	    /root/runblktests.sh --run-once >> /results/runtests.log 2>&1 || \
+		echo "runblktests.sh exited with status $?" >> /results/runtests.log
+	    /usr/local/lib/gce-logger tests complete
+	fi
+	script -c "/bin/bash -vx /usr/local/sbin/gce-shutdown" /dev/console || true
 	/bin/rm -f /run/gce-finalize-wait
     else
 	if test -b /dev/vdh ; then
@@ -193,12 +199,19 @@ elif test -n "$FSTESTCFG" -a -n "$FSTESTSET"
 then
     if test -n "$RUN_ON_GCE"
     then
-	/usr/local/lib/gce-setup || /usr/local/lib/gce-logger "gce-setup failed ($?)"
-	test -f /run/test-env && . /run/test-env
-	/root/runtests.sh --run-once >> /results/runtests.log 2>&1 || \
-	    echo "runtests.sh exited with status $?" >> /results/runtests.log
-
-	/usr/local/lib/gce-logger tests complete
+	if ! /usr/local/lib/gce-setup || test -f /run/gce-setup-error ; then
+	    setup_err="gce-setup failed"
+	    test -s /run/gce-setup-error && setup_err="$(cat /run/gce-setup-error)"
+	    /usr/local/lib/gce-logger "setup error: $setup_err"
+	    test -f /run/test-env && . /run/test-env
+	    mkdir -p /results
+	    /usr/local/lib/gce-record-setup-error "$setup_err" >> /results/runtests.log 2>&1 || true
+	else
+	    test -f /run/test-env && . /run/test-env
+	    /root/runtests.sh --run-once >> /results/runtests.log 2>&1 || \
+		echo "runtests.sh exited with status $?" >> /results/runtests.log
+	    /usr/local/lib/gce-logger tests complete
+	fi
 	/bin/rm -f /run/gce-finalize-wait
     else
 	if test -b /dev/vdh ; then
@@ -222,9 +235,15 @@ else
 	then
 	    # If we kexec'ed into a test kernel, we probably want to
 	    # run tests, so set up the scratch volumes
-	    /usr/local/lib/gce-setup
-	    . /run/test-env
-	    /usr/local/lib/gce-logger setup complete
+	    if /usr/local/lib/gce-setup ; then
+		. /run/test-env
+		/usr/local/lib/gce-logger setup complete
+	    else
+		test -f /run/test-env && . /run/test-env
+		setup_err="gce-setup failed"
+		test -s /run/gce-setup-error && setup_err="$(cat /run/gce-setup-error)"
+		/usr/local/lib/gce-logger "setup error: $setup_err"
+	    fi
 	else
 	    /usr/local/lib/gce-add-metadata "kernel_version=$(uname -a)" &
 	fi

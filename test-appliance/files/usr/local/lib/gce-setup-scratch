@@ -21,6 +21,27 @@ parse_size_gb() {
     fi
 }
 
+extract_gcloud_error() {
+    local err_file="$1"
+    local detail=""
+    detail=$(sed -n 's/^[[:space:]]*-[[:space:]]\+//p' "$err_file" | head -n 1)
+    if test -z "$detail" ; then
+	detail=$(grep -m1 '^ERROR:' "$err_file" | sed 's/^ERROR:[[:space:]]*//')
+    fi
+    if test -z "$detail" ; then
+	detail=$(grep -m1 '[^[:space:]]' "$err_file")
+    fi
+    printf '%s' "$detail" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
+}
+
+fail_scratch_setup() {
+    local msg="$1"
+    mkdir -p "$RUN_DIR"
+    printf '%s\n' "$msg" > "$RUN_DIR/gce-setup-error"
+    logger -s "$msg"
+    exit 1
+}
+
 logger -i "Entered setup scratch"
 
 set -vx
@@ -105,6 +126,7 @@ then
 	fi
 	if test -n "$Z2" ; then
 	    CREATE_FLAG="--region $REGION --replica-zones=${ZONE},${Z2}"
+	    DELETE_FLAG="--region $REGION"
 	else
 	    SCOPE=zonal
 	fi
@@ -112,21 +134,44 @@ then
 
     if test "$SCOPE" = "zonal" ; then
 	CREATE_FLAG="--zone $ZONE"
+	DELETE_FLAG="--zone $ZONE"
     fi
 
-    gcloud compute -q disks create "$SCRATCH_DSK" \
-	--size "${SIZE}" --type "${TYPE}" $CREATE_FLAG
-    gcloud compute -q instances attach-disk ${instance} \
+    gcloud_err=$(mktemp)
+    if ! gcloud compute -q disks create "$SCRATCH_DSK" \
+	--size "${SIZE}" --type "${TYPE}" $CREATE_FLAG 2>"$gcloud_err"
+    then
+	rc=$?
+	cat "$gcloud_err" >&2
+	reason=$(extract_gcloud_error "$gcloud_err")
+	rm -f "$gcloud_err"
+	fail_scratch_setup "Failed to create scratch disk $SCRATCH_DSK (${TYPE}, ${SIZE}): ${reason:-exit status $rc}"
+    fi
+    if test -s "$gcloud_err" ; then
+	cat "$gcloud_err" >&2
+    fi
+    if ! gcloud compute -q instances attach-disk ${instance} \
 	--disk "$SCRATCH_DSK" \
-	--device-name scratch --zone "$ZONE" --disk-scope "$SCOPE"
+	--device-name scratch --zone "$ZONE" --disk-scope "$SCOPE" 2>"$gcloud_err"
+    then
+	rc=$?
+	cat "$gcloud_err" >&2
+	reason=$(extract_gcloud_error "$gcloud_err")
+	rm -f "$gcloud_err"
+	gcloud compute -q disks delete "$SCRATCH_DSK" $DELETE_FLAG || true
+	fail_scratch_setup "Failed to attach scratch disk $SCRATCH_DSK: ${reason:-exit status $rc}"
+    fi
+    if test -s "$gcloud_err" ; then
+	cat "$gcloud_err" >&2
+    fi
+    rm -f "$gcloud_err"
     gcloud compute -q instances set-disk-auto-delete ${instance} \
 	--auto-delete --device-name scratch --zone "$ZONE" &
 fi
 
 if ! test -e $CREATED_SCRATCH_DEV
 then
-    logger -s "Couldn't create or find the scratch disk!"
-    exit 1
+    fail_scratch_setup "Couldn't create or find the scratch disk!"
 fi
 
 if test -f "$RUN_DIR/do_blktests" ; then

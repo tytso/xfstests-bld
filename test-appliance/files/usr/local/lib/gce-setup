@@ -63,6 +63,7 @@ fi
 
 run_hooks pre-setup
 
+rm -f "${RUN_DIR:-/run}/gce-setup-error"
 /usr/local/lib/gce-logger disk setup
 echo "$ORIG_CMDLINE" | base64 -d > /var/www/cmdline
 
@@ -160,6 +161,10 @@ then
     systemctl restart rsyslog.service
     dmesg >& /results/dmesg
     cp /var/log/syslog /results/setup-syslog
+fi
+
+if test -f "${RUN_DIR:-/run}/gce-setup-error" ; then
+    exit 1
 fi
 
 gcloud compute -q instances set-disk-auto-delete ${instance} \

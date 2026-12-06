@@ -1,0 +1,71 @@
+#!/bin/bash
+#
+# Record a fatal GCE setup error (e.g., failed scratch disk creation) into
+# xUnit results and summary report so gce-shutdown uploads clear diagnostics
+# without attempting to run xfstests.
+
+API_MAJOR=1
+API_MINOR=5
+if test -f "${GCE_FUNCS:-/usr/local/lib/gce-funcs}" ; then
+    . "${GCE_FUNCS:-/usr/local/lib/gce-funcs}"
+fi
+. "${TEST_CONFIG:-/root/test-config}"
+. "${RUNTESTS_UTILS:-/root/runtests_utils}"
+
+setup_err="${1:-}"
+if test -z "$setup_err" -a -s "$RUN_DIR/gce-setup-error" ; then
+    setup_err="$(cat "$RUN_DIR/gce-setup-error")"
+fi
+if test -z "$setup_err" ; then
+    setup_err="gce-setup failed"
+fi
+
+echo "SETUP ERROR: $setup_err"
+logger "SETUP ERROR: $setup_err"
+
+if test -n "$FSTESTAPI" ; then
+    runtests_setup --run-once
+else
+    RUN_ONCE=yes
+    mkdir -p "$RESULTS"
+    : > "$RUNSTATS"
+fi
+
+touch "$RESULTS/fstest-completed"
+
+recorded=0
+while test -n "$FSTESTCFG"
+do
+    RESULT_BASE=
+    get_one_fs_config "$FS_CFG_ROOT"
+    cfg_rc=$?
+    if test "$cfg_rc" -eq 3 ; then
+	continue
+    elif test "$cfg_rc" -eq 2 ; then
+	break
+    fi
+    fsconfig="$FS_PREFIX$FS/$TC"
+    if test -z "$FS" -o -z "$TC" ; then
+	fsconfig="${FSTESTTYP:-setup}/setup"
+    fi
+    record_config_error "$setup_err" "$fsconfig"
+    recorded=1
+done
+
+if test "$recorded" -eq 0 ; then
+    FS="${FSTESTTYP:-setup}"
+    TC="setup"
+    FS_PREFIX=
+    RESULT_BASE=
+    record_config_error "$setup_err" "$FS/$TC"
+fi
+
+"$BIN_DIR/gen_results_summary" "$RESULTS" \
+    --merge_file "$MERGED_XML" \
+    --output_file "$RESULTS/report" \
+    --check_failure || true
+
+echo "-------------------- Summary report"
+if test -f "$RESULTS/report" ; then
+    cat "$RESULTS/report"
+fi
