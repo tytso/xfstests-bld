@@ -87,27 +87,142 @@ function xfs_disable_mkfs_defaults()
     fi
 }
 
+function xfs_select_auto_mkfs_config()
+{
+    local cfg_dir="${1:-$FS_CFG_ROOT}"
+    local real_mkfs ver_out ver_pair xfs_major xfs_minor
+    local k_code x_code eff_code
+    local dir f base c_maj c_min c_code
+    local any_lts="" oldest_code=-1 oldest_name=""
+    local best_code=-1 best_name="" best_file=""
+    local LINUX_VERSION_MAJOR="" LINUX_VERSION_MINOR=""
+
+    XFS_AUTO_MKFS_CONFIG_NAME=
+    XFS_AUTO_MKFS_CONFIG_FILE=
+
+    if test ! -r "$RUN_DIR/version_info.sh" ; then
+	return 0
+    fi
+    . "$RUN_DIR/version_info.sh"
+    if ! [[ "$LINUX_VERSION_MAJOR" =~ ^[0-9]+$ ]] || \
+       ! [[ "$LINUX_VERSION_MINOR" =~ ^[0-9]+$ ]] ; then
+	CONFIG_ERR_REASON="Failed to parse kernel version from $RUN_DIR/version_info.sh"
+	return 1
+    fi
+
+    real_mkfs="$(xfs_real_mkfs_bin)"
+    if test ! -x "$real_mkfs" ; then
+	CONFIG_ERR_REASON="mkfs.xfs binary $real_mkfs not found"
+	return 1
+    fi
+    ver_out=$("$real_mkfs" -V 2>/dev/null || true)
+    ver_pair=$(echo "$ver_out" | sed -n -E 's/.*version[[:space:]]+([0-9]+)\.([0-9]+).*/\1 \2/p' | head -n 1)
+    if test -z "$ver_pair" ; then
+	CONFIG_ERR_REASON="Failed to determine mkfs.xfs version from $real_mkfs -V"
+	return 1
+    fi
+    xfs_major=${ver_pair%% *}
+    xfs_minor=${ver_pair#* }
+
+    k_code=$(( 10#$LINUX_VERSION_MAJOR * 10000 + 10#$LINUX_VERSION_MINOR ))
+    x_code=$(( 10#$xfs_major * 10000 + 10#$xfs_minor ))
+    if test "$k_code" -ge "$x_code" ; then
+	return 0
+    fi
+
+    if ! ("$real_mkfs" 2>&1 || true) | grep -q 'defaults=' ; then
+	CONFIG_ERR_REASON="mkfs.xfs ($real_mkfs) does not support -c defaults= (requires xfsprogs >= v7.2.0)"
+	return 1
+    fi
+
+    eff_code=$k_code
+    # 5.14 is an honorary 5.15 for RHEL 9 and SLES 15 SP4+
+    if test "$((10#$LINUX_VERSION_MAJOR))" -eq 5 -a "$((10#$LINUX_VERSION_MINOR))" -eq 14 ; then
+	eff_code=$(( 5 * 10000 + 15 ))
+    fi
+
+    for dir in "$cfg_dir/xfs/mkfs_cfg" "$XFSTESTS_DIR/share/xfsprogs/mkfs" ; do
+	test -d "$dir" || continue
+	for f in "$dir"/lts_*.conf ; do
+	    test -f "$f" || continue
+	    base="${f##*/}"
+	    if [[ "$base" =~ ^lts_([0-9]+)\.([0-9]+)\.conf$ ]] ; then
+		c_maj=$((10#${BASH_REMATCH[1]}))
+		c_min=$((10#${BASH_REMATCH[2]}))
+		c_code=$(( c_maj * 10000 + c_min ))
+		any_lts=yes
+		if test "$oldest_code" -lt 0 -o "$c_code" -lt "$oldest_code" ; then
+		    oldest_code=$c_code
+		    oldest_name="${base%.conf}"
+		fi
+		if test "$c_code" -le "$eff_code" -a "$c_code" -gt "$best_code" ; then
+		    best_code=$c_code
+		    best_name="${base%.conf}"
+		    best_file="$f"
+		fi
+	    fi
+	done
+    done
+
+    if test -z "$any_lts" ; then
+	CONFIG_ERR_REASON="No XFS lts_*.conf files found in $XFSTESTS_DIR/share/xfsprogs/mkfs (rebuild xfstests.tar.gz with xfsprogs >= v7.2.0)"
+	return 1
+    fi
+    if test -z "$best_file" ; then
+	CONFIG_ERR_REASON="No XFS LTS mkfs config for kernel ${LINUX_VERSION_MAJOR}.${LINUX_VERSION_MINOR} (oldest available: $oldest_name); pass --mkfs-config explicitly"
+	return 1
+    fi
+    XFS_AUTO_MKFS_CONFIG_NAME="$best_name"
+    XFS_AUTO_MKFS_CONFIG_FILE="$best_file"
+    return 0
+}
+
 function xfs_setup_mkfs_defaults()
 {
     local cfg_dir="${1:-$FS_CFG_ROOT}"
     local cfg_file=""
 
-    if test -z "$MKFS_CONFIG" ; then
+    if test -n "$MKFS_CONFIG_GLOBAL_ERR" ; then
+	CONFIG_ERR_REASON="$MKFS_CONFIG_GLOBAL_ERR"
+	return 1
+    fi
+    if test "$MKFS_CONFIG" = "none" ; then
+	MKFS_CONFIG_FILE=
+	MKFS_CONFIG_NAME=
 	return 0
     fi
-    cfg_file="$(find_fs_mkfs_config_file xfs "$MKFS_CONFIG" "$cfg_dir")"
-    if test -n "$cfg_file" ; then
-	MKFS_CONFIG_FILE="$cfg_file"
-	MKFS_CONFIG_NAME="$MKFS_CONFIG"
-	xfs_enable_mkfs_defaults "$cfg_file"
-	return $?
-    fi
-    case "$MKFS_CONFIG" in
-	lts_*)
+    if test -n "$MKFS_CONFIG" ; then
+	cfg_file="$(find_fs_mkfs_config_file xfs "$MKFS_CONFIG" "$cfg_dir")"
+	if test -n "$cfg_file" ; then
+	    MKFS_CONFIG_FILE="$cfg_file"
+	    MKFS_CONFIG_NAME="$MKFS_CONFIG"
+	    xfs_enable_mkfs_defaults "$cfg_file"
+	    return $?
+	fi
+	local other_found="" other_f
+	for other_f in "$cfg_dir"/*/mkfs_cfg/"$MKFS_CONFIG.conf" ; do
+	    if test -f "$other_f" ; then
+		other_found=yes
+		break
+	    fi
+	done
+	if test -z "$other_found" ; then
 	    CONFIG_ERR_REASON="XFS mkfs config $MKFS_CONFIG.conf not found in $cfg_dir/xfs/mkfs_cfg or $XFSTESTS_DIR/share/xfsprogs/mkfs"
 	    return 1
-	    ;;
-    esac
+	fi
+    fi
+
+    if ! xfs_select_auto_mkfs_config "$cfg_dir" ; then
+	return 1
+    fi
+    if test -n "$XFS_AUTO_MKFS_CONFIG_FILE" ; then
+	MKFS_CONFIG_FILE="$XFS_AUTO_MKFS_CONFIG_FILE"
+	MKFS_CONFIG_NAME="$XFS_AUTO_MKFS_CONFIG_NAME"
+	xfs_enable_mkfs_defaults "$MKFS_CONFIG_FILE"
+	return $?
+    fi
+    MKFS_CONFIG_FILE=
+    MKFS_CONFIG_NAME=
     return 0
 }
 
@@ -127,7 +242,7 @@ function get_fs_config()
     fi
     MKFS_CONFIG_FILE=
     MKFS_CONFIG_NAME=
-    if test -n "$MKFS_CONFIG" ; then
+    if test -n "$MKFS_CONFIG" -a "$MKFS_CONFIG" != "none" ; then
 	MKFS_CONFIG_FILE="$(find_fs_mkfs_config_file "$fs" "$MKFS_CONFIG" "$cfg_dir")"
 	if test -n "$MKFS_CONFIG_FILE" ; then
 	    MKFS_CONFIG_NAME="$MKFS_CONFIG"
@@ -223,6 +338,11 @@ function get_one_fs_config() {
 	. "$cfg_dir/$FS/cfg/$TC"
     else
 	CONFIG_ERR_REASON="Unknown configuration $FS_PREFIX$FS/$TC"
+	echo "$CONFIG_ERR_REASON"
+	return 1
+    fi
+    if test -n "$MKFS_CONFIG_GLOBAL_ERR" ; then
+	CONFIG_ERR_REASON="$MKFS_CONFIG_GLOBAL_ERR"
 	echo "$CONFIG_ERR_REASON"
 	return 1
     fi
@@ -592,47 +712,6 @@ function gen_version_files ()
     echo LINUX_VERSION_SUBLEVEL=$sublevel >> $vi_sh
     test -n "$FS" && echo FS_CFG=$FS >> $vi_sh
     test -n "$TC" && echo TEST_CFG=$TC >> $vi_sh
-}
-
-function set_mkfs_config
-{
-    . "$RUN_DIR/version_info.sh"
-    case "$LINUX_VERSION_MAJOR" in
-	4)
-	    case "$LINUX_VERSION_MINOR" in
-		19)
-		    MKFS_CONFIG=lts_4.19
-		    ;;
-	    esac
-	    ;;
-	5)
-	    case "$LINUX_VERSION_MINOR" in
-		4)
-		    MKFS_CONFIG=lts_5.4
-		    ;;
-		10)
-		    MKFS_CONFIG=lts_5.10
-		    ;;
-		14|15)
-		    # 5.14 is an honorary 5.15 for RHEL 9 and SLES 15 SP4+
-		    MKFS_CONFIG=lts_5.15
-		    ;;
-	    esac
-	    ;;
-	6)
-	    case "$LINUX_VERSION_MINOR" in
-		1)
-		    MKFS_CONFIG=lts_6.1
-		    ;;
-		6)
-		    MKFS_CONFIG=lts_6.6
-		    ;;
-		12)
-		    MKFS_CONFIG=lts_6.12
-		    ;;
-	    esac
-	    ;;
-    esac
 }
 
 function clear_pool_devs ()

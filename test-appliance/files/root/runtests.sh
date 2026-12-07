@@ -81,9 +81,8 @@ while [ "$1" != "" ]; do
 done
 
 gen_version_files
-if test -z "$MKFS_CONFIG" ; then
-    set_mkfs_config
-else
+MKFS_CONFIG_GLOBAL_ERR=
+if test -n "$MKFS_CONFIG" -a "$MKFS_CONFIG" != "none" ; then
     mkfs_cfg_found=
     for i in "$FS_CFG_ROOT"/*/mkfs_cfg/"$MKFS_CONFIG.conf" \
 	     "$XFSTESTS_DIR/share/xfsprogs/mkfs/$MKFS_CONFIG.conf" ; do
@@ -93,8 +92,9 @@ else
 	fi
     done
     if test -z "$mkfs_cfg_found" ; then
+	MKFS_CONFIG_GLOBAL_ERR="mkfs_config $MKFS_CONFIG does not exist"
 	echo " "
-	echo "mkfs_config ""$MKFS_CONFIG"" does not exist!"
+	echo "$MKFS_CONFIG_GLOBAL_ERR!"
 	echo " "
     fi
 fi
@@ -107,7 +107,19 @@ if ! get_fs_config "$FSTESTTYP" "$FS_CFG_ROOT" ; then
     echo "$PRIMARY_FS_ERR"
 fi
 
-if test -z "$PRIMARY_FS_ERR" -a -b "$PRI_TST_DEV" -a -z "$MKFS_CONFIG" ; then
+PRI_TST_SKIP_MKFS_CFG="$MKFS_CONFIG_FILE"
+if test -z "$PRIMARY_FS_ERR" -a -z "$MKFS_CONFIG_GLOBAL_ERR" -a \
+	"$FSTESTTYP" = "xfs" -a "$MKFS_CONFIG" != "none" -a \
+	-z "$PRI_TST_SKIP_MKFS_CFG" ; then
+    if xfs_select_auto_mkfs_config "$FS_CFG_ROOT" ; then
+	PRI_TST_SKIP_MKFS_CFG="$XFS_AUTO_MKFS_CONFIG_FILE"
+    else
+	PRI_TST_SKIP_MKFS_CFG="error"
+    fi
+fi
+
+if test -z "$PRIMARY_FS_ERR" -a -z "$MKFS_CONFIG_GLOBAL_ERR" -a \
+	-b "$PRI_TST_DEV" -a -z "$PRI_TST_SKIP_MKFS_CFG" ; then
     if test "$(blkid -s TYPE -o value ""$PRI_TST_DEV"")" != "$FSTESTTYP"; then
 	format_filesystem "$PRI_TST_DEV" "$DEFAULT_MKFS_OPTIONS"
 	ret="$?"
@@ -228,7 +240,7 @@ do
 		export TEST_DIR=$LG_TST_MNT
 	    else
 		if test "$FSTESTTYP" = "$FS" -a \
-			-z "$MKFS_CONFIG" -a \
+			-z "$MKFS_CONFIG_FILE" -a \
 			-b "$PRI_TST_DEV" -a \
 			"$DEFAULT_MKFS_OPTIONS" = "$(get_mkfs_opts)"
 		then
@@ -386,6 +398,8 @@ do
 	echo TEST_RTDEV: $TEST_RTDEV >> "$RESULT_BASE/config"
 	if test -n "$MKFS_CONFIG_FILE" ; then
 	   echo MKFS_CONFIG: "${MKFS_CONFIG_NAME:-$MKFS_CONFIG}" >> "$RESULT_BASE/config"
+	elif test "$MKFS_CONFIG" = "none" ; then
+	   echo MKFS_CONFIG: none >> "$RESULT_BASE/config"
 	fi
 	if test -n "$XFS_MKFS_DEFAULTS_FILE" -a -f "$XFS_MKFS_DEFAULTS_FILE" ; then
 	   cp "$XFS_MKFS_DEFAULTS_FILE" "$RESULT_BASE/mkfs-defaults.conf"
