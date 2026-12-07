@@ -11,6 +11,8 @@ files from GCS and unpacks them to a local directory.
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -37,6 +39,7 @@ type shardGCEClient interface {
 	StartVM(projID string, zone string, instance string) error
 	ResetVM(projID string, zone string, instance string) error
 	SetMetadata(projID string, zone string, instance string, metadata *compute.Metadata) error
+	SetDiskAutoDelete(projID string, zone string, instance string, deviceName string, autoDelete bool) error
 	DeleteInstance(projID string, zone string, instance string) error
 	GetFileNames(prefix string) ([]string, error)
 	DeleteFiles(prefix string) (int, error)
@@ -141,6 +144,8 @@ type ShardWorker struct {
 	serialOutputPath   string
 	resultsName        string
 	unpackedResultsDir string
+
+	abortDeleteOnce sync.Once
 }
 
 var (
@@ -304,12 +309,34 @@ func (shard *ShardWorker) releaseQuota() {
 	}
 }
 
+func (shard *ShardWorker) isAborted() bool {
+	if ltmLifecycle.IsAborting() {
+		return true
+	}
+	return shard.sharder != nil && shard.sharder.isAborted()
+}
+
+func (shard *ShardWorker) abortDeleteVM() {
+	shard.abortDeleteOnce.Do(func() {
+		gce := shard.gceClient()
+		if gce == nil || shard.sharder == nil {
+			return
+		}
+		abortDeleteTestVM(gce, shard.sharder.projID, shard.zone, shard.name, shard.log)
+	})
+}
+
 // Run issues the gce-xfstests command to launch a test VM and monitor its running status.
 func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 	defer wg.Done()
 	defer shard.releaseQuota()
 	defer shard.markDone()
 	defer shard.exit()
+
+	if shard.isAborted() {
+		shard.setStatusAndResult("aborted by LTM shutdown", server.Error)
+		return
+	}
 
 	shard.log.WithField("shardInfo", shard.Info()).Debug("Starting shard")
 	shard.setStatus("launching")
@@ -319,8 +346,18 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 
 	cmd := exec.Command(shard.args[0], shard.args[1:]...)
 	shard.log.WithField("cmd", cmd.String()).Info("Launching test VM")
-	err = check.LimitedRun(cmd, execWorkDir, check.EmptyEnv, file, file)
+	err = check.LimitedRunContext(ltmLifecycle.AbortContext(), cmd, execWorkDir, check.EmptyEnv, file, file)
 	file.Close()
+
+	if shard.isAborted() {
+		if !errors.Is(err, context.Canceled) {
+			// Launch command already started; delete the VM if it was created.
+			shard.abortDeleteVM()
+		}
+		shard.setStatusAndResult("aborted by LTM shutdown", server.Error)
+		shard.log.Info("Shard aborted during launch")
+		return
+	}
 
 	if err != nil {
 		shard.releaseQuota()
@@ -334,6 +371,12 @@ func (shard *ShardWorker) Run(wg *sync.WaitGroup) {
 	} else {
 		shard.markVMMaterialized()
 		shard.monitor()
+		if shard.isAborted() {
+			shard.abortDeleteVM()
+			shard.setStatusAndResult("aborted by LTM shutdown", server.Error)
+			shard.log.Info("Shard aborted; skipping result collection")
+			return
+		}
 		shard.finish()
 	}
 	shard.log.Info("Existing shard process")
@@ -424,12 +467,25 @@ func (shard *ShardWorker) monitor() {
 		monitorStart: monitorStart,
 	}
 
+	abortCh := ltmLifecycle.AbortContext().Done()
+
 	// Stagger concurrent shards across one monitorInterval so GCE read API
 	// calls do not synchronize into periodic bursts.
 	if jitter := time.Duration(rand.Int63n(int64(monitorInterval))); jitter > 0 {
-		time.Sleep(jitter)
+		jTimer := time.NewTimer(jitter)
+		select {
+		case <-abortCh:
+			jTimer.Stop()
+			shard.abortDeleteVM()
+			return
+		case <-jTimer.C:
+		}
 	}
 
+	if shard.isAborted() {
+		shard.abortDeleteVM()
+		return
+	}
 	if shard.monitorStep(state, time.Now()) {
 		return
 	}
@@ -437,9 +493,19 @@ func (shard *ShardWorker) monitor() {
 	ticker := time.NewTicker(monitorInterval)
 	defer ticker.Stop()
 
-	for now := range ticker.C {
-		if shard.monitorStep(state, now) {
+	for {
+		select {
+		case <-abortCh:
+			shard.abortDeleteVM()
 			return
+		case now := <-ticker.C:
+			if shard.isAborted() {
+				shard.abortDeleteVM()
+				return
+			}
+			if shard.monitorStep(state, now) {
+				return
+			}
 		}
 	}
 }

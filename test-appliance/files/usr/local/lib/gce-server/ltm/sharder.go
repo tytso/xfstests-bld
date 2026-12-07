@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"thunk.org/gce-server/util/check"
@@ -106,6 +108,12 @@ type ShardScheduler struct {
 	gceShardingOverride shardingGCEClient
 	quotaLedgerOverride *quotaLedger
 	shards              []*ShardWorker
+
+	aborted     atomic.Bool
+	runStarted  atomic.Bool
+	runDone     chan struct{}
+	runDoneOnce sync.Once
+	noticeOnce  sync.Once
 }
 
 // sharderMap indexes sharders by testID.
@@ -330,6 +338,10 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 
 	if c.ExtraOptions != nil && c.ExtraOptions.Requester == server.KCSBisectStep {
 		sharder.reportKCS = true
+	}
+
+	if ltmLifecycle.IsAborting() {
+		return nil, errLTMAborted
 	}
 
 	sharderLock.Lock()
@@ -629,10 +641,49 @@ func getConfigs(origCmd string, opts parser.Options) ([]string, []string, error)
 	return validArgs, configStrings, nil
 }
 
+func (sharder *ShardScheduler) isAborted() bool {
+	if ltmLifecycle.IsAborting() {
+		return true
+	}
+	return sharder.aborted.Load()
+}
+
+func (sharder *ShardScheduler) ensureRunDone() chan struct{} {
+	sharder.mu.Lock()
+	defer sharder.mu.Unlock()
+	if sharder.runDone == nil {
+		sharder.runDone = make(chan struct{})
+	}
+	return sharder.runDone
+}
+
+func (sharder *ShardScheduler) markRunDone() {
+	ch := sharder.ensureRunDone()
+	sharder.runDoneOnce.Do(func() {
+		close(ch)
+	})
+}
+
+func (sharder *ShardScheduler) sendAbortNoticeOnce() {
+	sharder.noticeOnce.Do(func() {
+		if sharder.reportKCS {
+			// Bisection step: KCS sends a single notice for the bisection.
+			return
+		}
+		subject := fmt.Sprintf("xfstests LTM run %s aborted by LTM shutdown", sharder.testID)
+		body := fmt.Sprintf("LTM test run %s was aborted because the LTM server was shut down with --abort.\n", sharder.testID)
+		sendLTMAbortNotice(sharder.log, sharder.reportFailReceiver, subject, body)
+	})
+}
+
 // Run starts all the shards in a separate go routine.
 func (sharder *ShardScheduler) Run() {
 	sharder.log.Debug("Starting sharder")
 	var wg sync.WaitGroup
+
+	sharder.ensureRunDone()
+	sharder.runStarted.Store(true)
+	defer sharder.markRunDone()
 
 	defer logging.CloseLog(sharder.log)
 
@@ -643,16 +694,30 @@ func (sharder *ShardScheduler) Run() {
 	defer sharder.clean()
 
 	if sharder.reportKCS {
-		defer sharder.sendKCSReport()
+		defer func() {
+			if !sharder.isAborted() {
+				sharder.sendKCSReport()
+			}
+		}()
 	}
 
-	defer sharder.sendWatcherResult()
+	defer func() {
+		if !sharder.isAborted() {
+			sharder.sendWatcherResult()
+		}
+	}()
 
 	for _, shard := range sharder.shards {
 		wg.Add(1)
 		go shard.Run(&wg)
 	}
 	wg.Wait()
+
+	if sharder.isAborted() {
+		sharder.log.Info("Sharder aborted by LTM shutdown; skipping result aggregation")
+		sharder.sendAbortNoticeOnce()
+		return
+	}
 
 	sharder.log.Debug("All shards finished")
 	sharder.finish()
@@ -1192,7 +1257,13 @@ func (sharder *ShardScheduler) sendKCSReport() {
 	req, err := sharder.bisectReportRequest()
 	check.Panic(err, sharder.log, "Failed to build bisect step report")
 
-	server.SendInternalRequest(req, sharder.log, true)
+	if err := sendInternalRequestLTM(ltmLifecycle.AbortContext(), req, sharder.log, true); err != nil {
+		if sharder.isAborted() || errors.Is(err, context.Canceled) {
+			sharder.log.Info("Bisect step report canceled by LTM abort")
+			return
+		}
+		sharder.log.WithError(err).Panic(err.Error())
+	}
 }
 
 func (sharder *ShardScheduler) sendWatcherResult() {

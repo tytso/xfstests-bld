@@ -172,6 +172,10 @@ func (f *fakeShardGCE) SetMetadata(projID, zone, instance string, metadata *comp
 	return nil
 }
 
+func (f *fakeShardGCE) SetDiskAutoDelete(projID, zone, instance, deviceName string, autoDelete bool) error {
+	return nil
+}
+
 func (f *fakeShardGCE) DeleteInstance(projID, zone, instance string) error {
 	f.mu.Lock()
 	f.deletes++
