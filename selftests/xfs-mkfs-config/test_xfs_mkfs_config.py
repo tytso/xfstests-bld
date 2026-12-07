@@ -575,6 +575,14 @@ class TestXfsLtsSelection(unittest.TestCase):
         self.assertIn("fs=xfs tc=4k rc=1 ", items[1])
         self.assertIn("No XFS lts_*.conf files found", items[1])
 
+    def test_xfs_metadir_config_layers_on_lts_6_18_and_not_in_all_list(self):
+        all_list = (FS_ROOT / "xfs" / "cfg" / "all.list").read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("metadir", [line.strip() for line in all_list])
+        items = self._run_select((6, 18), cfg_list="xfs/metadir")
+        self.assertEqual(len(items), 1)
+        self.assertIn("fs=xfs tc=metadir rc=0 name=lts_6.18 ", items[0])
+        self.assertIn("/lts_6.18.conf ", items[0])
+
 
 class TestRuntestsXfsMkfsEndToEnd(unittest.TestCase):
     def _run_runtests(
