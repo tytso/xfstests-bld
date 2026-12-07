@@ -329,9 +329,16 @@ function get_one_fs_config() {
     get_fs_config "$FS" "$cfg_dir"
     TC=$(test_name_alias $TC)
     if test -f "$cfg_dir/$FS/cfg/$TC.list"; then
-	FSTESTCFG="$(cat "$cfg_dir/$FS/cfg/$TC.list" | sed -e '/#/d' \
-		    -e '/^$/d' -e "s|^|${FS_PREFIX}${FS}/|") $FSTESTCFG"
-	FSTESTCFG="$(echo $FSTESTCFG)"
+	if ! expand_cfg_list "$cfg_dir/$FS/cfg/$TC.list" \
+			     "$cfg_dir/$FS/cfg" "$FS_PREFIX$FS/$TC.list" ; then
+	    echo "$CONFIG_ERR_REASON"
+	    return 1
+	fi
+	local expanded="" entry
+	for entry in "${EXPANDED_CFG_LIST[@]}" ; do
+	    expanded="$expanded ${FS_PREFIX}${FS}/${entry}"
+	done
+	FSTESTCFG="${expanded# }${FSTESTCFG:+ $FSTESTCFG}"
 	return 3
     fi
     if test -f "$cfg_dir/$FS/cfg/$TC"; then
@@ -682,36 +689,202 @@ function is_dev_free() {
     return 0
 }
 
+function _parse_uname_release ()
+{
+    local rel="${1:-$(uname -r)}"
+    local maj="" min="" sub="" _rest=""
+
+    rel="${rel%%[-+/:=a-zA-Z]*}"
+    IFS=. read -r maj min sub _rest <<< "$rel"
+    if [[ "$maj" =~ ^[0-9]+$ ]] && [[ "$min" =~ ^[0-9]+$ ]] ; then
+	if test -z "$sub" ; then
+	    sub=0
+	elif ! [[ "$sub" =~ ^[0-9]+$ ]] ; then
+	    return 1
+	fi
+	echo "$((10#$maj)) $((10#$min)) $((10#$sub))"
+	return 0
+    fi
+    return 1
+}
+
+function canonicalize_kernel_arch ()
+{
+    local raw="${1,,}"
+
+    case "$raw" in
+	amd64|x86_64|x86-64)
+	    echo "amd64 64"
+	    ;;
+	arm64|aarch64)
+	    echo "arm64 64"
+	    ;;
+	i386|i486|i586|i686)
+	    echo "i386 32"
+	    ;;
+	riscv64)
+	    echo "riscv64 64"
+	    ;;
+	ppc64le|ppc64el)
+	    echo "ppc64el 64"
+	    ;;
+	ppc64)
+	    echo "ppc64 64"
+	    ;;
+	s390x)
+	    echo "s390x 64"
+	    ;;
+	arm*)
+	    echo "arm 32"
+	    ;;
+	riscv32)
+	    echo "riscv32 32"
+	    ;;
+	*)
+	    return 1
+	    ;;
+    esac
+}
+
+function emit_kernel_cpp_defs ()
+{
+    local LINUX_VERSION_MAJOR="" LINUX_VERSION_MINOR="" LINUX_VERSION_SUBLEVEL=""
+    local KERNEL_ARCH="" FS_CFG="" TEST_CFG=""
+    local version="" patchlevel="" sublevel="" code_sublevel=""
+    local parsed="" arch_info="" canon_arch="" bits=""
+
+    if test $# -ge 3 ; then
+	version="$1"
+	patchlevel="$2"
+	sublevel="$3"
+	KERNEL_ARCH="${4:-}"
+    else
+	if test -n "$RUN_DIR" -a -r "$RUN_DIR/version_info.sh" ; then
+	    . "$RUN_DIR/version_info.sh"
+	    version="$LINUX_VERSION_MAJOR"
+	    patchlevel="$LINUX_VERSION_MINOR"
+	    sublevel="$LINUX_VERSION_SUBLEVEL"
+	fi
+	if test -z "$version" -o -z "$patchlevel" ; then
+	    if parsed="$(_parse_uname_release)" ; then
+		read -r version patchlevel sublevel <<< "$parsed"
+	    fi
+	fi
+	if test -z "$KERNEL_ARCH" ; then
+	    KERNEL_ARCH="$(uname -m)"
+	fi
+    fi
+
+    echo '#define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + ((c) > 255 ? 255 : (c)))'
+    if [[ "$version" =~ ^[0-9]+$ ]] && [[ "$patchlevel" =~ ^[0-9]+$ ]] ; then
+	version=$((10#$version))
+	patchlevel=$((10#$patchlevel))
+	if [[ "$sublevel" =~ ^[0-9]+$ ]] ; then
+	    sublevel=$((10#$sublevel))
+	else
+	    sublevel=0
+	fi
+	code_sublevel=$sublevel
+	if test "$code_sublevel" -gt 255 ; then
+	    code_sublevel=255
+	fi
+	echo "#define LINUX_VERSION_MAJOR $version"
+	echo "#define LINUX_VERSION_PATCHLEVEL $patchlevel"
+	echo "#define LINUX_VERSION_SUBLEVEL $sublevel"
+	echo "#define LINUX_VERSION_CODE $(( version * 65536 + patchlevel * 256 + code_sublevel ))"
+    fi
+
+    if test -n "$KERNEL_ARCH" && arch_info="$(canonicalize_kernel_arch "$KERNEL_ARCH")" ; then
+	read -r canon_arch bits <<< "$arch_info"
+	echo "#define ARCH_${canon_arch^^} 1"
+	echo "#define BITS_PER_LONG $bits"
+    fi
+    return 0
+}
+
+function expand_cfg_list ()
+{
+    local list_file="$1"
+    local include_dir="$2"
+    local list_label="${3:-$1}"
+    local err_file="" out="" cpp_rc=0 err_msg="" line=""
+    local entries=()
+
+    EXPANDED_CFG_LIST=()
+    if ! command -v cpp > /dev/null 2>&1 ; then
+	CONFIG_ERR_REASON="cpp not found while expanding $list_label"
+	return 1
+    fi
+    err_file="$(mktemp --tmpdir cfg-list-cpp.XXXXXX)" || {
+	CONFIG_ERR_REASON="Failed to create temp file while expanding $list_label"
+	return 1
+    }
+    out="$({
+	emit_kernel_cpp_defs
+	cat "$list_file"
+	printf '\n'
+    } | cpp -undef -P -I "$include_dir" 2>"$err_file")"
+    cpp_rc=$?
+    if test "$cpp_rc" -ne 0 ; then
+	err_msg=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' "$err_file" | head -n 1)
+	rm -f "$err_file"
+	if test -n "$err_msg" ; then
+	    CONFIG_ERR_REASON="Failed to preprocess $list_label: $err_msg"
+	else
+	    CONFIG_ERR_REASON="Failed to preprocess $list_label (cpp exit status $cpp_rc)"
+	fi
+	return 1
+    fi
+    rm -f "$err_file"
+
+    while IFS= read -r line ; do
+	line="${line#"${line%%[![:space:]]*}"}"
+	line="${line%"${line##*[![:space:]]}"}"
+	test -z "$line" && continue
+	entries+=("$line")
+    done <<< "$out"
+
+    if test "${#entries[@]}" -eq 0 ; then
+	CONFIG_ERR_REASON="Configuration list $list_label is empty"
+	return 1
+    fi
+
+    EXPANDED_CFG_LIST=("${entries[@]}")
+    return 0
+}
+
 function gen_version_files ()
 {
-    local version patchlevel sublevel
+    local version="" patchlevel="" sublevel=""
+    local parsed="" raw_arch="" arch_info="" canon_arch="" bits=""
     local vi_cpp="$RUN_DIR/version_info.cpp"
     local vi_sh="$RUN_DIR/version_info.sh"
 
     mkdir -p "$RUN_DIR"
 
-    read version patchlevel sublevel <<< \
-	 $(uname -r | sed -e 's/[-+/:=a-zA-Z].*$//' | tr . ' ')
-
-    echo '#define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + \
-	((c) > 255 ? 255 : (c)))' > $vi_cpp
-    echo \#define LINUX_VERSION_MAJOR $version >> $vi_cpp
-    echo \#define LINUX_VERSION_PATCHLEVEL $patchlevel >> $vi_cpp
-    echo \#define LINUX_VERSION_SUBLEVEL $sublevel >> $vi_cpp
-    if [ $sublevel -gt 255 ]; then
-	sublevel=255
+    if parsed="$(_parse_uname_release)" ; then
+	read -r version patchlevel sublevel <<< "$parsed"
     fi
-    echo \#define LINUX_VERSION_CODE \
-	$(expr $version \* 65536 + $patchlevel \* 256 + $sublevel) >> $vi_cpp
-    test -n "$FS" && echo \#define FC $FS >> $vi_cpp
-    test -n "$TC" && echo \#define TC $TC >> $vi_cpp
-    test "$TC" = dax && echo \#define IS_DAX_CONFIG >> $vi_cpp
+    raw_arch="$(uname -m)"
+    if arch_info="$(canonicalize_kernel_arch "$raw_arch")" ; then
+	read -r canon_arch bits <<< "$arch_info"
+    fi
 
-    echo LINUX_VERSION_MAJOR=$version > $vi_sh
-    echo LINUX_VERSION_MINOR=$patchlevel >> $vi_sh
-    echo LINUX_VERSION_SUBLEVEL=$sublevel >> $vi_sh
-    test -n "$FS" && echo FS_CFG=$FS >> $vi_sh
-    test -n "$TC" && echo TEST_CFG=$TC >> $vi_sh
+    emit_kernel_cpp_defs "$version" "$patchlevel" "$sublevel" "$canon_arch" > "$vi_cpp"
+    test -n "$FS" && echo "#define FC $FS" >> "$vi_cpp"
+    test -n "$TC" && echo "#define TC $TC" >> "$vi_cpp"
+    test "$TC" = dax && echo "#define IS_DAX_CONFIG" >> "$vi_cpp"
+
+    : > "$vi_sh"
+    if test -n "$version" ; then
+	echo "LINUX_VERSION_MAJOR=$version" >> "$vi_sh"
+	echo "LINUX_VERSION_MINOR=$patchlevel" >> "$vi_sh"
+	echo "LINUX_VERSION_SUBLEVEL=$sublevel" >> "$vi_sh"
+    fi
+    test -n "$canon_arch" && echo "KERNEL_ARCH=$canon_arch" >> "$vi_sh"
+    test -n "$FS" && echo "FS_CFG=$FS" >> "$vi_sh"
+    test -n "$TC" && echo "TEST_CFG=$TC" >> "$vi_sh"
+    return 0
 }
 
 function clear_pool_devs ()

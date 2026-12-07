@@ -476,7 +476,7 @@ do
 	    fi
 	    if test -s "/tmp/exclude.cpp" ; then
 		cat "$RUN_DIR/version_info.cpp" /tmp/exclude.cpp | \
-		    cpp -I "$FS_CFG_ROOT/$FS/cfg" | \
+		    cpp -undef -I "$FS_CFG_ROOT/$FS/cfg" | \
 		    sed -e 's/#.*//' -e 's/[ \t]*$//' -e '/^$/d' \
 			> /tmp/exclude
 	    fi
