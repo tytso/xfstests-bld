@@ -152,6 +152,11 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 				finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
 				return
 			}
+			if kcsLifecycle.IsAborting() {
+				log.Warn("Rejecting LTM build request while KCS is aborting")
+				_ = server.SendErrorResponse(w, http.StatusServiceUnavailable, "KCS server is shutting down")
+				return
+			}
 			switch reserveBuild(testID, digest) {
 			case buildDuplicate:
 				log.WithField("testID", testID).Info("Coalescing duplicate in-flight LTM build request")
@@ -269,13 +274,7 @@ func formatKCSShutdownMsg(mode server.ShutdownMode, waiting *server.ShutdownWait
 }
 
 func handleKCSShutdown(req server.ShutdownRequest) (int, server.ShutdownResponse) {
-	if req.Abort {
-		return http.StatusBadRequest, server.ShutdownResponse{
-			Status: false,
-			Msg:    "abort shutdown is not implemented yet",
-		}
-	}
-	mode, _, _ := kcsLifecycle.RequestShutdown(false)
+	mode, _, _ := kcsLifecycle.RequestShutdown(req.Abort)
 	waiting := kcsWaitingCounts()
 	return http.StatusOK, server.ShutdownResponse{
 		Status:   true,

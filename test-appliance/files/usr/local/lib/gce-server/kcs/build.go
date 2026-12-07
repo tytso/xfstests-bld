@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -107,6 +109,20 @@ func init() {
 	}
 }
 
+func handleBuildAbort(log *logrus.Entry, testID string, receiver string) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if !isAbortPanic(r) {
+		panic(r)
+	}
+	log.Info("Kernel build aborted by KCS shutdown")
+	subject := fmt.Sprintf("xfstests KCS build %s aborted by KCS shutdown", testID)
+	body := fmt.Sprintf("Kernel build %s was aborted because the KCS server was shut down with --abort.\n", testID)
+	sendAbortNotice(log, receiver, subject, body)
+}
+
 // StartBuild starts a kernel build task.
 // The kernel image is uploaded to gs bucket at path /kernels/bzImage-<testID>.
 // If ExtraOptions is not nil, it rewrites gsKernel in original request and
@@ -154,6 +170,11 @@ func StartBuild(c server.TaskRequest, testID string, serverLog *logrus.Entry) {
 	buildLog := logging.KCSLogDir + testID + ".build"
 	subject := "xfstests KCS build failure " + testID
 	defer email.ReportFailure(log, buildLog, c.Options.ReportFailEmail, subject)
+	defer handleBuildAbort(log, testID, c.Options.ReportFailEmail)
+
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
 
 	gsBucket, err := gcp.GceConfig().Get("GS_BUCKET")
 	check.Panic(err, log, "Failed to get gs bucket config")
@@ -164,13 +185,22 @@ func StartBuild(c server.TaskRequest, testID string, serverLog *logrus.Entry) {
 
 	result, isMock := checkoutAndBuild(c, id, gsBucket, gsPath, testID, buildLog, log)
 
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
+
 	if c.ExtraOptions != nil {
 		c.Options.GsKernel = gsPath
 		c.ExtraOptions.Requester = server.KCSTest
 		if isMock {
 			c.ExtraOptions.TestResult = result
 		}
-		server.SendInternalRequest(c, log, false)
+		if err := sendInternalRequestKCS(kcsLifecycle.AbortContext(), c, log, false); err != nil {
+			if kcsLifecycle.IsAborting() || errors.Is(err, context.Canceled) {
+				panic(errKCSAborted)
+			}
+			log.WithError(err).Panic(err.Error())
+		}
 	}
 }
 
@@ -179,6 +209,10 @@ func checkoutAndBuild(c server.TaskRequest, id string, gsBucket string, gsPath s
 	perRepoMu.Lock()
 	defer perRepoMu.Unlock()
 
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
+
 	cmdLog := log.WithField("repoId", id)
 	w := cmdLog.WithField("cmd", "newRepo").Writer()
 	defer w.Close()
@@ -186,6 +220,9 @@ func checkoutAndBuild(c server.TaskRequest, id string, gsBucket string, gsPath s
 	repo := getOrCloneBuildRepo(id, c.Options.GitRepo, cmdLog, w)
 
 	err := repo.Checkout(c.Options.CommitID, w)
+	if kcsLifecycle.IsAborting() || errors.Is(err, check.ErrAborted) {
+		panic(errKCSAborted)
+	}
 	check.Panic(err, cmdLog, "Failed to checkout to commit")
 
 	gsConfig := c.Options.KConfig
@@ -200,6 +237,9 @@ func checkoutAndBuild(c server.TaskRequest, id string, gsBucket string, gsPath s
 	cmdLog.WithField("commit", c.Options.CommitID).Info("Building kernel")
 
 	err = RunBuild(repo, gsBucket, gsPath, gsConfig, kConfigOpts, kbuildOpts, arch, testID, buildLog)
+	if kcsLifecycle.IsAborting() || errors.Is(err, errKCSAborted) || errors.Is(err, check.ErrAborted) {
+		panic(errKCSAborted)
+	}
 	check.Panic(err, log, "Failed to build and upload kernel")
 	log.WithField("gsPath", gsPath).Info("Kernel build and upload finished")
 	return server.DefaultResult, false

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -52,6 +54,7 @@ type GitBisector struct {
 	lastActive     time.Time
 	done           chan struct{}
 	cleanOnce      sync.Once
+	noticeOnce     sync.Once
 
 	logDir     string
 	resultsDir string
@@ -568,6 +571,9 @@ func (bisector *GitBisector) Build() server.ResultType {
 		return res
 	}
 	err := RunBuild(bisector.repo, bisector.gsBucket, gsPath, gsConfig, kConfigOpts, kbuildOpts, arch, newTestID, buildLog)
+	if kcsLifecycle.IsAborting() || errors.Is(err, errKCSAborted) || errors.Is(err, check.ErrAborted) {
+		panic(errKCSAborted)
+	}
 	if !check.NoError(err, bisector.log, "Failed to build and upload kernel, skip commit") {
 		return server.Error
 	}
@@ -577,7 +583,43 @@ func (bisector *GitBisector) Build() server.ResultType {
 
 // StartTest sends a test request to LTM
 func (bisector *GitBisector) StartTest() {
-	server.SendInternalRequest(bisector.testRequest, bisector.log, false)
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
+	if err := sendInternalRequestKCS(kcsLifecycle.AbortContext(), bisector.testRequest, bisector.log, false); err != nil {
+		if kcsLifecycle.IsAborting() || errors.Is(err, context.Canceled) {
+			panic(errKCSAborted)
+		}
+		bisector.log.WithError(err).Panic(err.Error())
+	}
+}
+
+func (bisector *GitBisector) sendAbortNoticeOnce(log *logrus.Entry) {
+	bisector.noticeOnce.Do(func() {
+		receiver := bisectFailReceiver(bisector.testRequest.Options)
+		subject := fmt.Sprintf("xfstests KCS bisect %s aborted by KCS shutdown", bisector.testID)
+		body := fmt.Sprintf("Git bisection %s was aborted because the KCS server was shut down with --abort.\n", bisector.testID)
+		sendAbortNotice(log, receiver, subject, body)
+	})
+}
+
+func abortRemainingBisectors(log *logrus.Entry) {
+	bisectorLock.Lock()
+	bisectors := make([]*GitBisector, 0, len(bisectorMap))
+	for _, b := range bisectorMap {
+		bisectors = append(bisectors, b)
+	}
+	bisectorLock.Unlock()
+
+	for _, b := range bisectors {
+		b.sendAbortNoticeOnce(log)
+		if b.opMu.TryLock() {
+			b.Clean()
+			b.opMu.Unlock()
+		} else if log != nil {
+			log.WithField("testID", b.testID).Warn("Bisector still busy during abort; skipping repo cleanup")
+		}
+	}
 }
 
 // Clean removes the repo that binds to the bisector and closes log.
@@ -763,6 +805,25 @@ func bisectFailReceiver(opts *server.UserOptions) string {
 	return opts.ReportEmail
 }
 
+func handleBisectAbort(log *logrus.Entry, testID string, bisectorPtr **GitBisector, receiver string) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if !isAbortPanic(r) {
+		panic(r)
+	}
+	log.Info("Git bisection aborted by KCS shutdown")
+	if bisectorPtr != nil && *bisectorPtr != nil {
+		(*bisectorPtr).sendAbortNoticeOnce(log)
+		(*bisectorPtr).Clean()
+		return
+	}
+	subject := fmt.Sprintf("xfstests KCS bisect %s aborted by KCS shutdown", testID)
+	body := fmt.Sprintf("Git bisection %s was aborted because the KCS server was shut down with --abort.\n", testID)
+	sendAbortNotice(log, receiver, subject, body)
+}
+
 func RunBisect(c server.TaskRequest, testID string, serverLog *logrus.Entry) {
 	log := serverLog.WithField("testID", testID)
 	if err := check.ValidateTestID(testID); err != nil {
@@ -773,9 +834,14 @@ func RunBisect(c server.TaskRequest, testID string, serverLog *logrus.Entry) {
 
 	logFile := logging.KCSLogDir + testID + "/run.log"
 	subject := "xfstests KCS bisect failure " + testID
-	defer email.ReportFailure(log, logFile, bisectFailReceiver(c.Options), subject)
-
 	var bisector *GitBisector
+	defer email.ReportFailure(log, logFile, bisectFailReceiver(c.Options), subject)
+	defer handleBisectAbort(log, testID, &bisector, bisectFailReceiver(c.Options))
+
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
+
 	var ok bool
 	if c.ExtraOptions.Requester == server.LTMBisectStart {
 		if !reserveBisectorID(testID) {
@@ -831,6 +897,9 @@ func RunBisect(c server.TaskRequest, testID string, serverLog *logrus.Entry) {
 	}
 
 	defer bisector.Exit()
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
 	if c.ExtraOptions.Requester == server.LTMBisectStart {
 		bisector.Start()
 	} else {
@@ -841,15 +910,27 @@ func RunBisect(c server.TaskRequest, testID string, serverLog *logrus.Entry) {
 		return
 	}
 
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
 	testResult := bisector.Build()
 	for testResult != server.DefaultResult {
+		if kcsLifecycle.IsAborting() {
+			panic(errKCSAborted)
+		}
 		bisector.Step(testResult)
 		if bisector.Finish() {
 			return
 		}
+		if kcsLifecycle.IsAborting() {
+			panic(errKCSAborted)
+		}
 		testResult = bisector.Build()
 	}
 
+	if kcsLifecycle.IsAborting() {
+		panic(errKCSAborted)
+	}
 	bisector.StartTest()
 }
 

@@ -2,12 +2,16 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,5 +332,62 @@ func TestStatusResponseShutdownAndActiveTasksJSON(t *testing.T) {
 	}
 	if decoded.KCSShutdown == nil || decoded.KCSShutdown.Mode != ShutdownDrain {
 		t.Fatalf("decoded KCSShutdown = %+v", decoded.KCSShutdown)
+	}
+}
+
+func TestSendInternalRequestContextCancelsRetries(t *testing.T) {
+	saveSendRequestGlobals(t)
+	now := time.Now()
+	validCertFile, validPair := generateTestCertFiles(t,
+		now.Add(-time.Hour), now.Add(24*time.Hour),
+		[]string{"*.test-project.gce-xfstests"},
+	)
+	certPath = validCertFile
+	tlsServerName = "a.test-project.gce-xfstests"
+	internalLTMTimeout = 5 * time.Second
+	internalRetryInterval = 30 * time.Second
+	internalMaxAttempts = 5
+
+	var hits atomic.Int32
+	firstHit := make(chan struct{})
+	srvURL, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+		return raw, true
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(firstHit)
+		}
+		_ = SendErrorResponse(w, http.StatusServiceUnavailable, "shutting down")
+	}))
+	addr := strings.TrimPrefix(srvURL, "https://")
+	resolveLTMAddr = func(*logrus.Entry) string { return addr }
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	log := logrus.NewEntry(logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- SendInternalRequestContext(ctx, TaskRequest{
+			ExtraOptions: &InternalOptions{
+				TestID:    "test-cancel-1",
+				Requester: KCSTest,
+			},
+		}, log, false)
+	}()
+
+	<-firstHit
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendInternalRequestContext err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendInternalRequestContext did not stop retrying when context was canceled")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
 	}
 }

@@ -2,17 +2,23 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"thunk.org/gce-server/util/check"
 	"thunk.org/gce-server/util/server"
 
 	"github.com/sirupsen/logrus"
@@ -100,6 +106,12 @@ func resetKCSShutdownGlobals(t *testing.T) {
 	origProjZone := getKCSProjectZone
 	origSaveLog := saveLogFunc
 	origUnmount := syncAndUnmountCacheFunc
+	origTermCmds := terminateCommandsFunc
+	origSendEmail := sendEmailFunc
+	origSendInternal := sendInternalRequestKCS
+	origAbortGrace := kcsAbortCommandGrace
+	origAbortWait := kcsAbortWaitTimeout
+	check.ResetAborted()
 
 	t.Cleanup(func() {
 		buildTimeout = origTimeout
@@ -112,6 +124,12 @@ func resetKCSShutdownGlobals(t *testing.T) {
 		getKCSProjectZone = origProjZone
 		saveLogFunc = origSaveLog
 		syncAndUnmountCacheFunc = origUnmount
+		terminateCommandsFunc = origTermCmds
+		sendEmailFunc = origSendEmail
+		sendInternalRequestKCS = origSendInternal
+		kcsAbortCommandGrace = origAbortGrace
+		kcsAbortWaitTimeout = origAbortWait
+		check.ResetAborted()
 		select {
 		case <-newBuild:
 		default:
@@ -196,12 +214,6 @@ func TestKCSDrainWaitsForTaskAndBisectorAndAdmitsBisectStep(t *testing.T) {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go StartTracker(inst, stop, finished)
-
-	// Abort is rejected with 400 in commit 2 without changing lifecycle state.
-	code, abortResp := handleKCSShutdown(server.ShutdownRequest{Abort: true})
-	if code != http.StatusBadRequest || abortResp.Status || kcsLifecycle.IsShuttingDown() {
-		t.Fatalf("abort before impl: code=%d resp=%+v shuttingDown=%v", code, abortResp, kcsLifecycle.IsShuttingDown())
-	}
 
 	// Request drain shutdown.
 	code, resp := handleKCSShutdown(server.ShutdownRequest{Abort: false})
@@ -460,4 +472,225 @@ func TestShutdownWithReasonCacheDiskPreservation(t *testing.T) {
 			t.Fatalf("deleteCalls = %d, want 2", fake.deleteCalls)
 		}
 	})
+}
+
+type recordedEmail struct {
+	subject   string
+	body      string
+	receivers string
+}
+
+func TestKCSAbortTerminatesCommandsCleansBisectorsAndSendsNotices(t *testing.T) {
+	resetKCSShutdownGlobals(t)
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	logEntry := logrus.NewEntry(logger)
+
+	inst, err := server.New("127.0.0.1:0", "kcs-abort-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	kcsLifecycle = inst.Lifecycle()
+
+	buildTimeout = 1 * time.Hour
+	drainPollInterval = 20 * time.Millisecond
+	kcsAbortCommandGrace = 100 * time.Millisecond
+	kcsAbortWaitTimeout = 5 * time.Second
+
+	var emailMu sync.Mutex
+	var emails []recordedEmail
+	sendEmailFunc = func(subject, content, receivers string) error {
+		emailMu.Lock()
+		emails = append(emails, recordedEmail{subject: subject, body: content, receivers: receivers})
+		emailMu.Unlock()
+		return nil
+	}
+
+	var ltmCallbacks atomic.Int32
+	sendInternalRequestKCS = func(ctx context.Context, _ server.TaskRequest, _ *logrus.Entry, _ bool) error {
+		ltmCallbacks.Add(1)
+		return ctx.Err()
+	}
+
+	shutdownCh := make(chan string, 1)
+	shutdownFunc = func(_ *server.Instance, reason string) {
+		shutdownCh <- reason
+	}
+
+	// Simulate an active build running a long shell script via check.Run,
+	// guarded by handleBuildAbort (just like StartBuild).
+	tmp := t.TempDir()
+	readyFile := filepath.Join(tmp, "running")
+	if !TryBeginTaskKind(false) {
+		t.Fatal("TryBeginTaskKind failed")
+	}
+	reserveBuild("build-abort-1", [32]byte{1})
+	go func() {
+		defer EndTask()
+		defer releaseBuild("build-abort-1")
+		defer handleBuildAbort(logEntry, "build-abort-1", "dev@example.com")
+
+		cmd := exec.Command("bash", "-c", `touch "$1"; exec sleep 60`, "bash", readyFile)
+		if err := check.Run(cmd, tmp, check.EmptyEnv, io.Discard, io.Discard); err != nil {
+			if kcsLifecycle.IsAborting() || errors.Is(err, check.ErrAborted) {
+				panic(errKCSAborted)
+			}
+			panic(err)
+		}
+		_ = sendInternalRequestKCS(kcsLifecycle.AbortContext(), server.TaskRequest{}, logEntry, false)
+	}()
+
+	// Wait until the child command is running.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatalf("fake build script never started: %v", err)
+	}
+
+	// Register an idle bisector waiting on LTM.
+	idleBisector := &GitBisector{
+		testID: "bisect-idle-1",
+		testRequest: server.TaskRequest{
+			Options: &server.UserOptions{
+				ReportEmail:     "bisect@example.com",
+				ReportFailEmail: "bisect-fail@example.com",
+			},
+		},
+		done:       make(chan struct{}),
+		lastActive: time.Now(),
+	}
+	bisectorLock.Lock()
+	bisectorMap["bisect-idle-1"] = idleBisector
+	bisectorLock.Unlock()
+
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go StartTracker(inst, stop, finished)
+
+	// Start in drain mode first, then upgrade to abort.
+	code, drainResp := handleKCSShutdown(server.ShutdownRequest{Abort: false})
+	if code != http.StatusOK || drainResp.Shutdown.Mode != server.ShutdownDrain {
+		t.Fatalf("drain response = (%d, %+v)", code, drainResp)
+	}
+	code, abortResp := handleKCSShutdown(server.ShutdownRequest{Abort: true})
+	if code != http.StatusOK || !abortResp.Status || abortResp.Shutdown.Mode != server.ShutdownAbort {
+		t.Fatalf("abort upgrade response = (%d, %+v)", code, abortResp)
+	}
+
+	// Continuing LTMBisectStep must now be rejected.
+	if TryBeginTaskKind(true) {
+		EndTask()
+		t.Fatal("expected TryBeginTaskKind(true) to fail while aborting")
+	}
+
+	select {
+	case reason := <-shutdownCh:
+		if reason != "KCS shutdown aborted" {
+			t.Fatalf("abort shutdown reason = %q, want %q", reason, "KCS shutdown aborted")
+		}
+	case <-time.After(5 * time.Second):
+		close(stop)
+		t.Fatal("timed out waiting for KCS abort shutdown")
+	}
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StartTracker to exit")
+	}
+
+	if HasActiveOrPendingBisectors() {
+		t.Fatal("expected idle bisector to be cleaned up on abort")
+	}
+	if ltmCallbacks.Load() != 0 {
+		t.Fatalf("expected 0 LTM callbacks on abort, got %d", ltmCallbacks.Load())
+	}
+
+	emailMu.Lock()
+	gotEmails := append([]recordedEmail(nil), emails...)
+	emailMu.Unlock()
+	if len(gotEmails) != 2 {
+		t.Fatalf("expected 2 abort notice emails (1 build + 1 bisect), got %d: %+v", len(gotEmails), gotEmails)
+	}
+	var sawBuild, sawBisect bool
+	for _, m := range gotEmails {
+		if strings.Contains(m.subject, "build-abort-1") && strings.Contains(m.subject, "aborted") && m.receivers == "dev@example.com" {
+			sawBuild = true
+		}
+		if strings.Contains(m.subject, "bisect-idle-1") && strings.Contains(m.subject, "aborted") && m.receivers == "bisect-fail@example.com" {
+			sawBisect = true
+		}
+	}
+	if !sawBuild || !sawBisect {
+		t.Fatalf("missing expected abort notice emails: %+v", gotEmails)
+	}
+}
+
+func TestKCSBisectAbortDoesNotSkipCommit(t *testing.T) {
+	resetKCSShutdownGlobals(t)
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	logEntry := logrus.NewEntry(logger)
+
+	var emailMu sync.Mutex
+	var emails []recordedEmail
+	sendEmailFunc = func(subject, content, receivers string) error {
+		emailMu.Lock()
+		emails = append(emails, recordedEmail{subject: subject, body: content, receivers: receivers})
+		emailMu.Unlock()
+		return nil
+	}
+
+	// Put lifecycle into abort before RunBuild is called inside bisector.Build().
+	kcsLifecycle.RequestShutdown(true)
+
+	bisector := &GitBisector{
+		testID: "bisect-build-abort",
+		testRequest: server.TaskRequest{
+			Options: &server.UserOptions{
+				ReportFailEmail: "bisect@example.com",
+			},
+			ExtraOptions: &server.InternalOptions{
+				TestID: "bisect-build-abort",
+			},
+		},
+		done:       make(chan struct{}),
+		lastActive: time.Now(),
+		log:        logEntry,
+	}
+	bisectorLock.Lock()
+	bisectorMap["bisect-build-abort"] = bisector
+	bisectorLock.Unlock()
+
+	// Exercise RunBuild's immediate abort exit and handleBisectAbort catching errKCSAborted.
+	if err := RunBuild(nil, "bkt", "gs://bkt/k", "", "", "", "amd64", "bisect-build-abort-deadbeef", filepath.Join(t.TempDir(), "b.log")); !errors.Is(err, errKCSAborted) {
+		t.Fatalf("RunBuild while aborting = %v, want errKCSAborted", err)
+	}
+
+	func() {
+		defer handleBisectAbort(logEntry, "bisect-build-abort", &bisector, "bisect@example.com")
+		defer bisector.Exit()
+		panic(errKCSAborted)
+	}()
+
+	if HasActiveOrPendingBisectors() {
+		t.Fatal("expected bisector to be cleaned up by abort handler")
+	}
+
+	// Calling abortRemainingBisectors afterwards must not send a second email.
+	abortRemainingBisectors(logEntry)
+
+	emailMu.Lock()
+	gotEmails := append([]recordedEmail(nil), emails...)
+	emailMu.Unlock()
+	if len(gotEmails) != 1 || gotEmails[0].receivers != "bisect@example.com" {
+		t.Fatalf("expected exactly 1 abort notice email, got %+v", gotEmails)
+	}
 }

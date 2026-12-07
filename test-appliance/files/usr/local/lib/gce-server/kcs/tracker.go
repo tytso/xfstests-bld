@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"thunk.org/gce-server/util/check"
+	"thunk.org/gce-server/util/email"
 	"thunk.org/gce-server/util/gcp"
 	"thunk.org/gce-server/util/git"
 	"thunk.org/gce-server/util/logging"
@@ -30,8 +32,12 @@ type kcsShutdownGCE interface {
 var _ kcsShutdownGCE = (*gcp.Service)(nil)
 
 var (
+	errKCSAborted = errors.New("aborted by KCS shutdown")
+
 	buildTimeout           = 1 * time.Hour
 	drainPollInterval      = 5 * time.Second
+	kcsAbortCommandGrace   = 30 * time.Second
+	kcsAbortWaitTimeout    = 60 * time.Second
 	kcsMetadataSettleDelay = 1 * time.Second
 	kcsDeleteRetryInterval = 30 * time.Second
 	kcsMaxDeleteAttempts   = 0
@@ -46,6 +52,10 @@ var (
 	lastActivity = time.Now()
 	kcsLifecycle = server.NewLifecycle()
 	shutdownFunc = shutdownWithReason
+
+	terminateCommandsFunc  = check.TerminateAll
+	sendEmailFunc          = email.Send
+	sendInternalRequestKCS = server.SendInternalRequestContext
 
 	newKCSShutdownGCE = func() (kcsShutdownGCE, error) {
 		return gcp.NewService("")
@@ -164,6 +174,58 @@ func nextTrackerWait() time.Duration {
 	return rem
 }
 
+func sendAbortNotice(log *logrus.Entry, receiver string, subject string, body string) {
+	if receiver == "" {
+		if log != nil {
+			log.Info("No email receiver provided; skipping abort notice")
+		}
+		return
+	}
+	if err := sendEmailFunc(subject, body, receiver); err != nil && log != nil {
+		log.WithError(err).Warn("Failed to send KCS abort notice email")
+	}
+}
+
+func isAbortPanic(r interface{}) bool {
+	if kcsLifecycle.IsAborting() {
+		return true
+	}
+	if err, ok := r.(error); ok {
+		return errors.Is(err, errKCSAborted) || errors.Is(err, check.ErrAborted)
+	}
+	return false
+}
+
+func runKCSAbort(instance *server.Instance, log *logrus.Entry) {
+	trackerMu.Lock()
+	shuttingDown = true
+	trackerMu.Unlock()
+
+	log.Info("KCS abort shutdown started; terminating active commands")
+	terminateCommandsFunc(kcsAbortCommandGrace)
+
+	tasksDone := make(chan struct{})
+	go func() {
+		WaitTasks()
+		close(tasksDone)
+	}()
+
+	if kcsAbortWaitTimeout > 0 {
+		timer := time.NewTimer(kcsAbortWaitTimeout)
+		select {
+		case <-tasksDone:
+			timer.Stop()
+		case <-timer.C:
+			log.Warn("Timed out waiting for KCS tasks to exit during abort")
+		}
+	} else {
+		<-tasksDone
+	}
+
+	abortRemainingBisectors(log)
+	shutdownFunc(instance, "KCS shutdown aborted")
+}
+
 func tryFinishKCSDrain(instance *server.Instance, log *logrus.Entry) bool {
 	trackerMu.Lock()
 	if activeTasks > 0 || HasActiveOrPendingBisectors() {
@@ -194,6 +256,11 @@ func StartTracker(instance *server.Instance, stop <-chan struct{}, finished chan
 	touchBuildActivity()
 
 	for alive := true; alive; {
+		if kcsLifecycle.IsAborting() {
+			runKCSAbort(instance, log)
+			alive = false
+			break
+		}
 		if kcsLifecycle.IsShuttingDown() {
 			if tryFinishKCSDrain(instance, log) {
 				alive = false
@@ -254,6 +321,9 @@ func RunBuild(repo *git.Repository, gsBucket string, gsPath string, gsConfig str
 	}
 	buildLock.Lock()
 	defer buildLock.Unlock()
+	if kcsLifecycle.IsAborting() {
+		return errKCSAborted
+	}
 	touchBuildActivity()
 	defer touchBuildActivity()
 

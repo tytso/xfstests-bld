@@ -141,33 +141,39 @@ var (
 
 	errPeerCertVerification = errors.New("peer certificate verification failed")
 
-	resolveKCSAddr = defaultResolveKCSAddr
-	resolveLTMAddr = defaultResolveLTMAddr
+	resolveKCSAddr func(*logrus.Entry) string
+	resolveLTMAddr func(*logrus.Entry) string
 )
 
-func defaultResolveKCSAddr(log *logrus.Entry) string {
-	accessKCS(log, true)
+func defaultResolveKCSAddrContext(ctx context.Context, log *logrus.Entry) (string, error) {
+	if err := accessKCSContext(ctx, log, true); err != nil {
+		return "", err
+	}
 	UpdateConfig(log)
 	config := gcp.KCSConfig()
 	if config == nil {
-		log.Panic("Failed to get KCS config")
+		return "", fmt.Errorf("failed to get KCS config")
 	}
 	ip, err := config.Get("GCE_KCS_INT_IP")
-	check.Panic(err, log, "Failed to get ip for KCS")
-	return ip
+	if err != nil {
+		return "", fmt.Errorf("failed to get ip for KCS: %w", err)
+	}
+	return ip, nil
 }
 
-func defaultResolveLTMAddr(log *logrus.Entry) string {
+func defaultResolveLTMAddr(log *logrus.Entry) (string, error) {
 	if gcp.LTMConfig() == nil {
 		fetchLTMConfig(log)
 	}
 	config := gcp.LTMConfig()
 	if config == nil {
-		log.Panic("Failed to get LTM config")
+		return "", fmt.Errorf("failed to get LTM config")
 	}
 	ip, err := config.Get("GCE_LTM_INT_IP")
-	check.Panic(err, log, "Failed to get ip for LTM")
-	return ip
+	if err != nil {
+		return "", fmt.Errorf("failed to get ip for LTM: %w", err)
+	}
+	return ip, nil
 }
 
 // UserOptions contains configs user sends to LTM or KCS.
@@ -750,6 +756,17 @@ func SendErrorResponse(w http.ResponseWriter, statusCode int, msg string) error 
 // The request is from LTM to KCS if toKCS is true.
 // Append a password field for internal request validation.
 func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
+	if err := SendInternalRequestContext(context.Background(), c, log, toKCS); err != nil {
+		log.WithError(err).Panic(err.Error())
+	}
+}
+
+// SendInternalRequestContext sends a task request between LTM and KCS,
+// honoring ctx cancellation for retries, dial/HTTP calls, and KCS startup waits.
+func SendInternalRequestContext(ctx context.Context, c TaskRequest, log *logrus.Entry, toKCS bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	receiver := "KCS"
 	if !toKCS {
 		receiver = "LTM"
@@ -757,15 +774,21 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 	log.Info("Sending request to " + receiver)
 
 	if c.ExtraOptions == nil {
-		log.Panic("No internal option fields set in the request")
+		return fmt.Errorf("no internal option fields set in the request")
 	}
 	if c.ExtraOptions.Requester != Query {
-		err := check.ValidateTestID(c.ExtraOptions.TestID)
-		check.Panic(err, log, "Invalid testID in internal request")
+		if err := check.ValidateTestID(c.ExtraOptions.TestID); err != nil {
+			return fmt.Errorf("invalid testID in internal request: %w", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	reqID, err := GenerateRequestID()
-	check.Panic(err, log, "Failed to generate request_id")
+	if err != nil {
+		return fmt.Errorf("failed to generate request_id: %w", err)
+	}
 	c.RequestID = reqID
 
 	extraCopy := *c.ExtraOptions
@@ -782,39 +805,69 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 	extraCopy.Password = password
 
 	js, err := json.Marshal(c)
-	check.Panic(err, log, "Failed to encode json request body")
+	if err != nil {
+		return fmt.Errorf("failed to encode json request body: %w", err)
+	}
 
 	var newReq func() (*http.Request, error)
 	timeout := internalLTMTimeout
 	if toKCS {
 		timeout = internalKCSTimeout
 		newReq = func() (*http.Request, error) {
-			addr := resolveKCSAddr(log)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var addr string
+			if resolveKCSAddr != nil {
+				addr = resolveKCSAddr(log)
+			} else {
+				var err error
+				addr, err = defaultResolveKCSAddrContext(ctx, log)
+				if err != nil {
+					return nil, err
+				}
+			}
 			url := fmt.Sprintf("https://%s/internal", addr)
-			return http.NewRequest(http.MethodPost, url, bytes.NewReader(js))
+			return http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(js))
 		}
 	} else {
-		url := fmt.Sprintf("https://%s/internal", resolveLTMAddr(log))
+		var addr string
+		if resolveLTMAddr != nil {
+			addr = resolveLTMAddr(log)
+		} else {
+			var err error
+			addr, err = defaultResolveLTMAddr(log)
+			if err != nil {
+				return err
+			}
+		}
+		url := fmt.Sprintf("https://%s/internal", addr)
 		newReq = func() (*http.Request, error) {
-			return http.NewRequest(http.MethodPost, url, bytes.NewReader(js))
+			return http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(js))
 		}
 	}
 
 	resp, err := sendRequest(newReq, timeout, log)
-	check.Panic(err, log, "Failed to send request")
+	if err != nil {
+		return fmt.Errorf("failed to send request: %w", err)
+	}
 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		b, err := ioutil.ReadAll(resp.Body)
-		check.Panic(err, log, "Failed to read response body")
-		log.WithField("resp", string(b)).Panic("Response status is not OK")
+		if err != nil {
+			return fmt.Errorf("failed to read response body: %w", err)
+		}
+		log.WithField("resp", string(b)).Error("Response status is not OK")
+		return fmt.Errorf("response status is not OK (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
 	var c1 SimpleResponse
 
-	err = json.NewDecoder(resp.Body).Decode(&c1)
-	check.Panic(err, log, "Failed to parse json response")
+	if err := json.NewDecoder(resp.Body).Decode(&c1); err != nil {
+		return fmt.Errorf("failed to parse json response: %w", err)
+	}
 
 	log.WithField("resp", c1).Debug("Received response from " + receiver)
 	if c1.Replayed {
@@ -826,8 +879,9 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 	}
 
 	if !c1.Status {
-		log.WithField("msg", c1.Msg).Panic("Request failed with message from " + receiver)
+		return fmt.Errorf("request failed with message from %s: %s", receiver, c1.Msg)
 	}
+	return nil
 }
 
 func buildInternalTLSConfig(certFile string, serverName string) (*tls.Config, error) {
@@ -999,30 +1053,61 @@ KCS is assumed to be always launched by LTM instead of user.
 It checks KCS's metadata to ensure it's not in the process of shutting down.
 */
 func accessKCS(log *logrus.Entry, launch bool) bool {
+	active, err := tryAccessKCS(context.Background(), log, launch)
+	if err != nil {
+		log.WithError(err).Panic("Failed to access KCS")
+	}
+	return active
+}
+
+func accessKCSContext(ctx context.Context, log *logrus.Entry, launch bool) error {
+	active, err := tryAccessKCS(ctx, log, launch)
+	if err != nil {
+		return err
+	}
+	if launch && !active {
+		return fmt.Errorf("failed to launch KCS")
+	}
+	return nil
+}
+
+func tryAccessKCS(ctx context.Context, log *logrus.Entry, launch bool) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	log.Info("Launching KCS server")
 
 	zone, err := gcp.GceConfig().Get("GCE_ZONE")
-	check.Panic(err, log, "Failed to get zone config")
+	if err != nil {
+		return false, fmt.Errorf("failed to get zone config: %w", err)
+	}
 	projID, err := gcp.GceConfig().Get("GCE_PROJECT")
-	check.Panic(err, log, "Failed to get project config")
+	if err != nil {
+		return false, fmt.Errorf("failed to get project config: %w", err)
+	}
 
 	gce, err := gcp.NewService("")
-	check.Panic(err, log, "Failed to connect to GCE service")
+	if err != nil {
+		return false, fmt.Errorf("failed to connect to GCE service: %w", err)
+	}
 	defer gce.Close()
 
 	for attempts := maxAttempts; attempts > 0; attempts-- {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		instanceInfo, err := gce.GetInstanceInfo(projID, zone, KCSServer)
 		if err != nil {
 			if gcp.NotFound(err) {
 				if launch {
 					log.Info("KCS is not running, launching it")
 					runLaunchKCS(log)
-					return true
+					return true, nil
 				}
 				log.Info("KCS is not running")
-				return false
+				return false, nil
 			}
-			log.WithError(err).Panic("Failed to get KCS instance info")
+			return false, fmt.Errorf("failed to get KCS instance info: %w", err)
 		}
 
 		active := true
@@ -1041,15 +1126,20 @@ func accessKCS(log *logrus.Entry, launch bool) bool {
 			if gcp.KCSConfig() == nil {
 				runLaunchKCS(log)
 			}
-			return true
+			return true, nil
 		} else if !launch {
-			return false
+			return false, nil
 		}
 		log.WithField("attemptsLeft", attempts).Warn("Wait for KCS to shut down before re-launching it")
-		time.Sleep(launchInterval)
+		timer := time.NewTimer(launchInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	log.Panic("Failed to launch KCS")
-	return false
+	return false, fmt.Errorf("failed to launch KCS")
 }
 
 // UpdateConfig reloads GCP/LTM/KCS config files while serialized with
