@@ -1,11 +1,17 @@
 package check
 
 import (
+	"context"
+	"errors"
 	"io"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -492,6 +498,166 @@ func TestValidateRequestID(t *testing.T) {
 		if err := ValidateRequestID(invalid); err == nil {
 			t.Errorf("expected ValidateRequestID(%q) to fail, got nil", invalid)
 		}
+	}
+}
+
+func waitForPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			s := strings.TrimSpace(string(b))
+			if s != "" {
+				pid, err := strconv.Atoi(s)
+				if err == nil && pid > 0 {
+					return pid
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for PID file %s", path)
+	return 0
+}
+
+func TestTerminateAllKillsProcessGroupAndRefusesNewCommands(t *testing.T) {
+	t.Cleanup(ResetAborted)
+	ResetAborted()
+
+	tmp := t.TempDir()
+	childPIDFile := filepath.Join(tmp, "grandchild.pid")
+	termFile := filepath.Join(tmp, "got_term")
+
+	// Command 1: spawns a grandchild sleep and exits cleanly on SIGTERM.
+	script1 := `sleep 60 & echo $! > "$1"; trap 'touch "$2"; exit 0' TERM; wait`
+	errCh1 := make(chan error, 1)
+	go func() {
+		cmd := exec.Command("bash", "-c", script1, "bash", childPIDFile, termFile)
+		errCh1 <- Run(cmd, tmp, EmptyEnv, io.Discard, io.Discard)
+	}()
+
+	// Command 2: ignores SIGTERM so TerminateAll must escalate to SIGKILL.
+	stubbornReady := filepath.Join(tmp, "stubborn.pid")
+	script2 := `trap '' TERM; echo $$ > "$1"; exec sleep 60`
+	errCh2 := make(chan error, 1)
+	go func() {
+		cmd := exec.Command("bash", "-c", script2, "bash", stubbornReady)
+		errCh2 <- Run(cmd, tmp, EmptyEnv, io.Discard, io.Discard)
+	}()
+
+	grandchildPID := waitForPIDFile(t, childPIDFile)
+	_ = waitForPIDFile(t, stubbornReady)
+
+	TerminateAll(150 * time.Millisecond)
+
+	if !IsAborted() {
+		t.Fatal("expected IsAborted() to be true after TerminateAll")
+	}
+
+	// Command 1 received SIGTERM and exited cleanly (or aborted).
+	select {
+	case <-errCh1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("command 1 did not exit after TerminateAll")
+	}
+	if _, err := os.Stat(termFile); err != nil {
+		t.Fatalf("expected command 1 to receive SIGTERM before SIGKILL: %v", err)
+	}
+
+	// Command 2 ignored SIGTERM and was killed by SIGKILL -> ErrAborted.
+	select {
+	case err := <-errCh2:
+		if !errors.Is(err, ErrAborted) {
+			t.Fatalf("command 2 error = %v, want ErrAborted", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("command 2 did not exit after TerminateAll SIGKILL")
+	}
+
+	// Grandchild process in the same process group must be gone.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(grandchildPID, 0); errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(grandchildPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("grandchild pid %d still alive after TerminateAll: err=%v", grandchildPID, err)
+	}
+
+	// Further commands are refused immediately.
+	if err := Run(exec.Command("true"), "", EmptyEnv, io.Discard, io.Discard); !errors.Is(err, ErrAborted) {
+		t.Fatalf("Run after TerminateAll = %v, want ErrAborted", err)
+	}
+	if _, err := Output(exec.Command("true"), "", EmptyEnv, io.Discard); !errors.Is(err, ErrAborted) {
+		t.Fatalf("Output after TerminateAll = %v, want ErrAborted", err)
+	}
+	if _, err := CombinedOutput(exec.Command("true"), "", EmptyEnv); !errors.Is(err, ErrAborted) {
+		t.Fatalf("CombinedOutput after TerminateAll = %v, want ErrAborted", err)
+	}
+}
+
+func TestLimitedRunContextCancelsWhileQueued(t *testing.T) {
+	origLimiter := limiter
+	t.Cleanup(func() {
+		limiter = origLimiter
+	})
+	limiter = rate.NewLimiter(rate.Inf, cmdCap)
+
+	// Fill all capper slots so LimitedRunContext blocks waiting for a slot.
+	for i := 0; i < cmdCap; i++ {
+		capper <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for len(capper) > 0 {
+			<-capper
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- LimitedRunContext(ctx, exec.Command("true"), "", EmptyEnv, io.Discard, io.Discard)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("LimitedRunContext while full = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("LimitedRunContext did not unblock when context was canceled")
+	}
+
+	// Drain capper and test cancellation during limiter.Wait.
+	for i := 0; i < cmdCap; i++ {
+		<-capper
+	}
+	limiter = rate.NewLimiter(rate.Every(10*time.Second), 1)
+	_ = limiter.Wait(context.Background()) // consume initial burst token
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh2 := make(chan error, 1)
+	go func() {
+		errCh2 <- LimitedRunContext(ctx2, exec.Command("true"), "", EmptyEnv, io.Discard, io.Discard)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancel2()
+	select {
+	case err := <-errCh2:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("LimitedRunContext while rate-limited = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("LimitedRunContext did not unblock when rate-limited context was canceled")
+	}
+	if got := len(capper); got != 0 {
+		t.Fatalf("leaked capper slots = %d, want 0", got)
 	}
 }
 

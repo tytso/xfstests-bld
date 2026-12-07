@@ -7,8 +7,10 @@ It also checks for errors and writes messages into logger.
 package check
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -18,6 +20,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -28,6 +32,9 @@ import (
 // The compiled go executables are located in GOPATH/bin
 const RootDir = "/usr/local/lib/gce-server"
 
+// ErrAborted is returned by Run* when commands have been terminated for shutdown.
+var ErrAborted = errors.New("command aborted by shutdown")
+
 // cmdCap caps the number of gce-xfstests commands that can run at the same time.
 // cmdLimit limits the frequency at which these commands can be called.
 // They reduce the risk of exhausting memory when launching test VMs.
@@ -36,44 +43,180 @@ const (
 	cmdLimit = 1
 )
 
+type trackedCmd struct {
+	pid  int
+	done chan struct{}
+}
+
 var (
 	capper  = make(chan struct{}, cmdCap)
 	limiter = rate.NewLimiter(rate.Every(cmdLimit*time.Second), 1)
+
+	cmdMu      sync.Mutex
+	cmdAborted bool
+	activeCmds = make(map[*trackedCmd]struct{})
 )
 
 // EmptyEnv provides a placeholder for default exec environment.
 var EmptyEnv = map[string]string{}
 
+func runTracked(cmd *exec.Cmd) error {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	} else {
+		attr := *cmd.SysProcAttr
+		attr.Setpgid = true
+		cmd.SysProcAttr = &attr
+	}
+
+	cmdMu.Lock()
+	if cmdAborted {
+		cmdMu.Unlock()
+		return ErrAborted
+	}
+	if err := cmd.Start(); err != nil {
+		cmdMu.Unlock()
+		return err
+	}
+	tc := &trackedCmd{
+		pid:  cmd.Process.Pid,
+		done: make(chan struct{}),
+	}
+	activeCmds[tc] = struct{}{}
+	cmdMu.Unlock()
+
+	err := cmd.Wait()
+
+	cmdMu.Lock()
+	delete(activeCmds, tc)
+	aborted := cmdAborted
+	cmdMu.Unlock()
+	close(tc.done)
+
+	if err != nil && aborted {
+		return fmt.Errorf("%w: %v", ErrAborted, err)
+	}
+	return err
+}
+
+// IsAborted reports whether TerminateAll has been called.
+func IsAborted() bool {
+	cmdMu.Lock()
+	defer cmdMu.Unlock()
+	return cmdAborted
+}
+
+// ResetAborted clears the aborted command gate. Intended for unit tests.
+func ResetAborted() {
+	cmdMu.Lock()
+	cmdAborted = false
+	cmdMu.Unlock()
+}
+
+// TerminateAll refuses further commands started via check.Run*, sends SIGTERM
+// to the process group of every currently running tracked command, and sends
+// SIGKILL to any process group still alive after grace.
+func TerminateAll(grace time.Duration) {
+	cmdMu.Lock()
+	cmdAborted = true
+	running := make([]*trackedCmd, 0, len(activeCmds))
+	for tc := range activeCmds {
+		running = append(running, tc)
+	}
+	cmdMu.Unlock()
+
+	if len(running) == 0 {
+		return
+	}
+
+	for _, tc := range running {
+		select {
+		case <-tc.done:
+		default:
+			_ = syscall.Kill(-tc.pid, syscall.SIGTERM)
+		}
+	}
+
+	allDone := make(chan struct{})
+	go func() {
+		for _, tc := range running {
+			<-tc.done
+		}
+		close(allDone)
+	}()
+
+	if grace > 0 {
+		timer := time.NewTimer(grace)
+		select {
+		case <-allDone:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
+	for _, tc := range running {
+		select {
+		case <-tc.done:
+		default:
+			_ = syscall.Kill(-tc.pid, syscall.SIGKILL)
+		}
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-allDone:
+	case <-timer.C:
+	}
+}
+
 // Run executes an external command and checks the return status.
-// Returns true on success and false otherwise.
 func Run(cmd *exec.Cmd, workDir string, env map[string]string, stdout io.Writer, stderr io.Writer) error {
 	cmd.Dir = workDir
 	cmd.Env = parseEnv(env)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	return cmd.Run()
+	return runTracked(cmd)
 }
 
 // Output executes an external command, checks the return status, and
 // returns the command stdout.
 func Output(cmd *exec.Cmd, workDir string, env map[string]string, stderr io.Writer) (string, error) {
+	var buf bytes.Buffer
 	cmd.Dir = workDir
 	cmd.Env = parseEnv(env)
+	cmd.Stdout = &buf
 	cmd.Stderr = stderr
-	out, err := cmd.Output()
-	return string(out), err
+	err := runTracked(cmd)
+	return buf.String(), err
+}
+
+// LimitedRunContext works like LimitedRun but abandons waiting for a
+// concurrency slot or rate-limit token when ctx is canceled.
+func LimitedRunContext(ctx context.Context, cmd *exec.Cmd, workDir string, env map[string]string, stdout io.Writer, stderr io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case capper <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-capper }()
+	if err := limiter.Wait(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return Run(cmd, workDir, env, stdout, stderr)
 }
 
 // LimitedRun works like Run but caps the number of running commands.
 // At most cmdCap commands passed by LimitedRun can run at the same time.
 func LimitedRun(cmd *exec.Cmd, workDir string, env map[string]string, stdout io.Writer, stderr io.Writer) error {
-	capper <- struct{}{}
-	defer func() { <-capper }()
-	err := limiter.Wait(context.Background())
-	if err != nil {
-		return err
-	}
-	return Run(cmd, workDir, env, stdout, stderr)
+	return LimitedRunContext(context.Background(), cmd, workDir, env, stdout, stderr)
 }
 
 // LimitedOutput works like Output but caps the number of running commands.
@@ -90,10 +233,13 @@ func LimitedOutput(cmd *exec.Cmd, workDir string, env map[string]string, stderr 
 // CombinedOutput executes an external command, checks the return status, and
 // returns the combined stdout and stderr.
 func CombinedOutput(cmd *exec.Cmd, workDir string, env map[string]string) (string, error) {
+	var buf bytes.Buffer
 	cmd.Dir = workDir
 	cmd.Env = parseEnv(env)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := runTracked(cmd)
+	return buf.String(), err
 }
 
 // parseEnv adds user specified environment to os.Environ.
