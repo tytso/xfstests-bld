@@ -171,7 +171,7 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 		}
 	}
 	if !reserveSharderID(testID) {
-		return nil, fmt.Errorf("testID %s is already running", testID)
+		return nil, testIDInUseError{msg: fmt.Sprintf("testID %s is already running", testID)}
 	}
 
 	var log *logrus.Entry

@@ -118,7 +118,7 @@ func NewGitWatcher(c server.TaskRequest, testID string) (*GitWatcher, error) {
 	}
 
 	if !reserveWatcherID(testID) {
-		return nil, fmt.Errorf("given testID is already linked with a watcher")
+		return nil, testIDInUseError{msg: "given testID is already linked with a watcher"}
 	}
 
 	var log *logrus.Entry

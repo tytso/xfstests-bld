@@ -16,6 +16,7 @@ The endpoints are:
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -28,7 +29,25 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-var forwardKCS = ForwardKCS
+const maxAutoTestIDTries = 5
+
+var (
+	errTestIDInUse = errors.New("testID is already in use")
+
+	forwardKCS        = ForwardKCS
+	getTimeStamp      = mymath.GetTimeStamp
+	newGitWatcher     = NewGitWatcher
+	newShardScheduler = NewShardScheduler
+	runGitWatcher     = func(w *GitWatcher) { go w.Run() }
+	runShardScheduler = func(s *ShardScheduler) { go s.Run() }
+)
+
+type testIDInUseError struct {
+	msg string
+}
+
+func (e testIDInUseError) Error() string { return e.msg }
+func (e testIDInUseError) Unwrap() error { return errTestIDInUse }
 
 // validateTaskCmdLine parses and validates test configurations and group names
 // in a user request before starting a git watcher or forwarding a build or
@@ -95,9 +114,11 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, interna
 	}
 
 	var testID string
+	autoTestID := false
 	if c.ExtraOptions == nil {
 		if c.Options.TestRunID == "" {
-			testID = mymath.GetTimeStamp()
+			testID = getTimeStamp()
+			autoTestID = true
 			log.WithField("testID", testID).Info("User request, generating testID")
 		} else {
 			testID = c.Options.TestRunID
@@ -138,13 +159,26 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, interna
 
 		if c.Options.BranchName != "" {
 			log.Info("User requests a git watch, launching git repo monitor")
-			watcher, err := NewGitWatcher(c, testID)
+			var watcher *GitWatcher
+			for attempt := 1; ; attempt++ {
+				watcher, err = newGitWatcher(c, testID)
+				if !autoTestID || !errors.Is(err, errTestIDInUse) || attempt == maxAutoTestIDTries {
+					break
+				}
+				prevID := testID
+				testID = getTimeStamp()
+				response.TestID = testID
+				log.WithFields(logrus.Fields{
+					"oldTestID": prevID,
+					"testID":    testID,
+				}).Info("Auto-generated testID already in use by watcher, retrying with new testID")
+			}
 			if err != nil {
 				log.WithField("testID", testID).WithError(err).Error("Failed to create git watcher")
 				_ = server.SendErrorResponse(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			go watcher.Run()
+			runGitWatcher(watcher)
 
 			response.Msg = "Git repo monitor initiating"
 
@@ -194,14 +228,26 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, interna
 			go sharder.MockRun()
 
 		} else {
-			sharder, err = NewShardScheduler(c, testID)
+			for attempt := 1; ; attempt++ {
+				sharder, err = newShardScheduler(c, testID)
+				if !autoTestID || !errors.Is(err, errTestIDInUse) || attempt == maxAutoTestIDTries {
+					break
+				}
+				prevID := testID
+				testID = getTimeStamp()
+				response.TestID = testID
+				log.WithFields(logrus.Fields{
+					"oldTestID": prevID,
+					"testID":    testID,
+				}).Info("Auto-generated testID already in use by sharder, retrying with new testID")
+			}
 			if err != nil {
 				log.WithField("testID", testID).WithError(err).Error("Failed to create test sharder")
 				_ = server.SendErrorResponse(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			log.Info("Test sharder created")
-			go sharder.Run()
+			runShardScheduler(sharder)
 		}
 
 		response.Msg = "Launching tests"
