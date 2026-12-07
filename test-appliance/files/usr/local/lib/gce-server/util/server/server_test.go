@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -10,6 +11,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -18,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -523,4 +527,503 @@ func TestSessionKeyPermissionsCookieFlagsBodyLimitAndStatusCodes(t *testing.T) {
 	if err := json.Unmarshal(panicRec.Body.Bytes(), &panicResp); err != nil || panicResp.Status || panicResp.Msg != "simulated boom" {
 		t.Fatalf("unexpected FailureHandler JSON body: %q (err=%v)", panicRec.Body.String(), err)
 	}
+}
+
+func saveSendRequestGlobals(t *testing.T) {
+	t.Helper()
+	origCert := certPath
+	origName := tlsServerName
+	origInterval := internalRetryInterval
+	origDial := internalDialTimeout
+	origHandshake := internalTLSHandshakeTimeout
+	origMax := internalMaxAttempts
+	t.Cleanup(func() {
+		certPath = origCert
+		tlsServerName = origName
+		internalRetryInterval = origInterval
+		internalDialTimeout = origDial
+		internalTLSHandshakeTimeout = origHandshake
+		internalMaxAttempts = origMax
+	})
+}
+
+func generatePinnedCAAndLeafPair(t *testing.T, dnsSANs []string) (string, tls.Certificate) {
+	t.Helper()
+	now := time.Now()
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		Subject:               pkix.Name{CommonName: "*.test-project.gce-xfstests"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              dnsSANs,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	certFile := filepath.Join(t.TempDir(), "ca-pinned.pem")
+	if err := os.WriteFile(certFile, caPEM, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(101),
+		Subject:               pkix.Name{CommonName: "*.test-project.gce-xfstests"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              dnsSANs,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	leafKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(leafKey)})
+	pair, err := tls.X509KeyPair(leafPEM, leafKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certFile, pair
+}
+
+type scriptedTLSListener struct {
+	net.Listener
+	tlsCfg  *tls.Config
+	onConn  func(attempt int, raw net.Conn) (net.Conn, bool)
+	attempt atomic.Int32
+}
+
+func (l *scriptedTLSListener) Accept() (net.Conn, error) {
+	for {
+		raw, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		n := int(l.attempt.Add(1))
+		conn, pass := l.onConn(n, raw)
+		if !pass {
+			continue
+		}
+		return tls.Server(conn, l.tlsCfg), nil
+	}
+}
+
+func startScriptedHTTPSServer(t *testing.T, pair tls.Certificate, onConn func(attempt int, raw net.Conn) (net.Conn, bool), handler http.Handler) (string, *atomic.Int32) {
+	t.Helper()
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &scriptedTLSListener{
+		Listener: rawLn,
+		tlsCfg: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{pair},
+		},
+		onConn: onConn,
+	}
+	srv := &http.Server{Handler: handler}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	return "https://" + rawLn.Addr().String(), &ln.attempt
+}
+
+func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
+	now := time.Now()
+	validCertFile, validPair := generateTestCertFiles(t,
+		now.Add(-time.Hour), now.Add(24*time.Hour),
+		[]string{"*.test-project.gce-xfstests"},
+	)
+	_, roguePair := generateTestCertFiles(t,
+		now.Add(-time.Hour), now.Add(24*time.Hour),
+		[]string{"*.test-project.gce-xfstests"},
+	)
+	expiredCertFile, _ := generateTestCertFiles(t,
+		now.Add(-48*time.Hour), now.Add(-time.Hour),
+		[]string{"*.test-project.gce-xfstests"},
+	)
+	pinnedCAFile, caSignedLeafPair := generatePinnedCAAndLeafPair(t, []string{"*.test-project.gce-xfstests"})
+
+	t.Run("retries connection refused until server starts and sends full body", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 40 * time.Millisecond
+		internalDialTimeout = 500 * time.Millisecond
+		internalTLSHandshakeTimeout = 500 * time.Millisecond
+		internalMaxAttempts = 10
+
+		probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := probeLn.Addr().String()
+		_ = probeLn.Close()
+
+		var gotBody string
+		var gotCT string
+		var srvMu sync.Mutex
+		var srv *http.Server
+		srvReady := make(chan error, 1)
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			ln, err := net.Listen("tcp", addr)
+			if err != nil {
+				srvReady <- err
+				return
+			}
+			tlsLn := tls.NewListener(ln, &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{validPair},
+			})
+			s := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				srvMu.Lock()
+				gotBody = string(b)
+				gotCT = r.Header.Get("Content-Type")
+				srvMu.Unlock()
+				_ = SendResponse(w, r, SimpleResponse{Status: true, Msg: "ok"})
+			})}
+			srvMu.Lock()
+			srv = s
+			srvMu.Unlock()
+			srvReady <- nil
+			_ = s.Serve(tlsLn)
+		}()
+		t.Cleanup(func() {
+			<-srvReady
+			srvMu.Lock()
+			s := srv
+			srvMu.Unlock()
+			if s != nil {
+				_ = s.Close()
+			}
+		})
+
+		wantBody := `{"orig_cmdline":"c21va2U=","options":{"commit_id":"HEAD"}}`
+		req, err := http.NewRequest(http.MethodPost, "https://"+addr+"/internal", bytes.NewBufferString(wantBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := sendRequest(req, 2*time.Second, nil)
+		if err != nil {
+			t.Fatalf("sendRequest failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		srvMu.Lock()
+		defer srvMu.Unlock()
+		if gotBody != wantBody {
+			t.Fatalf("server received body %q, want %q", gotBody, wantBody)
+		}
+		if gotCT != "application/json" {
+			t.Fatalf("Content-Type = %q, want application/json", gotCT)
+		}
+	})
+
+	t.Run("retries TLS handshake EOF and preserves POST body", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 20 * time.Millisecond
+		internalDialTimeout = time.Second
+		internalTLSHandshakeTimeout = time.Second
+		internalMaxAttempts = 5
+
+		var gotBody string
+		url, attempts := startScriptedHTTPSServer(t, validPair, func(attempt int, raw net.Conn) (net.Conn, bool) {
+			if attempt == 1 {
+				_ = raw.Close()
+				return nil, false
+			}
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			gotBody = string(b)
+			_ = SendResponse(w, r, SimpleResponse{Status: true, Msg: "ok"})
+		}))
+
+		wantBody := `{"orig_cmdline":"dGVzdA=="}`
+		req, err := http.NewRequest(http.MethodPost, url+"/internal", bytes.NewBufferString(wantBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := sendRequest(req, 2*time.Second, nil)
+		if err != nil {
+			t.Fatalf("sendRequest failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+		if gotBody != wantBody {
+			t.Fatalf("body = %q, want %q", gotBody, wantBody)
+		}
+	})
+
+	t.Run("retries TLS handshake timeout", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 20 * time.Millisecond
+		internalDialTimeout = time.Second
+		internalTLSHandshakeTimeout = 80 * time.Millisecond
+		internalMaxAttempts = 5
+
+		stalledDone := make(chan struct{})
+		url, attempts := startScriptedHTTPSServer(t, validPair, func(attempt int, raw net.Conn) (net.Conn, bool) {
+			if attempt == 1 {
+				go func() {
+					defer close(stalledDone)
+					defer raw.Close()
+					time.Sleep(300 * time.Millisecond)
+				}()
+				return nil, false
+			}
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = SendResponse(w, r, SimpleResponse{Status: true, Msg: "ok"})
+		}))
+		t.Cleanup(func() { <-stalledDone })
+
+		req, err := http.NewRequest(http.MethodPost, url+"/internal", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := sendRequest(req, 2*time.Second, nil)
+		if err != nil {
+			t.Fatalf("sendRequest failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+	})
+
+	t.Run("fails immediately on rogue certificate without retry", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 5 * time.Second
+		internalMaxAttempts = 5
+
+		url, attempts := startScriptedHTTPSServer(t, roguePair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = SendResponse(w, r, SimpleResponse{Status: true})
+		}))
+
+		req, err := http.NewRequest(http.MethodPost, url+"/internal", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = sendRequest(req, 2*time.Second, nil)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected rogue certificate error")
+		}
+		if !isNonRetryableError(err) {
+			t.Fatalf("expected non-retryable error, got %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1 (no retry)", attempts.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("unexpected retry delay: %v", elapsed)
+		}
+	})
+
+	t.Run("fails immediately on pinned cert mismatch without retry", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = pinnedCAFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 5 * time.Second
+		internalMaxAttempts = 5
+
+		url, attempts := startScriptedHTTPSServer(t, caSignedLeafPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = SendResponse(w, r, SimpleResponse{Status: true})
+		}))
+
+		req, err := http.NewRequest(http.MethodPost, url+"/internal", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = sendRequest(req, 2*time.Second, nil)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected pinned cert mismatch error")
+		}
+		if !errors.Is(err, errPeerCertVerification) {
+			t.Fatalf("expected errPeerCertVerification, got %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1 (no retry)", attempts.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("unexpected retry delay: %v", elapsed)
+		}
+	})
+
+	t.Run("fails immediately on expired pinned cert file", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = expiredCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 5 * time.Second
+		internalMaxAttempts = 5
+
+		req, err := http.NewRequest(http.MethodPost, "https://127.0.0.1:1/internal", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = sendRequest(req, time.Second, nil)
+		if err == nil || !strings.Contains(err.Error(), "expired") {
+			t.Fatalf("expected expired cert error, got %v", err)
+		}
+		if time.Since(start) > time.Second {
+			t.Fatal("expired cert check slept unexpectedly")
+		}
+	})
+
+	t.Run("exhausted retries wrap underlying error with no trailing sleep", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 120 * time.Millisecond
+		internalMaxAttempts = 3
+
+		url, attempts := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			_ = raw.Close()
+			return nil, false
+		}, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+		req, err := http.NewRequest(http.MethodPost, url+"/internal", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = sendRequest(req, time.Second, nil)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error after exhausting retries")
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts.Load())
+		}
+		if !strings.Contains(err.Error(), "failed after 3 attempt(s):") || errors.Unwrap(err) == nil {
+			t.Fatalf("expected wrapped underlying error, got %v", err)
+		}
+		// 2 sleeps between 3 attempts (~240ms), strictly less than 3 sleeps (360ms).
+		if elapsed < 200*time.Millisecond || elapsed >= 340*time.Millisecond {
+			t.Fatalf("elapsed = %v, expected ~240ms with no trailing sleep", elapsed)
+		}
+	})
+
+	t.Run("does not follow redirects and rejects non-replayable body", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 10 * time.Millisecond
+		internalMaxAttempts = 2
+
+		var targetHits atomic.Int32
+		url, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirected" {
+				targetHits.Add(1)
+				_ = SendResponse(w, r, SimpleResponse{Status: true})
+				return
+			}
+			http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+		}))
+
+		req, err := http.NewRequest(http.MethodPost, url+"/internal", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := sendRequest(req, 2*time.Second, nil)
+		if err != nil {
+			t.Fatalf("sendRequest failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusTemporaryRedirect {
+			t.Fatalf("status = %d, want 307", resp.StatusCode)
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("redirect target was hit %d times, want 0", targetHits.Load())
+		}
+
+		// Non-replayable body fails up front without dialing.
+		nonReplayReq, err := http.NewRequest(http.MethodPost, url+"/internal", io.NopCloser(strings.NewReader(`{}`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sendRequest(nonReplayReq, time.Second, nil); err == nil || !strings.Contains(err.Error(), "not replayable") {
+			t.Fatalf("expected non-replayable error, got %v", err)
+		}
+	})
+
+	t.Run("context cancellation aborts retry sleep promptly", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 10 * time.Second
+		internalMaxAttempts = 5
+
+		url, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			_ = raw.Close()
+			return nil, false
+		}, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			cancel()
+		}()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/internal", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = sendRequest(req, time.Second, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("cancellation waited too long: %v", time.Since(start))
+		}
+	})
 }

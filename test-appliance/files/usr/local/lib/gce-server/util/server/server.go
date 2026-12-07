@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -127,9 +128,17 @@ func (r ResultType) String() string {
 const (
 	kcsTimeout     = 5 * time.Minute
 	ltmTimeout     = 5 * time.Minute
-	checkInterval  = 1 * time.Minute
 	launchInterval = 2 * time.Minute
 	maxAttempts    = 10
+)
+
+var (
+	internalRetryInterval       = 1 * time.Minute
+	internalDialTimeout         = 10 * time.Second
+	internalTLSHandshakeTimeout = 10 * time.Second
+	internalMaxAttempts         = 10
+
+	errPeerCertVerification = errors.New("peer certificate verification failed")
 )
 
 // UserOptions contains configs user sends to LTM or KCS.
@@ -733,7 +742,7 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 		timeout = kcsTimeout
 	}
 
-	resp, err := sendRequest(req, timeout)
+	resp, err := sendRequest(req, timeout, log)
 	check.Panic(err, log, "Failed to send request")
 
 	defer resp.Body.Close()
@@ -790,52 +799,97 @@ func buildInternalTLSConfig(certFile string, serverName string) (*tls.Config, er
 		ServerName: serverName,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 || !bytes.Equal(rawCerts[0], expectedRaw) {
-				return fmt.Errorf("peer certificate does not match pinned project certificate")
+				return fmt.Errorf("%w: peer certificate does not match pinned project certificate", errPeerCertVerification)
 			}
 			peerCert, err := x509.ParseCertificate(rawCerts[0])
 			if err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errPeerCertVerification, err)
 			}
 			checkNow := time.Now()
 			if checkNow.Before(peerCert.NotBefore) || checkNow.After(peerCert.NotAfter) {
-				return fmt.Errorf("peer certificate outside validity window")
+				return fmt.Errorf("%w: peer certificate outside validity window", errPeerCertVerification)
 			}
 			return nil
 		},
 	}, nil
 }
 
-func sendRequest(req *http.Request, timeout time.Duration) (*http.Response, error) {
-	req.Header.Set("Content-Type", "application/json")
+func isNonRetryableError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, errPeerCertVerification) {
+		return true
+	}
+	var certVerifyErr *tls.CertificateVerificationError
+	return errors.As(err, &certVerifyErr)
+}
+
+func sendRequest(req *http.Request, timeout time.Duration, log *logrus.Entry) (*http.Response, error) {
+	if req.Body != nil && req.GetBody == nil {
+		return nil, fmt.Errorf("request body is not replayable")
+	}
 
 	tlsConfig, err := buildInternalTLSConfig(certPath, tlsServerName)
 	if err != nil {
 		return nil, err
 	}
-	transport := &http.Transport{TLSClientConfig: tlsConfig}
+	dialer := &net.Dialer{Timeout: internalDialTimeout}
+	transport := &http.Transport{
+		TLSClientConfig:     tlsConfig,
+		DisableKeepAlives:   true,
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: internalTLSHandshakeTimeout,
+	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
-	var resp *http.Response
-	for attempts := maxAttempts; attempts > 0; attempts-- {
+	attempts := internalMaxAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	ctx := req.Context()
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		attemptReq := req.Clone(ctx)
+		attemptReq.Header.Set("Content-Type", "application/json")
 		if req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {
 				return nil, err
 			}
-			req.Body = body
+			attemptReq.Body = body
 		}
-		resp, err = client.Do(req)
+		resp, err := client.Do(attemptReq)
 		if err == nil {
 			return resp, nil
 		}
-		time.Sleep(checkInterval)
+		lastErr = err
+		if isNonRetryableError(err) || ctx.Err() != nil {
+			return nil, fmt.Errorf("failed after %d attempt(s): %w", attempt, err)
+		}
+		if log != nil {
+			log.WithFields(logrus.Fields{
+				"attempt":     attempt,
+				"maxAttempts": attempts,
+			}).WithError(err).Warn("Internal request attempt failed")
+		}
+		if attempt < attempts {
+			timer := time.NewTimer(internalRetryInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, fmt.Errorf("failed after %d attempt(s): %w", attempt, ctx.Err())
+			case <-timer.C:
+			}
+		}
 	}
 
-	return nil, fmt.Errorf("Failed to get response within %d attempts", maxAttempts)
+	return nil, fmt.Errorf("failed after %d attempt(s): %w", attempts, lastErr)
 }
 
 /*
