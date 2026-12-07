@@ -1,0 +1,54 @@
+#!/bin/bash
+#
+# Wrapper around mkfs.xfs that applies an LTS defaults config file via
+# -c defaults=<file> when XFS_MKFS_DEFAULTS_FILE is set.  This ensures
+# direct $MKFS_XFS_PROG invocations and _scratch_do_mkfs conflict-fallback
+# retries still create filesystems compatible with older kernels.
+#
+# Compatibility note for upstream xfstests binary-grep probes:
+# Two probes in upstream xfstests grep the file at $MKFS_XFS_PROG directly
+# instead of invoking it:
+#   - common/xfs:_scratch_xfs_force_no_metadir() runs:
+#         grep -q 'metadir=' $MKFS_XFS_PROG
+#   - tests/xfs/841:_check_mkfs_xfs_options() runs:
+#         grep -q SOURCE_DATE_EPOCH "$MKFS_XFS_PROG"
+# Because xfstests-bld enforces xfsprogs >= v7.2.0 (while metadir= was
+# added in v6.13.0 and SOURCE_DATE_EPOCH in v6.18.0), the wrapped mkfs.xfs
+# binary always supports both features.  Keeping those two tokens in this
+# comment prevents both probes from falsely failing while this wrapper is
+# in PATH.  This comment can be removed once upstream xfstests replaces
+# both binary greps with execution/functional probes, and this entire
+# wrapper can be removed once upstream mkfs.xfs honours an environment
+# variable for default config files.
+
+real="${XFS_MKFS_REAL:-${XFSTESTS_DIR:-/root/xfstests}/bin/mkfs.xfs}"
+
+if test -n "$XFS_MKFS_DEFAULTS_FILE" -a $# -gt 0 ; then
+    skip_inject=
+    prev=
+    for arg ; do
+	if test "$prev" = "-c" ; then
+	    case "$arg" in
+		*defaults=*)
+		    skip_inject=yes
+		    break
+		    ;;
+	    esac
+	fi
+	case "$arg" in
+	    -V|-h|--help|-c*defaults=*)
+		skip_inject=yes
+		break
+		;;
+	esac
+	prev="$arg"
+    done
+    if test -z "$skip_inject" ; then
+	set -o pipefail
+	"$real" -c "defaults=$XFS_MKFS_DEFAULTS_FILE" "$@" |
+	    sed '/^Parameters parsed from defaults config file .* successfully$/d'
+	exit "${PIPESTATUS[0]}"
+    fi
+fi
+
+exec "$real" "$@"

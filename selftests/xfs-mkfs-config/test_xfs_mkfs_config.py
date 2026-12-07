@@ -13,6 +13,16 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GEN_TARBALL = REPO_ROOT / "fstests-bld" / "gen-tarball"
+WRAPPER = (
+    REPO_ROOT
+    / "test-appliance"
+    / "files"
+    / "usr"
+    / "local"
+    / "lib"
+    / "xfs-mkfs-defaults"
+    / "mkfs.xfs"
+)
 
 
 def make_executable(path: Path, content: str) -> None:
@@ -165,6 +175,93 @@ class TestGenTarballXfsprogsChecks(unittest.TestCase):
         res, _ = self._run_gen_tarball(include_lts_confs=False)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("lts_*.conf not found", res.stderr)
+
+
+class TestMkfsXfsWrapper(unittest.TestCase):
+    def _run_wrapper(self, args: list[str], defaults_file: str | None = None, exit_code: int = 0):
+        with tempfile.TemporaryDirectory(prefix="xfs-wrap-") as td:
+            t = Path(td)
+            log = t / "args.log"
+            fake_real = t / "fake-mkfs.xfs"
+            make_executable(
+                fake_real,
+                "#!/bin/bash\n"
+                f'if test $# -gt 0 ; then printf "%s\\n" "$@" > "{log}" ; fi\n'
+                'for a ; do\n'
+                '    case "$a" in\n'
+                '        *defaults=*)\n'
+                '            echo "Parameters parsed from defaults config file ${a#*defaults=} successfully"\n'
+                '            ;;\n'
+                '    esac\n'
+                'done\n'
+                'echo "meta-data=/dev/fake isize=512"\n'
+                'echo "stderr-line" >&2\n'
+                f"exit {exit_code}\n",
+            )
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "XFS_MKFS_REAL": str(fake_real),
+            }
+            if defaults_file is not None:
+                env["XFS_MKFS_DEFAULTS_FILE"] = defaults_file
+            res = subprocess.run([str(WRAPPER), *args], env=env, capture_output=True, text=True)
+            recorded = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            return res, recorded
+
+    def test_injects_defaults_and_strips_banner(self):
+        res, recorded = self._run_wrapper(["-f", "/dev/vdd"], defaults_file="/cfg/lts_6.12.conf")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(recorded, ["-c", "defaults=/cfg/lts_6.12.conf", "-f", "/dev/vdd"])
+        self.assertEqual(res.stdout, "meta-data=/dev/fake isize=512\n")
+        self.assertEqual(res.stderr, "stderr-line\n")
+
+    def test_preserves_nonzero_exit_status(self):
+        res, recorded = self._run_wrapper(
+            ["-f", "/dev/vdd"], defaults_file="/cfg/lts_6.12.conf", exit_code=1
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(recorded, ["-c", "defaults=/cfg/lts_6.12.conf", "-f", "/dev/vdd"])
+        self.assertNotIn("Parameters parsed from defaults config file", res.stdout)
+        self.assertEqual(res.stderr, "stderr-line\n")
+
+    def test_passthrough_when_env_unset(self):
+        res, recorded = self._run_wrapper(["-f", "/dev/vdd"], defaults_file=None)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(recorded, ["-f", "/dev/vdd"])
+
+    def test_passthrough_on_no_args_version_and_help(self):
+        for args in ([], ["-V"], ["-h"], ["--help"]):
+            with self.subTest(args=args):
+                res, recorded = self._run_wrapper(args, defaults_file="/cfg/lts_6.12.conf")
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(recorded, args)
+
+    def test_passthrough_when_caller_passes_defaults(self):
+        for args in (
+            ["-c", "defaults=/other.conf", "/dev/vdd"],
+            ["-cdefaults=/other.conf", "/dev/vdd"],
+            ["-c", "options=/a.conf,defaults=/other.conf", "/dev/vdd"],
+        ):
+            with self.subTest(args=args):
+                res, recorded = self._run_wrapper(args, defaults_file="/cfg/lts_6.12.conf")
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(recorded, args)
+                # Caller explicitly requested defaults=, so banner is NOT stripped.
+                self.assertIn("Parameters parsed from defaults config file", res.stdout)
+
+    def test_does_not_skip_on_label_matching_defaults(self):
+        res, recorded = self._run_wrapper(
+            ["-L", "defaults=1", "/dev/vdd"], defaults_file="/cfg/lts_6.12.conf"
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(
+            recorded, ["-c", "defaults=/cfg/lts_6.12.conf", "-L", "defaults=1", "/dev/vdd"]
+        )
+
+    def test_binary_grep_compat_tokens_present(self):
+        text = WRAPPER.read_text(encoding="utf-8")
+        self.assertIn("metadir=", text)
+        self.assertIn("SOURCE_DATE_EPOCH", text)
 
 
 if __name__ == "__main__":
