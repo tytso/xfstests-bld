@@ -18,6 +18,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"thunk.org/gce-server/util/check"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/sirupsen/logrus"
 )
+
+const maxAutoTestIDTries = 5
 
 var (
 	startBuildFunc = StartBuild
@@ -53,10 +56,11 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 		"extraOptions": c.ExtraOptions,
 	}).Info("Received build request")
 
+	digest, err := server.TaskRequestDigest(c)
+	check.Panic(err, log, "Failed to compute request digest")
+
 	var handle *server.ReplayHandle
 	if internal {
-		digest, err := server.TaskRequestDigest(c)
-		check.Panic(err, log, "Failed to compute request digest")
 		var rec *server.ReplayRecord
 		handle, rec, err = replay.Begin(r.Context(), c.RequestID, digest)
 		switch {
@@ -94,14 +98,32 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 	}
 
 	if c.ExtraOptions == nil {
-		testID := getTimeStamp()
-		log.WithField("testID", testID).Info("User request, generating testID")
-		if err := check.ValidateTestID(testID); err != nil {
-			log.WithField("testID", testID).WithError(err).Error("Invalid generated testID")
-			finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
+		var testID string
+		reserved := false
+		for attempt := 1; attempt <= maxAutoTestIDTries; attempt++ {
+			testID = getTimeStamp()
+			if err := check.ValidateTestID(testID); err != nil {
+				log.WithField("testID", testID).WithError(err).Error("Invalid generated testID")
+				finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
+				return
+			}
+			if reserveBuild(testID, digest) == buildReserved {
+				reserved = true
+				break
+			}
+			log.WithField("testID", testID).Info("Auto-generated KCS testID already building, retrying with new testID")
+		}
+		if !reserved {
+			log.WithField("testID", testID).Error("Failed to reserve unique testID for user build")
+			finish(http.StatusBadRequest, server.SimpleResponse{
+				Status: false,
+				Msg:    fmt.Sprintf("testID %s is already building", testID),
+			})
 			return
 		}
+		log.WithField("testID", testID).Info("User request, generating testID")
 		if !TryBeginTask() {
+			releaseBuild(testID)
 			log.Warn("Rejecting build request while KCS is shutting down")
 			_ = server.SendErrorResponse(w, http.StatusServiceUnavailable, "KCS server is shutting down")
 			return
@@ -109,6 +131,7 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 
 		go func() {
 			defer EndTask()
+			defer releaseBuild(testID)
 			startBuildFunc(c, testID, serverLog)
 		}()
 		response.TestID = testID
@@ -124,7 +147,24 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 				finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
 				return
 			}
+			switch reserveBuild(testID, digest) {
+			case buildDuplicate:
+				log.WithField("testID", testID).Info("Coalescing duplicate in-flight LTM build request")
+				response.TestID = testID
+				response.Msg = "Kernel build already in progress"
+				log.WithField("response", response).Info("Sending response")
+				finish(http.StatusOK, response)
+				return
+			case buildConflict:
+				log.WithField("testID", testID).Warn("Rejecting conflicting in-flight LTM build request")
+				finish(http.StatusBadRequest, server.SimpleResponse{
+					Status: false,
+					Msg:    fmt.Sprintf("testID %s is already building a different request", testID),
+				})
+				return
+			}
 			if !TryBeginTask() {
+				releaseBuild(testID)
 				log.Warn("Rejecting LTM build request while KCS is shutting down")
 				_ = server.SendErrorResponse(w, http.StatusServiceUnavailable, "KCS server is shutting down")
 				return
@@ -132,6 +172,7 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 
 			go func() {
 				defer EndTask()
+				defer releaseBuild(testID)
 				startBuildFunc(c, testID, serverLog)
 			}()
 			response.TestID = testID

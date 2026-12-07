@@ -23,7 +23,37 @@ var (
 	repoMap        = make(map[string]*git.Repository)
 	repoBuildLocks = make(map[string]*sync.Mutex)
 	repoLock       sync.Mutex
+
+	activeBuilds = make(map[string][32]byte)
+	buildMapLock sync.Mutex
 )
+
+type buildReservation int
+
+const (
+	buildReserved buildReservation = iota
+	buildDuplicate
+	buildConflict
+)
+
+func reserveBuild(testID string, digest [32]byte) buildReservation {
+	buildMapLock.Lock()
+	defer buildMapLock.Unlock()
+	if existing, ok := activeBuilds[testID]; ok {
+		if existing == digest {
+			return buildDuplicate
+		}
+		return buildConflict
+	}
+	activeBuilds[testID] = digest
+	return buildReserved
+}
+
+func releaseBuild(testID string) {
+	buildMapLock.Lock()
+	delete(activeBuilds, testID)
+	buildMapLock.Unlock()
+}
 
 func getRepoBuildLock(id string) *sync.Mutex {
 	repoLock.Lock()
