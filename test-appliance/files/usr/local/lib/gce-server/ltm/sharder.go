@@ -72,6 +72,7 @@ type ShardScheduler struct {
 	bucketSubdir       string
 	gsKernel           string
 	kernelVersion      string
+	kernelRelease      string
 	kernelArch         string
 	arch               string
 	reportReceiver     string
@@ -498,6 +499,7 @@ func (sharder *ShardScheduler) releaseQuota() {
 // doesn't have to replicate this work.
 func (sharder *ShardScheduler) getKernelInfo() {
 	sharder.kernelArch = ""
+	sharder.kernelRelease = ""
 	if sharder.gsKernel == "" {
 		return
 	}
@@ -536,14 +538,30 @@ func (sharder *ShardScheduler) getKernelInfo() {
 			} else {
 				sharder.setKernelVersion(val)
 			}
+		} else if key == "KERNEL_RELEASE" && val != "" {
+			if err := check.ValidateTestID(val); err != nil {
+				sharder.log.WithField("kernelRelease", val).WithError(err).Warn("Ignoring invalid kernel release from get-kernel-info")
+			} else {
+				sharder.kernelRelease = val
+			}
 		}
 	}
 }
 
 // effectiveKernelVersion returns the kernel version string used when
-// expanding conditional configuration .list files, or "" when unknown.
+// expanding conditional configuration .list files, falling back to
+// kernelRelease when kernelVersion is a non-numeric tag (such as
+// "next-YYYYMMDD"). Returns "" when unknown.
 func (sharder *ShardScheduler) effectiveKernelVersion() string {
 	ver := sharder.getKernelVersion()
+	if _, ok := parser.ParseKernelVersion(ver); ok {
+		return ver
+	}
+	if sharder.kernelRelease != "" {
+		if _, ok := parser.ParseKernelVersion(sharder.kernelRelease); ok {
+			return sharder.kernelRelease
+		}
+	}
 	if ver == unknownKernelVersion {
 		return ""
 	}

@@ -59,6 +59,12 @@ build_kernel_gs_meta()
 	fi
 	gs_meta_kv="${gs_meta_kv}ver=$KERNEL_VERSION"
     fi
+    if test -n "$KERNEL_RELEASE" ; then
+	if test -n "$gs_meta_kv" ; then
+	    gs_meta_kv="${gs_meta_kv},"
+	fi
+	gs_meta_kv="${gs_meta_kv}krel=$KERNEL_RELEASE"
+    fi
     if test -n "$gs_meta_kv" ; then
 	gs_meta="--custom-metadata=${gs_meta_kv}"
     fi
@@ -647,6 +653,9 @@ case "$1" in
 	get_kernel_file_info "$1"
 	echo KERNEL_ARCH="$KERNEL_ARCH"
 	echo KERNEL_VERSION="$KERNEL_VERSION"
+	if test -n "$KERNEL_RELEASE" ; then
+	    echo KERNEL_RELEASE="$KERNEL_RELEASE"
+	fi
 	exit 0
 	;;
     get-results)
@@ -1351,9 +1360,11 @@ then
 	if ! (
 	    orig_arch="$KERNEL_ARCH"
 	    orig_ver="$KERNEL_VERSION"
+	    orig_krel="$KERNEL_RELEASE"
 	    get_kernel_file_info "$GS_KERNEL"
 	    ( test -z "$orig_arch" -o "$KERNEL_ARCH" = "$orig_arch" ) && \
-		( test -z "$orig_ver" -o "$KERNEL_VERSION" = "$orig_ver" )
+		( test -z "$orig_ver" -o "$KERNEL_VERSION" = "$orig_ver" ) && \
+		( test -z "$orig_krel" -o "$KERNEL_RELEASE" = "$orig_krel" )
 	) ; then
 	    run_gcloud_always storage objects update --no-user-output-enabled \
 		"--update-custom-metadata=${gs_meta_kv}" "$GS_KERNEL"

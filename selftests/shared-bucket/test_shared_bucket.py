@@ -1544,13 +1544,32 @@ def kernel_file_info_local_and_gcs_formats(h):
     check("KERNEL_ARCH=amd64\nKERNEL_VERSION=6.13.0-rc2-00005-g112233445566\n"
           == out, "unexpected relative bzImage output: %r" % out)
 
-    # Non-empty .git_version takes precedence
+    # Non-empty numeric .git_version takes precedence without KERNEL_RELEASE
     with open(os.path.join(bld_x86, ".git_version"), "w") as f:
         f.write("v6.13-rc2-5-g112233445566\n")
     rc, out, err = h.run_client(cli, ["get-kernel-info", bz_in_tree])
     check(rc == 0, out + err)
     check("KERNEL_ARCH=amd64\nKERNEL_VERSION=v6.13-rc2-5-g112233445566\n"
           == out, "unexpected .git_version output: %r" % out)
+
+    # Non-numeric .git_version populates KERNEL_RELEASE from kernel.release
+    with open(os.path.join(bld_x86, ".git_version"), "w") as f:
+        f.write("next-20261205\n")
+    rc, out, err = h.run_client(cli, ["get-kernel-info", bz_in_tree])
+    check(rc == 0, out + err)
+    check("KERNEL_ARCH=amd64\nKERNEL_VERSION=next-20261205\n"
+          "KERNEL_RELEASE=6.13.0-rc2-00005-g112233445566\n" == out,
+          "unexpected non-numeric .git_version output: %r" % out)
+
+    # Non-numeric .git_version without kernel.release falls back to bzImage header
+    os.remove(krel_path)
+    with open(os.path.join(bld_x86, ".git_version"), "w") as f:
+        f.write("ext4_for_linus-20261206\n")
+    rc, out, err = h.run_client(cli, ["get-kernel-info", bz_in_tree])
+    check(rc == 0, out + err)
+    check("KERNEL_ARCH=amd64\nKERNEL_VERSION=ext4_for_linus-20261206\n"
+          "KERNEL_RELEASE=6.13.0-header\n" == out,
+          "unexpected bzImage header KERNEL_RELEASE fallback output: %r" % out)
 
     # 2. Standalone x86 bzImage outside any build tree extracts version from header
     standalone_bz = os.path.join(cli["tmp"], "standalone-bzImage")
@@ -1596,6 +1615,15 @@ def kernel_file_info_local_and_gcs_formats(h):
     rc, out, err = h.run_client(cli, ["get-kernel-info", "gs://bkt/k-empty"])
     check(rc == 0 and out == "KERNEL_ARCH=\nKERNEL_VERSION=\n",
           "unexpected empty metadata output: %r (%s)" % (out, err))
+
+    h.put_gs_object("bkt", "k-next", b"x", custom_fields={
+        "arch": "amd64", "ver": "next-20261205", "krel": "6.19.0-rc1-next"
+    })
+    rc, out, err = h.run_client(cli, ["get-kernel-info", "gs://bkt/k-next"])
+    check(rc == 0 and out == (
+        "KERNEL_ARCH=amd64\nKERNEL_VERSION=next-20261205\n"
+        "KERNEL_RELEASE=6.19.0-rc1-next\n"
+    ), "unexpected krel metadata output: %r (%s)" % (out, err))
 
 
 @test
@@ -1698,6 +1726,50 @@ def ltm_launch_sets_and_repairs_kernel_metadata(h):
     ]
     check(len(update_calls) == 0,
           "unexpected objects update when metadata already matched: %r"
+          % (update_calls,))
+
+    # 4. Non-numeric .git_version tags krel= on upload and repairs cached
+    #    objects that lack krel=, without re-uploading bytes.
+    with open(os.path.join(bld_dir, ".git_version"), "w") as f:
+        f.write("next-20261205\n")
+    krel_file = os.path.join(bld_dir, "include", "config", "kernel.release")
+    os.makedirs(os.path.dirname(krel_file), exist_ok=True)
+    with open(krel_file, "w") as f:
+        f.write("6.19.0-rc1-next-20261205\n")
+
+    # Seed cached gs://bkt/bzImage with matching bytes + arch/ver but missing krel
+    h.put_gs_object("bkt", "bzImage", cfg_bytes, custom_fields={
+        "arch": "amd64", "ver": "next-20261205"
+    })
+    w_before = h.get_gs_writes("bkt", "bzImage")
+    rc, out, err = h.run_client(
+        cli, ["ltm", "--testrunid", "run4", "-c", "ext4/4k", "generic/001"])
+    check(rc == 0, "ltm non-numeric .git_version failed:\n%s\n%s" % (out, err))
+    check(h.get_gs_writes("bkt", "bzImage") == w_before,
+          "expected krel repair without re-uploading bzImage bytes")
+    check(h.get_gs_custom_fields("bkt", "bzImage") == {
+        "arch": "amd64",
+        "ver": "next-20261205",
+        "krel": "6.19.0-rc1-next-20261205",
+    }, "expected krel metadata on gs://bkt/bzImage, got: %r"
+       % (h.get_gs_custom_fields("bkt", "bzImage"),))
+    rc, out, err = h.run_client(cli, ["get-kernel-info", "gs://bkt/bzImage"])
+    check(rc == 0 and out == (
+        "KERNEL_ARCH=amd64\nKERNEL_VERSION=next-20261205\n"
+        "KERNEL_RELEASE=6.19.0-rc1-next-20261205\n"
+    ), "get-kernel-info after krel repair failed: %r" % out)
+
+    # Once krel matches, subsequent launch does NOT call objects update.
+    h.clear_gcloud_log()
+    rc, out, err = h.run_client(
+        cli, ["ltm", "--testrunid", "run5", "-c", "ext4/4k", "generic/001"])
+    check(rc == 0, out + err)
+    update_calls = [
+        c["argv"] for c in h.gcloud_calls()
+        if "objects" in c["argv"] and "update" in c["argv"]
+    ]
+    check(len(update_calls) == 0,
+          "unexpected objects update when krel already matched: %r"
           % (update_calls,))
 
 

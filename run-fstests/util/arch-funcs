@@ -89,6 +89,7 @@ function get_kernel_file_info () {
     local kernel="$1"
     KERNEL_ARCH=
     KERNEL_VERSION=
+    KERNEL_RELEASE=
 
     case "$kernel" in
 	gs://*)
@@ -105,10 +106,12 @@ function get_kernel_file_info () {
 	{
 	    IFS= read -r KERNEL_ARCH
 	    IFS= read -r KERNEL_VERSION
+	    IFS= read -r KERNEL_RELEASE
 	} < <(jq -r '
 	    (.custom_fields // {}) as $cf |
 	    ($cf.arch // ([ $cf | keys[] | select(startswith("arch=")) | ltrimstr("arch=") ][0]) // ""),
-	    ($cf.ver  // ([ $cf | keys[] | select(startswith("ver="))  | ltrimstr("ver=")  ][0]) // "")
+	    ($cf.ver  // ([ $cf | keys[] | select(startswith("ver="))  | ltrimstr("ver=")  ][0]) // ""),
+	    ($cf.krel // ([ $cf | keys[] | select(startswith("krel=")) | ltrimstr("krel=") ][0]) // "")
 	' "$f")
 	rm -f "$f"
     else
@@ -132,6 +135,14 @@ function get_kernel_file_info () {
 		d=$(dirname "$(dirname "$(dirname "$(dirname "$resolved_kernel")")")")
 		if test -s "$d/.git_version" ; then
 		    KERNEL_VERSION=$(head -n 1 "$d/.git_version")
+		    if ! [[ "$KERNEL_VERSION" =~ ^([0-9]+:)?[vV]?[0-9]+\.[0-9]+($|[^0-9]) ]] ; then
+			if test -s "$d/include/config/kernel.release" ; then
+			    KERNEL_RELEASE=$(head -n 1 "$d/include/config/kernel.release")
+			else
+			    KERNEL_RELEASE=$(printf '%s\n' "$info" | \
+				sed -n 's/.*, version \([^, ]*\).*/\1/p')
+			fi
+		    fi
 		elif test -s "$d/include/config/kernel.release" ; then
 		    KERNEL_VERSION=$(head -n 1 "$d/include/config/kernel.release")
 		else

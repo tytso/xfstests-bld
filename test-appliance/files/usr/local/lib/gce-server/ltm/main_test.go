@@ -731,6 +731,9 @@ func TestResolveKernelAndConfigs(t *testing.T) {
 		"if test \"$1\" = \"get-kernel-info\"; then\n" +
 		"    echo \"KERNEL_ARCH=${FAKE_KERNEL_ARCH}\"\n" +
 		"    echo \"KERNEL_VERSION=${FAKE_KERNEL_VERSION}\"\n" +
+		"    if test -n \"${FAKE_KERNEL_RELEASE}\"; then\n" +
+		"        echo \"KERNEL_RELEASE=${FAKE_KERNEL_RELEASE}\"\n" +
+		"    fi\n" +
 		"    exit 0\n" +
 		"fi\n" +
 		"exit 1\n"
@@ -753,6 +756,7 @@ func TestResolveKernelAndConfigs(t *testing.T) {
 		reqArch     string
 		fakeArch    string
 		fakeVer     string
+		fakeRel     string
 		wantConfigs []string
 		wantErr     string
 		wantWarn    bool
@@ -830,6 +834,36 @@ func TestResolveKernelAndConfigs(t *testing.T) {
 			wantErr:  "only_new.list is empty",
 		},
 		{
+			name:        "non-numeric git version falls back to KERNEL_RELEASE >= 6.19",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "amd64",
+			fakeArch:    "amd64",
+			fakeVer:     "next-20261205",
+			fakeRel:     "6.19.0-rc1-next-20261205",
+			wantConfigs: []string{"ext4/4k", "ext4/1k", "ext4/64k"},
+		},
+		{
+			name:        "non-numeric git version falls back to KERNEL_RELEASE < 6.19",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "amd64",
+			fakeArch:    "amd64",
+			fakeVer:     "ext4_for_linus-20261206",
+			fakeRel:     "6.18.4",
+			wantConfigs: []string{"ext4/4k", "ext4/1k"},
+		},
+		{
+			name:        "non-numeric git version without KERNEL_RELEASE warns",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "amd64",
+			fakeArch:    "amd64",
+			fakeVer:     "next-20261205",
+			wantConfigs: []string{"ext4/4k", "ext4/1k"},
+			wantWarn:    true,
+		},
+		{
 			name:        "kernel none warns and defaults conservatively",
 			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
 			gsKernel:    "",
@@ -844,6 +878,7 @@ func TestResolveKernelAndConfigs(t *testing.T) {
 			gceXfstestsEnv = map[string]string{
 				"FAKE_KERNEL_ARCH":    tc.fakeArch,
 				"FAKE_KERNEL_VERSION": tc.fakeVer,
+				"FAKE_KERNEL_RELEASE": tc.fakeRel,
 			}
 			var logBuf bytes.Buffer
 			logger := logrus.New()
@@ -869,6 +904,9 @@ func TestResolveKernelAndConfigs(t *testing.T) {
 			}
 			if !reflect.DeepEqual(s.configs, tc.wantConfigs) {
 				t.Errorf("configs = %v, want %v", s.configs, tc.wantConfigs)
+			}
+			if tc.fakeVer != "" && s.getKernelVersion() != tc.fakeVer {
+				t.Errorf("kernelVersion = %q, want display tag %q preserved", s.getKernelVersion(), tc.fakeVer)
 			}
 			hasWarn := strings.Contains(logBuf.String(), "level=warning")
 			if tc.wantWarn && !hasWarn {
