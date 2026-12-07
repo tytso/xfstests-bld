@@ -126,6 +126,20 @@ full", which will start multiple VM's for each file system
 configuration, and will take a few hours, if you have access to a GCE
 account.
 
+When running XFS tests (including `xfs:overlay` and `xfs:nfs`) on a
+kernel older than the appliance's `xfsprogs` release, the appliance
+automatically selects the newest `lts_*.conf` file shipped with
+`xfsprogs` that is not newer than the running kernel (with 5.14 mapped
+to `lts_5.15`) and applies it via `mkfs.xfs -c defaults=` through a
+`mkfs.xfs` wrapper so that direct `mkfs.xfs` calls and conflict retries
+remain mountable on older kernels.  You can override this on
+`kvm-xfstests`, `gce-xfstests`, or LTM runs with `--mkfs-config <name>`
+to choose a specific config file (from `fs/<fs>/mkfs_cfg/` or
+`share/xfsprogs/mkfs/`), or `--mkfs-config none` to opt out and use
+`mkfs.xfs` built-in defaults.  On 6.18 LTS kernels (`lts_6.18.conf`,
+which keeps `metadir=0`), pass `-c xfs/metadir` explicitly if you want
+metadata directory tree coverage.
+
 ### Running an interactive shell
 
 The command "kvm-xfstests shell" will allow you to examine the tests

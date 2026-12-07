@@ -38,6 +38,19 @@ The build also supports some optional repositories which are only
 included when their URLs are uncommented in the config file; see the
 config file for a full list.
 
+### xfsprogs version requirement
+
+When XFS is tested on a kernel older than the xfsprogs release, the test
+appliance formats file systems with the feature set of the next older
+LTS kernel, using the `lts_*.conf` files shipped with xfsprogs and
+`mkfs.xfs -c defaults=`.  This requires xfsprogs v7.2.0 or newer.  The
+default `XFSPROGS_COMMIT` satisfies this, and `fstests-bld/gen-tarball`
+checks for xfsprogs >= v7.2.0, `-c defaults=` support, and installed
+`share/xfsprogs/mkfs/lts_*.conf` files before creating `xfstests.tar.gz`.
+If an appliance image was built with an older xfsprogs, XFS
+configurations on kernels older than xfsprogs are reported as
+configuration errors instead of being run.
+
 ## Choosing a build type
 
 xfstests-bld can be used to build xfstests and its dependencies for
