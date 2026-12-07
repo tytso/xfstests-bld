@@ -9,6 +9,7 @@ offline tests:
 * appliance
 * ltm-kcs
 * run-all-offline-tests
+* appliance-scripts/test_dax_pmem_cli.py
 * appliance-scripts/test_gce_finalize_wait.py
 * appliance-scripts/test_gce_setup_scratch.py
 * appliance-scripts/test_kvm_do_setup.py
@@ -67,6 +68,13 @@ gce-xfstests.
 This test script will run self-tests for the LTM and KCS server.
 
 ## appliance-scripts
+
+`appliance-scripts/test_dax_pmem_cli.py` runs offline CLI tests for DAX
+persistent-memory setup in `run-fstests/util/parse_cli`, verifying
+`memmap=9G!4G:memmap=9G!14G`, default 26 GiB RAM and 4 vCPU sizing, the
+24 GiB RAM floor, preservation of explicit `-n` and `--machtype`, and
+`-o` option joining across `kvm-xfstests --no-action` and
+`gce-xfstests --no-action`.
 
 `appliance-scripts/test_gce_finalize_wait.py` runs offline tests for
 `test-appliance/files/usr/local/lib/gce-finalize-wait`, verifying that

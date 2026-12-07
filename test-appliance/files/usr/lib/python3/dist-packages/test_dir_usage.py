@@ -190,10 +190,10 @@ def find_test_dir_space_skips(
 
     Matches _require_fs_space messages against TEST_DIR (exact or path prefix,
     covering overlay mounts under OVL_BASE_TEST_DIR) and ignores scratch skips.
-    Suppresses skips when the device is too small ever to satisfy the test
-    (e.g. 4 GiB /dev/pmem0 DAX configs).
+    Suppresses skips when total_kb is known and the device is too small ever to
+    satisfy the test.
     """
-    test_dir, test_dev = read_config_test_dir(config_dir)
+    test_dir, _test_dev = read_config_test_dir(config_dir)
     if not test_dir:
         return []
 
@@ -211,10 +211,7 @@ def find_test_dir_space_skips(
             mnt = m.group(2).rstrip("/")
             if mnt != test_dir and not mnt.startswith(test_dir + "/"):
                 continue
-            if total_kb is not None:
-                if req_gb * 1024 * 1024 >= total_kb:
-                    continue
-            elif test_dev == "/dev/pmem0" and req_gb >= 4:
+            if total_kb is not None and req_gb * 1024 * 1024 >= total_kb:
                 continue
             key = (testcase.name, req_gb)
             if key not in seen:

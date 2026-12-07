@@ -1493,7 +1493,9 @@ class TestTestDirUsageAndSummaryWarnings(unittest.TestCase):
                 [("xfs/144", 3)],
             )
 
-            # DAX config without test-dir-usage: /dev/pmem0 suppresses >=4GB skips.
+            # DAX config (/dev/pmem0 is now 9 GiB): without test-dir-usage,
+            # skips are reported just like /dev/vdb; suppression is driven by
+            # measured total_kb (legacy 4 GiB suppressed, 9 GiB reported).
             dax_dir = t / "dax"
             self._write_suite(
                 dax_dir,
@@ -1512,7 +1514,15 @@ class TestTestDirUsageAndSummaryWarnings(unittest.TestCase):
             dax_ts = JUnitXml.fromfile(str(dax_dir / "results.xml"))
             self.assertEqual(
                 tdu.find_test_dir_space_skips(dax_ts, str(dax_dir), total_kb=None),
+                [("generic/694", 4), ("generic/701", 5)],
+            )
+            self.assertEqual(
+                tdu.find_test_dir_space_skips(dax_ts, str(dax_dir), total_kb=4062912),
                 [],
+            )
+            self.assertEqual(
+                tdu.find_test_dir_space_skips(dax_ts, str(dax_dir), total_kb=9150000),
+                [("generic/694", 4), ("generic/701", 5)],
             )
 
             # KVM 5 GiB config without test-dir-usage: /dev/vdb skips ARE reported.
@@ -1654,7 +1664,7 @@ class TestTestDirUsageAndSummaryWarnings(unittest.TestCase):
                 "1000 xfs/525 enospc total=8192000 used=8192000 avail=0\n",
                 encoding="utf-8",
             )
-            # Shard ac: ext4/dax 4 GiB /dev/pmem0 skips (must be suppressed)
+            # Shard ac: legacy 4 GiB ext4/dax /dev/pmem0 skips (suppressed via total_kb)
             s_ac = ltm_dir / "ac" / "ext4" / "results-dax"
             self._write_suite(
                 s_ac,
