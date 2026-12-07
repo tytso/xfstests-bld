@@ -15,6 +15,7 @@ Covers:
 import base64
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -148,16 +149,32 @@ class SubmitHarness:
 
         self.fake_bin = tmp / "bin"
         self.fake_bin.mkdir()
+        self.gcloud_log = tmp / "gcloud.jsonl"
         make_executable(
             self.fake_bin / "gcloud",
-            """#!/bin/bash
-# Succeed on build_config existence probe; fail on instance describe so
-# post-failure hint output is deterministic.
-if [[ "$*" == *"storage ls"* ]] && [[ "$*" == *"build_config"* ]]; then
-    echo "gs://test-bucket/build_config"
-    exit 0
-fi
-exit 1
+            f"""#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+log_path = Path({str(self.gcloud_log)!r})
+argv = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as f:
+    f.write(json.dumps(argv) + "\\n")
+
+joined = " ".join(argv)
+if "storage ls" in joined and "build_config" in joined:
+    print("gs://test-bucket/build_config")
+    sys.exit(0)
+if "storage hash" in joined:
+    target = argv[-1]
+    if not target.startswith("gs://"):
+        print("md5_hash: localfakehash==")
+        sys.exit(0)
+    sys.exit(1)
+if "storage cp" in joined:
+    sys.exit(0)
+sys.exit(1)
 """,
         )
         make_executable(
@@ -235,6 +252,15 @@ exit 1
         return [
             json.loads(line)
             for line in self.log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def gcloud_calls(self) -> list[list[str]]:
+        if not self.gcloud_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.gcloud_log.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
 
@@ -794,6 +820,184 @@ class TestLtmAndKcsSubmitOutput(unittest.TestCase):
             self.assertEqual(res_stub.returncode, 0, res_stub.stderr)
             self.assertEqual(res_stub.stdout, "")
             self.assertEqual(res_stub.stderr, "")
+
+    def test_ltm_omits_default_test_run_id_and_preserves_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = SubmitHarness(Path(tmp))
+
+            # Without --testrunid, test_run_id is omitted so LTM generates it,
+            # and any stray TESTRUNID/ONERUN_ID in the environment is ignored.
+            res = h.run_cli(
+                ["ltm", *LTM_BASE_ARGS],
+                extra_env={"TESTRUNID": "leaked-id", "ONERUN_ID": "leaked-onerun"},
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+            submit_calls = [c for c in h.calls() if c["endpoint"] == "/gce-xfstests"]
+            self.assertEqual(len(submit_calls), 1)
+            body = json.loads(submit_calls[0]["body"])
+            self.assertNotIn("test_run_id", body.get("options", {}))
+
+            # Explicit --testrunid is forwarded verbatim.
+            h.reset_calls()
+            res_exp = h.run_cli(["ltm", "--testrunid", "custom-id", *LTM_BASE_ARGS])
+            self.assertEqual(
+                res_exp.returncode,
+                0,
+                f"stdout={res_exp.stdout!r} stderr={res_exp.stderr!r}",
+            )
+            submit_calls = [c for c in h.calls() if c["endpoint"] == "/gce-xfstests"]
+            self.assertEqual(len(submit_calls), 1)
+            body_exp = json.loads(submit_calls[0]["body"])
+            self.assertEqual(body_exp["options"]["test_run_id"], "custom-id")
+
+    def test_ltm_onerun_uploads_isolated_and_explicit_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            h = SubmitHarness(tmp_path)
+            local_kernel = tmp_path / "bzImage"
+            local_kernel.write_bytes(b"fake-kernel-image\n")
+            local_modules = tmp_path / "modules.tar.xz"
+            local_modules.write_bytes(b"fake-modules-archive\n")
+
+            # Seed the login cookie first so parallel launches hit /gce-xfstests directly.
+            h.ltm_cookie.write_text(
+                "a.testproj.gce-xfstests\tFALSE\t/\tFALSE\t0\tsingle-session\tok\n",
+                encoding="utf-8",
+            )
+
+            args = [
+                str(h.fake_run / "gce-xfstests"),
+                "ltm",
+                "--skip-kernel-arch-probe",
+                "--kernel",
+                str(local_kernel),
+                "--modules",
+                str(local_modules),
+                "-c",
+                "ext4/4k",
+                "smoke",
+            ]
+            env = dict(h.env)
+            env["ONERUN_ID"] = "leaked-from-env"
+            p1 = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p2 = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out1, err1 = p1.communicate(timeout=30)
+            out2, err2 = p2.communicate(timeout=30)
+            self.assertEqual(p1.returncode, 0, f"stdout={out1!r} stderr={err1!r}")
+            self.assertEqual(p2.returncode, 0, f"stdout={out2!r} stderr={err2!r}")
+
+            submit_calls = [c for c in h.calls() if c["endpoint"] == "/gce-xfstests"]
+            self.assertEqual(len(submit_calls), 2)
+            kernels = []
+            for c in submit_calls:
+                body = json.loads(c["body"])
+                self.assertNotIn("test_run_id", body.get("options", {}))
+                gs_kernel = body["options"]["gs_kernel"]
+                self.assertRegex(
+                    gs_kernel,
+                    r"^gs://test-bucket/\d{14}-\d+-[0-9a-f]{8}-onerun\.bzImage$",
+                )
+                kernels.append(gs_kernel)
+            self.assertNotEqual(kernels[0], kernels[1])
+
+            cp_dests = [
+                argv[-1]
+                for argv in h.gcloud_calls()
+                if "storage" in argv and "cp" in argv
+            ]
+            kernel_dests = [d for d in cp_dests if d.endswith("-onerun.bzImage")]
+            module_dests = [d for d in cp_dests if "/modules-" in d and d.endswith("-onerun")]
+            self.assertEqual(sorted(kernel_dests), sorted(kernels))
+            self.assertEqual(len(module_dests), 2)
+            self.assertNotEqual(module_dests[0], module_dests[1])
+            for m in module_dests:
+                self.assertRegex(
+                    m,
+                    r"^gs://test-bucket/modules-\d{14}-\d+-[0-9a-f]{8}-onerun$",
+                )
+            # Each invocation reuses its own ONERUN_ID across kernel and modules.
+            kernel_ids = {
+                d.removeprefix("gs://test-bucket/").removesuffix("-onerun.bzImage")
+                for d in kernel_dests
+            }
+            module_ids = {
+                d.removeprefix("gs://test-bucket/modules-").removesuffix("-onerun")
+                for d in module_dests
+            }
+            self.assertEqual(kernel_ids, module_ids)
+
+            # Explicit --testrunid retains <testrunid>-onerun.<ext> and modules-<testrunid>-onerun.
+            h.reset_calls()
+            h.gcloud_log.unlink()
+            res_exp = h.run_cli(
+                [
+                    "ltm",
+                    "--testrunid",
+                    "run1",
+                    "--skip-kernel-arch-probe",
+                    "--kernel",
+                    str(local_kernel),
+                    "--modules",
+                    str(local_modules),
+                    "-c",
+                    "ext4/4k",
+                    "smoke",
+                ]
+            )
+            self.assertEqual(
+                res_exp.returncode,
+                0,
+                f"stdout={res_exp.stdout!r} stderr={res_exp.stderr!r}",
+            )
+            submit_calls = [c for c in h.calls() if c["endpoint"] == "/gce-xfstests"]
+            self.assertEqual(len(submit_calls), 1)
+            body_exp = json.loads(submit_calls[0]["body"])
+            self.assertEqual(body_exp["options"]["test_run_id"], "run1")
+            self.assertEqual(
+                body_exp["options"]["gs_kernel"],
+                "gs://test-bucket/run1-onerun.bzImage",
+            )
+            cp_dests_exp = [
+                argv[-1]
+                for argv in h.gcloud_calls()
+                if "storage" in argv and "cp" in argv
+            ]
+            self.assertIn("gs://test-bucket/run1-onerun.bzImage", cp_dests_exp)
+            self.assertIn("gs://test-bucket/modules-run1-onerun", cp_dests_exp)
+
+    def test_direct_non_ltm_no_action_keeps_instance_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = SubmitHarness(Path(tmp))
+            (h.fake_home / ".config" / "gce-xfstests").write_text(
+                "GS_BUCKET=test-bucket\n"
+                "GCE_PROJECT=testproj\n"
+                "GCE_ZONE=us-central1-c\n"
+                "GCE_KERNEL=gs://test-bucket/bzImage\n",
+                encoding="utf-8",
+            )
+            res = h.run_cli(
+                [
+                    "--no-action",
+                    "--skip-kernel-arch-probe",
+                    "--machtype",
+                    "n1-standard-2",
+                    "--kernel",
+                    "gs://test-bucket/bzImage",
+                    "-c",
+                    "ext4/4k",
+                    "smoke",
+                ],
+                extra_env={"USER": "alice"},
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+            self.assertRegex(
+                res.stdout,
+                r"Launching xfstests-alice-\d{14} using n1-standard-2\.\.\.",
+            )
+            self.assertRegex(
+                res.stdout,
+                r"instances create xfstests-alice-\d{14} ",
+            )
 
 
 if __name__ == "__main__":

@@ -409,12 +409,31 @@ print(int(datetime.datetime.fromisoformat(s).timestamp()))
     fi
 }
 
+get_onerun_id() {
+    if test -n "$ONERUN_ID"; then
+	return
+    fi
+    if test -n "$TESTRUNID"; then
+	ONERUN_ID="$TESTRUNID"
+	return
+    fi
+    local rand_hex=""
+    if test -r /dev/urandom; then
+	rand_hex=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    fi
+    if test -z "$rand_hex"; then
+	rand_hex=$(printf '%04x%04x' "$RANDOM" "$RANDOM")
+    fi
+    ONERUN_ID="$(date -u +%Y%m%d%H%M%S)-$$-$rand_hex"
+}
+
 if test "$1" = "--no-action" ; then
     NO_ACTION="echo"
     shift
 fi
 
 unset TESTRUNID
+unset ONERUN_ID
 unset MAX_SHARDS
 unset SUBMIT_FORMAT
 case "$1" in
@@ -1244,7 +1263,7 @@ fi
 
 SCOPES="https://www.googleapis.com/auth/cloud-platform"
 
-if [ -z ${TESTRUNID:+x} ]; then
+if [ -z "$RUN_ON_LTM" ] && [ -z ${TESTRUNID:+x} ]; then
     TESTRUNID=$(date +%Y%m%d%H%M%S)
     # if GCE_USER is non-empty or unset
     # this avoids prepending the - if GCE_USER is set to empty string.
@@ -1302,7 +1321,8 @@ case "$OVERRIDE_KERNEL" in
 	    # every shard will have to download the image. changing the
 	    # -onetime tag is necessary to not cause the first shard to attempt
 	    # to delete the image.
-	    GS_KERNEL="gs://$GS_BUCKET/$TESTRUNID-onerun.$KERNEL_TYPE"
+	    get_onerun_id
+	    GS_KERNEL="gs://$GS_BUCKET/$ONERUN_ID-onerun.$KERNEL_TYPE"
 	else
 	    GS_KERNEL="gs://$GS_BUCKET/$TESTRUNID-onetime.$KERNEL_TYPE"
 	fi
@@ -1434,7 +1454,8 @@ case "$OVERRIDE_MODULES" in
 	    # every shard will have to download the image. changing the
 	    # -onetime tag is necessary to not cause the first shard to attempt
 	    # to delete the image.
-	    GS_MODULES="gs://$GS_BUCKET/modules-$TESTRUNID-onerun"
+	    get_onerun_id
+	    GS_MODULES="gs://$GS_BUCKET/modules-$ONERUN_ID-onerun"
 	else
 	    GS_MODULES="gs://$GS_BUCKET/modules-$TESTRUNID-onetime"
 	fi
