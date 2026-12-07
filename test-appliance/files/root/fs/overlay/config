@@ -127,6 +127,15 @@ function test_name_alias()
     esac
 }
 
+function overlay_adjust_mkfs_opts()
+{
+    if test "$BASE_FSTYPE" = "xfs" ; then
+	xfs_setup_mkfs_defaults "$1"
+    fi
+}
+
+adjust_mkfs_options=overlay_adjust_mkfs_opts
+
 function reset_vars()
 {
     unset TMPFS_MOUNT_OPTIONS
@@ -136,4 +145,5 @@ function reset_vars()
     unset OVL_BASE_SCRATCH_MNT
     unset OVL_BASE_TEST_DEV
     unset OVL_BASE_TEST_DIR
+    unset adjust_mkfs_options
 }

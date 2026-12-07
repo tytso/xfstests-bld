@@ -84,14 +84,19 @@ gen_version_files
 if test -z "$MKFS_CONFIG" ; then
     set_mkfs_config
 else
-    for i in "$FS_CFG_ROOT"/*/mkfs_cfg/$MKFS_CONFIG.conf ; do
-	if test ! -e "$i" ; then
-	    echo " "
-	    echo "mkfs_config ""$MKFS_CONFIG"" does not exist!"
-	    echo " "
+    mkfs_cfg_found=
+    for i in "$FS_CFG_ROOT"/*/mkfs_cfg/"$MKFS_CONFIG.conf" \
+	     "$XFSTESTS_DIR/share/xfsprogs/mkfs/$MKFS_CONFIG.conf" ; do
+	if test -f "$i" ; then
+	    mkfs_cfg_found=yes
+	    break
 	fi
-	break
     done
+    if test -z "$mkfs_cfg_found" ; then
+	echo " "
+	echo "mkfs_config ""$MKFS_CONFIG"" does not exist!"
+	echo " "
+    fi
 fi
 umount "$PRI_TST_DEV" >& /dev/null
 umount "$SM_TST_DEV" >& /dev/null
@@ -380,7 +385,10 @@ do
 	echo SCRATCH_RTDEV: $SCRATCH_RTDEV >> "$RESULT_BASE/config"
 	echo TEST_RTDEV: $TEST_RTDEV >> "$RESULT_BASE/config"
 	if test -n "$MKFS_CONFIG_FILE" ; then
-	   echo MKFS_CONFIG: $MKFS_CONFIG >> "$RESULT_BASE/config"
+	   echo MKFS_CONFIG: "${MKFS_CONFIG_NAME:-$MKFS_CONFIG}" >> "$RESULT_BASE/config"
+	fi
+	if test -n "$XFS_MKFS_DEFAULTS_FILE" -a -f "$XFS_MKFS_DEFAULTS_FILE" ; then
+	   cp "$XFS_MKFS_DEFAULTS_FILE" "$RESULT_BASE/mkfs-defaults.conf"
 	fi
 	show_mkfs_opts >> "$RESULT_BASE/config"
 	show_mount_opts >> "$RESULT_BASE/config"

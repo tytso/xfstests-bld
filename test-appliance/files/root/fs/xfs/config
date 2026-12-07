@@ -2,14 +2,6 @@
 # Configuration file for xfs
 #
 
-if test -f /usr/local/lib/combine-xfs-mkfs-opts; then
-    . /usr/local/lib/combine-xfs-mkfs-opts
-elif test -f $DIR/../test-appliance/files/usr/local/lib/combine-xfs-mkfs-opts; then
-    . $DIR/../test-appliance/files/usr/local/lib/combine-xfs-mkfs-opts
-else
-    echo "Error: Could not find file combine-xfs-mkfs-opts"
-fi
-
 DEFAULT_MKFS_OPTIONS="-bsize=4096"
 
 function check_filesystem()
@@ -36,13 +28,7 @@ function check_filesystem()
 
 function xfs_adjust_mkfs_opts()
 {
-    if test -z "$MKFS_CONFIG_FILE" ; then
-	return
-    fi
-    xfs_combine_reset
-    xfs_combine_config_file < "$MKFS_CONFIG_FILE"
-    xfs_combine_opt_string "$XFS_MKFS_OPTIONS"
-    export XFS_MKFS_OPTIONS=$(xfs_combine_output_opts)
+    xfs_setup_mkfs_defaults "$1"
 }
 
 adjust_mkfs_options=xfs_adjust_mkfs_opts
@@ -104,6 +90,7 @@ function test_name_alias()
 
 function reset_vars()
 {
+    type xfs_disable_mkfs_defaults &> /dev/null && xfs_disable_mkfs_defaults
     unset XFS_MOUNT_OPTIONS
     unset XFS_MKFS_OPTIONS
     unset adjust_mkfs_options

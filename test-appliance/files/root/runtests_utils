@@ -9,6 +9,107 @@ BIN_DIR=${BIN_DIR:-/usr/local/bin}
 RETDIR=${RETDIR:-/tmp/retdir}
 MERGED_XML=${MERGED_XML:-/tmp/results.xml}
 GCE_LOGGER=${GCE_LOGGER:-/usr/local/lib/gce-logger}
+XFS_MKFS_WRAPPER_DIR=${XFS_MKFS_WRAPPER_DIR:-/usr/local/lib/xfs-mkfs-defaults}
+
+function xfs_real_mkfs_bin()
+{
+    echo "${XFS_MKFS_REAL:-$XFSTESTS_DIR/bin/mkfs.xfs}"
+}
+
+function find_fs_mkfs_config_file()
+{
+    local fs="$1"
+    local name="$2"
+    local cfg_dir="${3:-$FS_CFG_ROOT}"
+    local candidate
+
+    if test -z "$name" ; then
+	return 0
+    fi
+    candidate="$cfg_dir/$fs/mkfs_cfg/$name.conf"
+    if test -f "$candidate" ; then
+	echo "$candidate"
+	return 0
+    fi
+    if test "$fs" = "xfs" ; then
+	candidate="$XFSTESTS_DIR/share/xfsprogs/mkfs/$name.conf"
+	if test -f "$candidate" ; then
+	    echo "$candidate"
+	    return 0
+	fi
+    fi
+    return 0
+}
+
+function xfs_enable_mkfs_defaults()
+{
+    local cfg_file="${1:-$MKFS_CONFIG_FILE}"
+    local real_mkfs
+
+    if test -z "$cfg_file" ; then
+	return 0
+    fi
+    if test ! -f "$cfg_file" ; then
+	CONFIG_ERR_REASON="XFS mkfs config file $cfg_file does not exist"
+	return 1
+    fi
+    real_mkfs="$(xfs_real_mkfs_bin)"
+    if test ! -x "$real_mkfs" ; then
+	CONFIG_ERR_REASON="mkfs.xfs binary $real_mkfs not found"
+	return 1
+    fi
+    if ! ("$real_mkfs" 2>&1 || true) | grep -q 'defaults=' ; then
+	CONFIG_ERR_REASON="mkfs.xfs ($real_mkfs) does not support -c defaults= (requires xfsprogs >= v7.2.0)"
+	return 1
+    fi
+    if test ! -x "$XFS_MKFS_WRAPPER_DIR/mkfs.xfs" ; then
+	CONFIG_ERR_REASON="XFS mkfs defaults wrapper $XFS_MKFS_WRAPPER_DIR/mkfs.xfs not found"
+	return 1
+    fi
+    if test -z "${_XFS_ORIG_PATH+x}" ; then
+	_XFS_ORIG_PATH="$PATH"
+    fi
+    case ":$PATH:" in
+	"$XFS_MKFS_WRAPPER_DIR:"*) ;;
+	*) PATH="$XFS_MKFS_WRAPPER_DIR:$PATH" ;;
+    esac
+    export PATH
+    export XFS_MKFS_DEFAULTS_FILE="$cfg_file"
+    return 0
+}
+
+function xfs_disable_mkfs_defaults()
+{
+    unset XFS_MKFS_DEFAULTS_FILE
+    if test -n "${_XFS_ORIG_PATH+x}" ; then
+	export PATH="$_XFS_ORIG_PATH"
+	unset _XFS_ORIG_PATH
+    fi
+}
+
+function xfs_setup_mkfs_defaults()
+{
+    local cfg_dir="${1:-$FS_CFG_ROOT}"
+    local cfg_file=""
+
+    if test -z "$MKFS_CONFIG" ; then
+	return 0
+    fi
+    cfg_file="$(find_fs_mkfs_config_file xfs "$MKFS_CONFIG" "$cfg_dir")"
+    if test -n "$cfg_file" ; then
+	MKFS_CONFIG_FILE="$cfg_file"
+	MKFS_CONFIG_NAME="$MKFS_CONFIG"
+	xfs_enable_mkfs_defaults "$cfg_file"
+	return $?
+    fi
+    case "$MKFS_CONFIG" in
+	lts_*)
+	    CONFIG_ERR_REASON="XFS mkfs config $MKFS_CONFIG.conf not found in $cfg_dir/xfs/mkfs_cfg or $XFSTESTS_DIR/share/xfsprogs/mkfs"
+	    return 1
+	    ;;
+    esac
+    return 0
+}
 
 function get_fs_config()
 {
@@ -25,10 +126,11 @@ function get_fs_config()
 	return 1
     fi
     MKFS_CONFIG_FILE=
+    MKFS_CONFIG_NAME=
     if test -n "$MKFS_CONFIG" ; then
-	MKFS_CONFIG_FILE="$FS_DIR/mkfs_cfg/$MKFS_CONFIG.conf"
-	if ! test -f "$MKFS_CONFIG_FILE" ; then
-	    MKFS_CONFIG_FILE=
+	MKFS_CONFIG_FILE="$(find_fs_mkfs_config_file "$fs" "$MKFS_CONFIG" "$cfg_dir")"
+	if test -n "$MKFS_CONFIG_FILE" ; then
+	    MKFS_CONFIG_NAME="$MKFS_CONFIG"
 	fi
     fi
     . "$FS_DIR/config"
@@ -42,6 +144,8 @@ function clear_fs_config()
     unset FSX_AVOID FSSTRESS_AVOID XFS_IO_AVOID TEST_SET_EXCLUDE
     unset TEST_DEV TEST_DIR SCRATCH_DEV SCRATCH_MNT
     unset TEST_LOGDEV SCRATCH_LOGDEV TEST_RTDEV SCRATCH_RTDEV
+    unset MKFS_CONFIG_FILE MKFS_CONFIG_NAME
+    xfs_disable_mkfs_defaults
     type reset_vars &> /dev/null && reset_vars
 }
 
@@ -123,7 +227,13 @@ function get_one_fs_config() {
 	return 1
     fi
     if test -n "$adjust_mkfs_options" ; then
-       $adjust_mkfs_options
+	if ! $adjust_mkfs_options "$cfg_dir" ; then
+	    if test -z "$CONFIG_ERR_REASON" ; then
+		CONFIG_ERR_REASON="Failed to adjust mkfs options for $FS_PREFIX$FS/$TC"
+	    fi
+	    echo "$CONFIG_ERR_REASON"
+	    return 1
+	fi
     fi
     if test -z "$TEST_DEV" ; then
 	if test -z "$SIZE" ; then

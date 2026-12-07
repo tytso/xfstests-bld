@@ -108,7 +108,16 @@ function test_name_alias()
     esac
 }
 
+function nfs_adjust_mkfs_opts()
+{
+    if test "$FSTESTTYP" = "xfs" ; then
+	xfs_setup_mkfs_defaults "$1"
+    fi
+}
+
+adjust_mkfs_options=nfs_adjust_mkfs_opts
+
 function reset_vars()
 {
-	unset NFS_MOUNT_OPTIONS USE_FILESTORE
+	unset NFS_MOUNT_OPTIONS USE_FILESTORE adjust_mkfs_options
 }

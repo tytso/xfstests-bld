@@ -13,16 +13,12 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GEN_TARBALL = REPO_ROOT / "fstests-bld" / "gen-tarball"
-WRAPPER = (
-    REPO_ROOT
-    / "test-appliance"
-    / "files"
-    / "usr"
-    / "local"
-    / "lib"
-    / "xfs-mkfs-defaults"
-    / "mkfs.xfs"
-)
+FILES_ROOT = REPO_ROOT / "test-appliance" / "files"
+RUNTESTS_UTILS = FILES_ROOT / "root" / "runtests_utils"
+RUNTESTS_SH = FILES_ROOT / "root" / "runtests.sh"
+FS_ROOT = FILES_ROOT / "root" / "fs"
+WRAPPER_DIR = FILES_ROOT / "usr" / "local" / "lib" / "xfs-mkfs-defaults"
+WRAPPER = WRAPPER_DIR / "mkfs.xfs"
 
 
 def make_executable(path: Path, content: str) -> None:
@@ -262,6 +258,169 @@ class TestMkfsXfsWrapper(unittest.TestCase):
         text = WRAPPER.read_text(encoding="utf-8")
         self.assertIn("metadir=", text)
         self.assertIn("SOURCE_DATE_EPOCH", text)
+
+
+class TestXfsConfigActivation(unittest.TestCase):
+    def _make_fake_xfstests(
+        self,
+        root: Path,
+        *,
+        mkfs_version: str = "7.3.0",
+        mkfs_supports_defaults: bool = True,
+        lts_files: tuple[str, ...] = ("lts_6.6", "lts_6.12", "lts_6.18"),
+    ) -> Path:
+        xfstests_dir = root / "xfstests"
+        bin_dir = xfstests_dir / "bin"
+        mkfs_cfg_dir = xfstests_dir / "share" / "xfsprogs" / "mkfs"
+        bin_dir.mkdir(parents=True)
+        mkfs_cfg_dir.mkdir(parents=True)
+        usage = (
+            "/* config file */ [-c options=path,makecfg=path,defaults=path]"
+            if mkfs_supports_defaults
+            else "/* config file */ [-c options=path]"
+        )
+        make_executable(
+            bin_dir / "mkfs.xfs",
+            "#!/bin/bash\n"
+            'if test "$1" = "-V" ; then\n'
+            f'    echo "mkfs.xfs version {mkfs_version}"\n'
+            "    exit 0\n"
+            "fi\n"
+            f'echo "{usage}" >&2\n'
+            "exit 1\n",
+        )
+        for name in lts_files:
+            (mkfs_cfg_dir / f"{name}.conf").write_text(
+                f"# {name}\n[metadata]\nmetadir=0\n", encoding="utf-8"
+            )
+        return xfstests_dir
+
+    def test_path_and_env_activated_and_restored_across_configs(self):
+        with tempfile.TemporaryDirectory(prefix="xfs-act-") as td:
+            t = Path(td)
+            xfstests_dir = self._make_fake_xfstests(t)
+            base_path = f"{xfstests_dir / 'bin'}:/usr/bin:/bin"
+            script = (
+                f'export PATH="{base_path}"\n'
+                f'export XFSTESTS_DIR="{xfstests_dir}"\n'
+                f'export XFS_MKFS_WRAPPER_DIR="{WRAPPER_DIR}"\n'
+                f'. "{RUNTESTS_UTILS}"\n'
+                'FSTESTTYP=ext4\n'
+                'MKFS_CONFIG=lts_6.12\n'
+                'FSTESTCFG="ext4/4k xfs/4k ext4/1k"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc1=$?\n'
+                'echo "S1 rc=$rc1 def=$XFS_MKFS_DEFAULTS_FILE path=$PATH"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc2=$?\n'
+                'echo "S2 rc=$rc2 def=$XFS_MKFS_DEFAULTS_FILE opts=$XFS_MKFS_OPTIONS path=$PATH"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc3=$?\n'
+                'echo "S3 rc=$rc3 def=$XFS_MKFS_DEFAULTS_FILE path=$PATH"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            lines = res.stdout.splitlines()
+            expected_cfg = str(xfstests_dir / "share" / "xfsprogs" / "mkfs" / "lts_6.12.conf")
+            self.assertEqual(lines[0], f"S1 rc=0 def= path={base_path}")
+            self.assertEqual(
+                lines[1],
+                f"S2 rc=0 def={expected_cfg} opts=-bsize=4096 path={WRAPPER_DIR}:{base_path}",
+            )
+            self.assertEqual(lines[2], f"S3 rc=0 def= path={base_path}")
+
+    def test_local_mkfs_cfg_overrides_xfsprogs_copy(self):
+        with tempfile.TemporaryDirectory(prefix="xfs-ovr-") as td:
+            t = Path(td)
+            xfstests_dir = self._make_fake_xfstests(t)
+            fs_copy = t / "fs"
+            shutil.copytree(FS_ROOT, fs_copy)
+            local_cfg = fs_copy / "xfs" / "mkfs_cfg" / "lts_6.12.conf"
+            local_cfg.parent.mkdir(parents=True, exist_ok=True)
+            local_cfg.write_text("# local override\n", encoding="utf-8")
+            script = (
+                f'export XFSTESTS_DIR="{xfstests_dir}"\n'
+                f'export XFS_MKFS_WRAPPER_DIR="{WRAPPER_DIR}"\n'
+                f'. "{RUNTESTS_UTILS}"\n'
+                'FSTESTTYP=ext4\n'
+                'MKFS_CONFIG=lts_6.12\n'
+                'FSTESTCFG="xfs/4k"\n'
+                f'get_one_fs_config "{fs_copy}"\n'
+                'echo "DEF=$XFS_MKFS_DEFAULTS_FILE"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            self.assertEqual(res.stdout.strip(), f"DEF={local_cfg}")
+
+    def test_overlay_and_nfs_with_xfs_activate_wrapper(self):
+        with tempfile.TemporaryDirectory(prefix="xfs-stack-") as td:
+            t = Path(td)
+            xfstests_dir = self._make_fake_xfstests(t)
+            base_path = f"{xfstests_dir / 'bin'}:/usr/bin:/bin"
+            expected_cfg = str(xfstests_dir / "share" / "xfsprogs" / "mkfs" / "lts_6.6.conf")
+            script = (
+                f'export PATH="{base_path}"\n'
+                f'export XFSTESTS_DIR="{xfstests_dir}"\n'
+                f'export XFS_MKFS_WRAPPER_DIR="{WRAPPER_DIR}"\n'
+                f'. "{RUNTESTS_UTILS}"\n'
+                'MKFS_CONFIG=lts_6.6\n'
+                'FSTESTTYP=ext4\n'
+                'FSTESTCFG="xfs:overlay/small ext4:overlay/small"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc1=$?\n'
+                'echo "OVL_XFS rc=$rc1 def=$XFS_MKFS_DEFAULTS_FILE path=$PATH"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc2=$?\n'
+                'echo "OVL_EXT4 rc=$rc2 def=$XFS_MKFS_DEFAULTS_FILE path=$PATH"\n'
+                'FSTESTTYP=xfs\n'
+                'FSTESTCFG="nfs/loopback"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc3=$?\n'
+                'echo "NFS_XFS rc=$rc3 def=$XFS_MKFS_DEFAULTS_FILE path=$PATH"\n'
+                'FSTESTTYP=ext4\n'
+                'FSTESTCFG="nfs/loopback"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc4=$?\n'
+                'echo "NFS_EXT4 rc=$rc4 def=$XFS_MKFS_DEFAULTS_FILE path=$PATH"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            lines = res.stdout.splitlines()
+            self.assertEqual(lines[0], f"OVL_XFS rc=0 def={expected_cfg} path={WRAPPER_DIR}:{base_path}")
+            self.assertEqual(lines[1], f"OVL_EXT4 rc=0 def= path={base_path}")
+            self.assertEqual(lines[2], f"NFS_XFS rc=0 def={expected_cfg} path={WRAPPER_DIR}:{base_path}")
+            self.assertEqual(lines[3], f"NFS_EXT4 rc=0 def= path={base_path}")
+
+    def test_old_mkfs_xfs_without_defaults_returns_config_error(self):
+        with tempfile.TemporaryDirectory(prefix="xfs-old-") as td:
+            t = Path(td)
+            xfstests_dir = self._make_fake_xfstests(
+                t, mkfs_version="6.19.0", mkfs_supports_defaults=False
+            )
+            script = (
+                f'export XFSTESTS_DIR="{xfstests_dir}"\n'
+                f'export XFS_MKFS_WRAPPER_DIR="{WRAPPER_DIR}"\n'
+                f'. "{RUNTESTS_UTILS}"\n'
+                'FSTESTTYP=ext4\n'
+                'MKFS_CONFIG=lts_6.12\n'
+                'FSTESTCFG="ext4/4k xfs/4k"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc1=$?\n'
+                'echo "EXT4 rc=$rc1"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc2=$?\n'
+                'echo "XFS rc=$rc2 err=$CONFIG_ERR_REASON"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            self.assertIn("EXT4 rc=0", res.stdout)
+            self.assertIn("XFS rc=1 err=", res.stdout)
+            self.assertIn("does not support -c defaults=", res.stdout)
+
+    def test_missing_xfs_lts_config_returns_config_error(self):
+        with tempfile.TemporaryDirectory(prefix="xfs-miss-") as td:
+            t = Path(td)
+            xfstests_dir = self._make_fake_xfstests(t, lts_files=())
+            script = (
+                f'export XFSTESTS_DIR="{xfstests_dir}"\n'
+                f'export XFS_MKFS_WRAPPER_DIR="{WRAPPER_DIR}"\n'
+                f'. "{RUNTESTS_UTILS}"\n'
+                'FSTESTTYP=ext4\n'
+                'MKFS_CONFIG=lts_6.12\n'
+                'FSTESTCFG="xfs/4k"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc=$?\n'
+                'echo "XFS rc=$rc err=$CONFIG_ERR_REASON"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            self.assertIn("XFS rc=1 err=", res.stdout)
+            self.assertIn("lts_6.12.conf not found", res.stdout)
 
 
 if __name__ == "__main__":
