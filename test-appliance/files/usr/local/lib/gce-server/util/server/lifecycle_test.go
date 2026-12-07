@@ -1,0 +1,332 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
+)
+
+func TestLifecycleTransitions(t *testing.T) {
+	l := NewLifecycle()
+	t1 := time.Date(2026, 12, 7, 21, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Minute)
+	now := t1
+	l.nowFunc = func() time.Time { return now }
+
+	if l.Mode() != ShutdownNone || l.IsShuttingDown() || l.IsAborting() {
+		t.Fatalf("initial state = %q, want running", l.Mode())
+	}
+	if l.Info(nil) != nil {
+		t.Fatalf("initial Info() = %+v, want nil", l.Info(nil))
+	}
+	if l.AbortContext().Err() != nil {
+		t.Fatalf("AbortContext canceled before abort: %v", l.AbortContext().Err())
+	}
+
+	// Running -> Drain.
+	mode, trans, upg := l.RequestShutdown(false)
+	if mode != ShutdownDrain || !trans || upg {
+		t.Fatalf("RequestShutdown(false) = (%q, %v, %v), want (drain, true, false)", mode, trans, upg)
+	}
+	if !l.IsShuttingDown() || l.IsAborting() {
+		t.Fatalf("expected draining, got shuttingDown=%v aborting=%v", l.IsShuttingDown(), l.IsAborting())
+	}
+	if l.AbortContext().Err() != nil {
+		t.Fatalf("AbortContext canceled during drain: %v", l.AbortContext().Err())
+	}
+	select {
+	case <-l.NotifyChan():
+	default:
+		t.Fatal("expected NotifyChan to be signaled on Running -> Drain")
+	}
+
+	waiting := &ShutdownWaiting{Tests: 2, Bisections: 1, Builds: 0}
+	info := l.Info(waiting)
+	if info == nil || info.Mode != ShutdownDrain || info.Since != "2026-12-07T21:00:00Z" || info.Waiting != waiting {
+		t.Fatalf("unexpected Info during drain: %+v", info)
+	}
+
+	// Repeated Drain is idempotent and does not update since or signal.
+	now = t2
+	mode, trans, upg = l.RequestShutdown(false)
+	if mode != ShutdownDrain || trans || upg {
+		t.Fatalf("repeated drain = (%q, %v, %v), want (drain, false, false)", mode, trans, upg)
+	}
+	select {
+	case <-l.NotifyChan():
+		t.Fatal("unexpected NotifyChan signal on idempotent drain")
+	default:
+	}
+	if got := l.Info(nil).Since; got != "2026-12-07T21:00:00Z" {
+		t.Fatalf("since changed on repeated drain: %q", got)
+	}
+
+	// Drain -> Abort upgrades, cancels AbortContext, updates since, and signals.
+	mode, trans, upg = l.RequestShutdown(true)
+	if mode != ShutdownAbort || !trans || !upg {
+		t.Fatalf("upgrade to abort = (%q, %v, %v), want (abort, true, true)", mode, trans, upg)
+	}
+	if !l.IsShuttingDown() || !l.IsAborting() {
+		t.Fatalf("expected aborting, got shuttingDown=%v aborting=%v", l.IsShuttingDown(), l.IsAborting())
+	}
+	select {
+	case <-l.AbortContext().Done():
+	default:
+		t.Fatal("AbortContext not canceled on upgrade to abort")
+	}
+	select {
+	case <-l.NotifyChan():
+	default:
+		t.Fatal("expected NotifyChan to be signaled on Drain -> Abort")
+	}
+	if got := l.Info(nil).Since; got != "2026-12-07T21:05:00Z" {
+		t.Fatalf("since = %q after abort upgrade, want 2026-12-07T21:05:00Z", got)
+	}
+
+	// Abort never downgrades to Drain and ignores duplicate Abort.
+	for _, abort := range []bool{false, true} {
+		mode, trans, upg = l.RequestShutdown(abort)
+		if mode != ShutdownAbort || trans || upg {
+			t.Fatalf("RequestShutdown(%v) while aborting = (%q, %v, %v), want (abort, false, false)", abort, mode, trans, upg)
+		}
+	}
+
+	// Direct Running -> Abort.
+	l2 := NewLifecycle()
+	mode, trans, upg = l2.RequestShutdown(true)
+	if mode != ShutdownAbort || !trans || upg {
+		t.Fatalf("direct abort = (%q, %v, %v), want (abort, true, false)", mode, trans, upg)
+	}
+	if l2.AbortContext().Err() == nil {
+		t.Fatal("AbortContext not canceled on direct abort")
+	}
+}
+
+func TestLifecycleConcurrentAccess(t *testing.T) {
+	l := NewLifecycle()
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		abort := i%2 == 1
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			l.RequestShutdown(abort)
+			_ = l.Mode()
+			_ = l.IsShuttingDown()
+			_ = l.IsAborting()
+			_ = l.Info(&ShutdownWaiting{Tests: 1})
+			l.Notify()
+		}()
+	}
+	wg.Wait()
+	if !l.IsAborting() {
+		t.Fatalf("expected aborting after concurrent drain+abort, got %q", l.Mode())
+	}
+}
+
+func TestShutdownHandlerExternalAndInternal(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	log := logrus.NewEntry(logger)
+
+	var seenReq ShutdownRequest
+	var called bool
+	action := func(req ShutdownRequest) (int, ShutdownResponse) {
+		called = true
+		seenReq = req
+		mode := ShutdownDrain
+		if req.Abort {
+			mode = ShutdownAbort
+		}
+		return http.StatusOK, ShutdownResponse{
+			Status: true,
+			Msg:    "accepted",
+			Shutdown: &ShutdownInfo{
+				Mode:    mode,
+				Since:   "2026-12-07T21:00:00Z",
+				Waiting: &ShutdownWaiting{Tests: 1, Bisections: 0, Builds: 2},
+			},
+		}
+	}
+
+	extHandler := ShutdownHandler(log, false, action)
+	intHandler := ShutdownHandler(log, true, action)
+
+	// External: empty body defaults abort=false.
+	called = false
+	rec := httptest.NewRecorder()
+	extHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/shutdown", nil))
+	if rec.Code != http.StatusOK || !called || seenReq.Abort {
+		t.Fatalf("empty external body: code=%d called=%v req=%+v body=%s", rec.Code, called, seenReq, rec.Body.String())
+	}
+
+	// External: {"abort": true}.
+	called = false
+	rec = httptest.NewRecorder()
+	extHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/shutdown", strings.NewReader(`{"abort":true}`)))
+	if rec.Code != http.StatusOK || !called || !seenReq.Abort {
+		t.Fatalf("abort external body: code=%d called=%v req=%+v", rec.Code, called, seenReq)
+	}
+	var resp ShutdownResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !resp.Status || resp.Shutdown == nil || resp.Shutdown.Mode != ShutdownAbort || resp.Shutdown.Waiting.Builds != 2 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	// External: password field rejected with 400.
+	called = false
+	rec = httptest.NewRecorder()
+	extHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/shutdown", strings.NewReader(`{"password":"test-password"}`)))
+	if rec.Code != http.StatusBadRequest || called {
+		t.Fatalf("external with password: code=%d called=%v, want 400/false", rec.Code, called)
+	}
+
+	// External: malformed JSON rejected with 400.
+	called = false
+	rec = httptest.NewRecorder()
+	extHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/shutdown", strings.NewReader(`{bad`)))
+	if rec.Code != http.StatusBadRequest || called {
+		t.Fatalf("malformed json: code=%d called=%v, want 400/false", rec.Code, called)
+	}
+
+	// External: oversized valid JSON body rejected with 413.
+	called = false
+	big := append([]byte(`{"x":"`), bytes.Repeat([]byte("a"), maxRequestBodyBytes+10)...)
+	big = append(big, []byte(`"}`)...)
+	rec = httptest.NewRecorder()
+	extHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/shutdown", bytes.NewReader(big)))
+	if rec.Code != http.StatusRequestEntityTooLarge || called {
+		t.Fatalf("oversized body: code=%d called=%v, want 413/false", rec.Code, called)
+	}
+
+	// Internal: missing or wrong password rejected with 403.
+	for _, body := range []string{"", `{}`, `{"password":"wrong"}`} {
+		called = false
+		rec = httptest.NewRecorder()
+		intHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal-shutdown", strings.NewReader(body)))
+		if rec.Code != http.StatusForbidden || called {
+			t.Fatalf("internal auth failure for %q: code=%d called=%v, want 403/false", body, rec.Code, called)
+		}
+	}
+
+	// Internal: valid password accepted and stripped before action sees req.
+	called = false
+	rec = httptest.NewRecorder()
+	intHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal-shutdown",
+		strings.NewReader(`{"abort":true,"password":"`+password+`"}`)))
+	if rec.Code != http.StatusOK || !called || !seenReq.Abort || seenReq.Password != "" {
+		t.Fatalf("valid internal request: code=%d called=%v req=%+v", rec.Code, called, seenReq)
+	}
+}
+
+func TestShutdownEndpointWithLoginHandler(t *testing.T) {
+	inst, err := New("127.0.0.1:0", "test")
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer inst.Close()
+
+	if inst.Lifecycle() == nil {
+		t.Fatal("expected New() to initialize Lifecycle")
+	}
+
+	inst.Handler().Handle("/shutdown", inst.LoginHandler(inst.FailureHandler(
+		ShutdownHandler(inst.Log(), false, func(req ShutdownRequest) (int, ShutdownResponse) {
+			inst.Lifecycle().RequestShutdown(req.Abort)
+			return http.StatusOK, ShutdownResponse{
+				Status:   true,
+				Msg:      "shutting down",
+				Shutdown: inst.Lifecycle().Info(&ShutdownWaiting{}),
+			}
+		})))).Methods("POST")
+
+	// Unauthenticated POST /shutdown is rejected with 403.
+	rec := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/shutdown", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated /shutdown status = %d, want 403", rec.Code)
+	}
+
+	// Login to obtain session cookie.
+	loginRec := httptest.NewRecorder()
+	loginBody, _ := json.Marshal(LoginRequest{Password: password})
+	inst.Handler().ServeHTTP(loginRec, httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(loginBody)))
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("/login status = %d, want 200", loginRec.Code)
+	}
+	cookies := loginRec.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("expected session cookie from /login")
+	}
+
+	// Authenticated POST /shutdown succeeds and advances Lifecycle.
+	sdReq := httptest.NewRequest(http.MethodPost, "/shutdown", strings.NewReader(`{"abort":false}`))
+	for _, c := range cookies {
+		sdReq.AddCookie(c)
+	}
+	sdRec := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(sdRec, sdReq)
+	if sdRec.Code != http.StatusOK {
+		t.Fatalf("authenticated /shutdown status = %d, body=%s", sdRec.Code, sdRec.Body.String())
+	}
+	if inst.Lifecycle().Mode() != ShutdownDrain {
+		t.Fatalf("lifecycle mode = %q, want drain", inst.Lifecycle().Mode())
+	}
+}
+
+func TestStatusResponseShutdownAndActiveTasksJSON(t *testing.T) {
+	// ActiveTasks == nil is omitted; Shutdown / KCSShutdown nil are omitted.
+	empty := StatusResponse{}
+	b, err := json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "active_tasks") || strings.Contains(string(b), "shutdown") {
+		t.Fatalf("unexpected optional fields in empty StatusResponse: %s", string(b))
+	}
+
+	// ActiveTasks pointing to 0 is preserved.
+	zero := 0
+	withZero := StatusResponse{
+		ActiveTasks: &zero,
+		Shutdown: &ShutdownInfo{
+			Mode:    ShutdownDrain,
+			Since:   "2026-12-07T21:00:00Z",
+			Waiting: &ShutdownWaiting{Tests: 0, Bisections: 1, Builds: 0},
+		},
+		KCSShutdown: &ShutdownInfo{
+			Mode:  ShutdownDrain,
+			Since: "2026-12-07T21:01:00Z",
+		},
+	}
+	b, err = json.Marshal(withZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"active_tasks":0`) {
+		t.Fatalf("expected active_tasks:0 in %s", string(b))
+	}
+	var decoded StatusResponse
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.ActiveTasks == nil || *decoded.ActiveTasks != 0 {
+		t.Fatalf("decoded ActiveTasks = %v, want 0", decoded.ActiveTasks)
+	}
+	if decoded.Shutdown == nil || decoded.Shutdown.Waiting == nil || decoded.Shutdown.Waiting.Bisections != 1 {
+		t.Fatalf("decoded Shutdown = %+v", decoded.Shutdown)
+	}
+	if decoded.KCSShutdown == nil || decoded.KCSShutdown.Mode != ShutdownDrain {
+		t.Fatalf("decoded KCSShutdown = %+v", decoded.KCSShutdown)
+	}
+}

@@ -235,6 +235,7 @@ type Instance struct {
 
 	store       *sessions.CookieStore
 	replayCache *ReplayCache
+	lifecycle   *Lifecycle
 	log         *logrus.Entry
 }
 
@@ -339,6 +340,7 @@ func New(addr string, name string) (*Instance, error) {
 		router:      router,
 		store:       store,
 		replayCache: NewReplayCache(defaultReplayTTL, defaultReplayMaxEntries),
+		lifecycle:   NewLifecycle(),
 		log:         log,
 	}
 
@@ -361,6 +363,11 @@ func (server *Instance) Log() *logrus.Entry {
 // ReplayCache returns the server's internal request replay cache.
 func (server *Instance) ReplayCache() *ReplayCache {
 	return server.replayCache
+}
+
+// Lifecycle returns the server's shutdown lifecycle coordinator.
+func (server *Instance) Lifecycle() *Lifecycle {
+	return server.lifecycle
 }
 
 // Close closes the server's log file handle.

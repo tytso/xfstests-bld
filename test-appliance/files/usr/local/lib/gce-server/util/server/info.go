@@ -161,9 +161,12 @@ func (b BisectorInfo) String() string {
 
 // StatusResponse returns the running status to user.
 type StatusResponse struct {
-	Sharders  []SharderInfo  `json:"sharders"`
-	Watchers  []WatcherInfo  `json:"watchers"`
-	Bisectors []BisectorInfo `json:"bisectors"`
+	Sharders    []SharderInfo  `json:"sharders"`
+	Watchers    []WatcherInfo  `json:"watchers"`
+	Bisectors   []BisectorInfo `json:"bisectors"`
+	ActiveTasks *int           `json:"active_tasks,omitempty"`
+	Shutdown    *ShutdownInfo  `json:"shutdown,omitempty"`
+	KCSShutdown *ShutdownInfo  `json:"kcs_shutdown,omitempty"`
 }
 
 // InternalQuery sends a query request from LTM to KCS.
