@@ -197,10 +197,10 @@ func InternalQuery(log *logrus.Entry) StatusResponse {
 
 	js, err := json.Marshal(c)
 	check.Panic(err, log, "Failed to encode json request body")
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(js))
-	check.Panic(err, log, "Failed to format request")
 
-	resp, err := sendRequest(req, internalKCSTimeout, log)
+	resp, err := sendRequest(func() (*http.Request, error) {
+		return http.NewRequest(http.MethodPost, url, bytes.NewReader(js))
+	}, internalKCSTimeout, log)
 	check.Panic(err, log, "Failed to send request")
 
 	defer resp.Body.Close()

@@ -17,6 +17,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -756,15 +757,6 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 		check.Panic(err, log, "Invalid testID in internal request")
 	}
 
-	var addr string
-	if toKCS {
-		addr = resolveKCSAddr(log)
-	} else {
-		addr = resolveLTMAddr(log)
-	}
-
-	url := fmt.Sprintf("https://%s/internal", addr)
-
 	reqID, err := GenerateRequestID()
 	check.Panic(err, log, "Failed to generate request_id")
 	c.RequestID = reqID
@@ -784,15 +776,24 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 
 	js, err := json.Marshal(c)
 	check.Panic(err, log, "Failed to encode json request body")
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(js))
-	check.Panic(err, log, "Failed to format request")
 
+	var newReq func() (*http.Request, error)
 	timeout := internalLTMTimeout
 	if toKCS {
 		timeout = internalKCSTimeout
+		newReq = func() (*http.Request, error) {
+			addr := resolveKCSAddr(log)
+			url := fmt.Sprintf("https://%s/internal", addr)
+			return http.NewRequest(http.MethodPost, url, bytes.NewReader(js))
+		}
+	} else {
+		url := fmt.Sprintf("https://%s/internal", resolveLTMAddr(log))
+		newReq = func() (*http.Request, error) {
+			return http.NewRequest(http.MethodPost, url, bytes.NewReader(js))
+		}
 	}
 
-	resp, err := sendRequest(req, timeout, log)
+	resp, err := sendRequest(newReq, timeout, log)
 	check.Panic(err, log, "Failed to send request")
 
 	defer resp.Body.Close()
@@ -879,11 +880,24 @@ func isNonRetryableError(err error) bool {
 	return errors.As(err, &certVerifyErr)
 }
 
-func sendRequest(req *http.Request, timeout time.Duration, log *logrus.Entry) (*http.Response, error) {
+func sendStaticRequest(req *http.Request, timeout time.Duration, log *logrus.Entry) (*http.Response, error) {
 	if req.Body != nil && req.GetBody == nil {
 		return nil, fmt.Errorf("request body is not replayable")
 	}
+	return sendRequest(func() (*http.Request, error) {
+		attemptReq := req.Clone(req.Context())
+		if req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			attemptReq.Body = body
+		}
+		return attemptReq, nil
+	}, timeout, log)
+}
 
+func sendRequest(newReq func() (*http.Request, error), timeout time.Duration, log *logrus.Entry) (*http.Response, error) {
 	tlsConfig, err := buildInternalTLSConfig(certPath, tlsServerName)
 	if err != nil {
 		return nil, err
@@ -909,20 +923,41 @@ func sendRequest(req *http.Request, timeout time.Duration, log *logrus.Entry) (*
 		attempts = 1
 	}
 
-	ctx := req.Context()
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		attemptReq := req.Clone(ctx)
-		attemptReq.Header.Set("Content-Type", "application/json")
-		if req.GetBody != nil {
-			body, err := req.GetBody()
-			if err != nil {
-				return nil, err
-			}
-			attemptReq.Body = body
+		attemptReq, err := newReq()
+		if err != nil {
+			return nil, err
 		}
+		if attemptReq == nil {
+			return nil, fmt.Errorf("request builder returned nil request")
+		}
+		ctx := attemptReq.Context()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("failed after %d attempt(s): %w", attempt, ctx.Err())
+		}
+		attemptReq.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(attemptReq)
 		if err == nil {
+			if resp.StatusCode == http.StatusServiceUnavailable && attempt < attempts {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				_ = resp.Body.Close()
+				if log != nil {
+					log.WithFields(logrus.Fields{
+						"attempt":     attempt,
+						"maxAttempts": attempts,
+						"statusCode":  resp.StatusCode,
+					}).Warn("Internal request received 503 Service Unavailable, retrying")
+				}
+				timer := time.NewTimer(internalRetryInterval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, fmt.Errorf("failed after %d attempt(s): %w", attempt, ctx.Err())
+				case <-timer.C:
+				}
+				continue
+			}
 			return resp, nil
 		}
 		lastErr = err

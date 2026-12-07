@@ -741,7 +741,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := sendRequest(req, 2*time.Second, nil)
+		resp, err := sendStaticRequest(req, 2*time.Second, nil)
 		if err != nil {
 			t.Fatalf("sendRequest failed: %v", err)
 		}
@@ -786,7 +786,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := sendRequest(req, 2*time.Second, nil)
+		resp, err := sendStaticRequest(req, 2*time.Second, nil)
 		if err != nil {
 			t.Fatalf("sendRequest failed: %v", err)
 		}
@@ -828,7 +828,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := sendRequest(req, 2*time.Second, nil)
+		resp, err := sendStaticRequest(req, 2*time.Second, nil)
 		if err != nil {
 			t.Fatalf("sendRequest failed: %v", err)
 		}
@@ -856,7 +856,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		_, err = sendRequest(req, 2*time.Second, nil)
+		_, err = sendStaticRequest(req, 2*time.Second, nil)
 		elapsed := time.Since(start)
 		if err == nil {
 			t.Fatal("expected rogue certificate error")
@@ -890,7 +890,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		_, err = sendRequest(req, 2*time.Second, nil)
+		_, err = sendStaticRequest(req, 2*time.Second, nil)
 		elapsed := time.Since(start)
 		if err == nil {
 			t.Fatal("expected pinned cert mismatch error")
@@ -918,7 +918,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		_, err = sendRequest(req, time.Second, nil)
+		_, err = sendStaticRequest(req, time.Second, nil)
 		if err == nil || !strings.Contains(err.Error(), "expired") {
 			t.Fatalf("expected expired cert error, got %v", err)
 		}
@@ -944,7 +944,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		_, err = sendRequest(req, time.Second, nil)
+		_, err = sendStaticRequest(req, time.Second, nil)
 		elapsed := time.Since(start)
 		if err == nil {
 			t.Fatal("expected error after exhausting retries")
@@ -984,7 +984,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := sendRequest(req, 2*time.Second, nil)
+		resp, err := sendStaticRequest(req, 2*time.Second, nil)
 		if err != nil {
 			t.Fatalf("sendRequest failed: %v", err)
 		}
@@ -1001,7 +1001,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := sendRequest(nonReplayReq, time.Second, nil); err == nil || !strings.Contains(err.Error(), "not replayable") {
+		if _, err := sendStaticRequest(nonReplayReq, time.Second, nil); err == nil || !strings.Contains(err.Error(), "not replayable") {
 			t.Fatalf("expected non-replayable error, got %v", err)
 		}
 	})
@@ -1028,7 +1028,7 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		_, err = sendRequest(req, time.Second, nil)
+		_, err = sendStaticRequest(req, time.Second, nil)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
@@ -1259,6 +1259,243 @@ func TestSendInternalRequestReplayAndFreshIDs(t *testing.T) {
 				t.Fatalf("reused request_id %q across distinct sends (kcs=%v ltm=%v)", id, kcsIDs, ltmIDs)
 			}
 			all[id] = true
+		}
+	})
+}
+
+func TestSendInternalRequestKCSShutdownRaceRecovery(t *testing.T) {
+	now := time.Now()
+	validCertFile, validPair := generateTestCertFiles(t,
+		now.Add(-time.Hour), now.Add(24*time.Hour),
+		[]string{"*.test-project.gce-xfstests"},
+	)
+
+	discardLogger := func() *logrus.Entry {
+		l := logrus.New()
+		l.SetOutput(io.Discard)
+		return logrus.NewEntry(l)
+	}
+
+	t.Run("503 from shutting-down KCS re-resolves and succeeds on relaunched KCS with same request_id", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalKCSTimeout = 2 * time.Second
+		internalRetryInterval = 20 * time.Millisecond
+		internalMaxAttempts = 5
+
+		var mu sync.Mutex
+		var oldID, newID string
+		var oldHits, newHits atomic.Int32
+
+		oldURL, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := ParseTaskRequest(w, r, true)
+			if err != nil {
+				return
+			}
+			oldHits.Add(1)
+			mu.Lock()
+			oldID = c.RequestID
+			mu.Unlock()
+			_ = SendErrorResponse(w, http.StatusServiceUnavailable, "KCS server is shutting down")
+		}))
+
+		newURL, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := ParseTaskRequest(w, r, true)
+			if err != nil {
+				return
+			}
+			newHits.Add(1)
+			mu.Lock()
+			newID = c.RequestID
+			mu.Unlock()
+			_ = WriteJSON(w, http.StatusOK, SimpleResponse{
+				Status: true,
+				TestID: c.ExtraOptions.TestID,
+				Msg:    "Building kernel for LTM",
+			})
+		}))
+
+		oldAddr := strings.TrimPrefix(oldURL, "https://")
+		newAddr := strings.TrimPrefix(newURL, "https://")
+		var resolveCalls atomic.Int32
+		resolveKCSAddr = func(*logrus.Entry) string {
+			if resolveCalls.Add(1) == 1 {
+				return oldAddr
+			}
+			return newAddr
+		}
+
+		req := TaskRequest{
+			CmdLine: "c21va2U=",
+			Options: &UserOptions{CommitID: "HEAD", GitRepo: "https://github.com/tytso/ext4.git"},
+			ExtraOptions: &InternalOptions{
+				TestID:    "20261206195000",
+				Requester: LTMBuild,
+			},
+		}
+		SendInternalRequest(req, discardLogger(), true)
+
+		if resolveCalls.Load() != 2 {
+			t.Fatalf("resolveKCSAddr calls = %d, want 2", resolveCalls.Load())
+		}
+		if oldHits.Load() != 1 || newHits.Load() != 1 {
+			t.Fatalf("hits old=%d new=%d, want 1 and 1", oldHits.Load(), newHits.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if oldID == "" || oldID != newID {
+			t.Fatalf("request_id mismatch across 503 relaunch: old=%q new=%q", oldID, newID)
+		}
+	})
+
+	t.Run("closed KCS listener re-resolves and succeeds on relaunched KCS", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalKCSTimeout = 2 * time.Second
+		internalRetryInterval = 20 * time.Millisecond
+		internalMaxAttempts = 5
+
+		deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadAddr := deadLn.Addr().String()
+		_ = deadLn.Close()
+
+		var newHits atomic.Int32
+		var gotID string
+		var mu sync.Mutex
+		newURL, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := ParseTaskRequest(w, r, true)
+			if err != nil {
+				return
+			}
+			newHits.Add(1)
+			mu.Lock()
+			gotID = c.RequestID
+			mu.Unlock()
+			_ = WriteJSON(w, http.StatusOK, SimpleResponse{
+				Status: true,
+				TestID: c.ExtraOptions.TestID,
+				Msg:    "Building kernel for LTM",
+			})
+		}))
+		newAddr := strings.TrimPrefix(newURL, "https://")
+
+		var resolveCalls atomic.Int32
+		resolveKCSAddr = func(*logrus.Entry) string {
+			if resolveCalls.Add(1) == 1 {
+				return deadAddr
+			}
+			return newAddr
+		}
+
+		req := TaskRequest{
+			CmdLine: "c21va2U=",
+			Options: &UserOptions{CommitID: "HEAD", GitRepo: "https://github.com/tytso/ext4.git"},
+			ExtraOptions: &InternalOptions{
+				TestID:    "20261206195001",
+				Requester: LTMBuild,
+			},
+		}
+		SendInternalRequest(req, discardLogger(), true)
+
+		if resolveCalls.Load() != 2 || newHits.Load() != 1 {
+			t.Fatalf("resolveCalls=%d newHits=%d, want 2 and 1", resolveCalls.Load(), newHits.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gotID == "" {
+			t.Fatal("expected non-empty request_id on relaunched KCS")
+		}
+	})
+
+	t.Run("persistent 503 returns 503 after max attempts without trailing sleep", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalRetryInterval = 120 * time.Millisecond
+		internalMaxAttempts = 3
+
+		var hits atomic.Int32
+		url, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_ = SendErrorResponse(w, http.StatusServiceUnavailable, "KCS server is shutting down")
+		}))
+
+		start := time.Now()
+		resp, err := sendRequest(func() (*http.Request, error) {
+			return http.NewRequest(http.MethodPost, url+"/internal", bytes.NewBufferString(`{}`))
+		}, 2*time.Second, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected 503 response without transport error, got err=%v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", resp.StatusCode)
+		}
+		if hits.Load() != 3 {
+			t.Fatalf("hits = %d, want 3", hits.Load())
+		}
+		// 2 sleeps between 3 attempts (~240ms), strictly less than 3 sleeps (360ms).
+		if elapsed < 200*time.Millisecond || elapsed >= 340*time.Millisecond {
+			t.Fatalf("elapsed = %v, expected ~240ms with no trailing sleep", elapsed)
+		}
+	})
+
+	t.Run("LTM-bound retries keep fixed resolved address", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalLTMTimeout = 2 * time.Second
+		internalRetryInterval = 20 * time.Millisecond
+		internalMaxAttempts = 4
+
+		url, attempts := startScriptedHTTPSServer(t, validPair, func(attempt int, raw net.Conn) (net.Conn, bool) {
+			if attempt == 1 {
+				_ = raw.Close()
+				return nil, false
+			}
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := ParseTaskRequest(w, r, true)
+			if err != nil {
+				return
+			}
+			_ = WriteJSON(w, http.StatusOK, SimpleResponse{Status: true, TestID: c.ExtraOptions.TestID, Msg: "ok"})
+		}))
+		addr := strings.TrimPrefix(url, "https://")
+		var ltmResolves atomic.Int32
+		resolveLTMAddr = func(*logrus.Entry) string {
+			ltmResolves.Add(1)
+			return addr
+		}
+
+		SendInternalRequest(TaskRequest{
+			CmdLine: "c21va2U=",
+			Options: &UserOptions{},
+			ExtraOptions: &InternalOptions{
+				TestID:    "20261206195002",
+				Requester: KCSTest,
+			},
+		}, discardLogger(), false)
+
+		if ltmResolves.Load() != 1 {
+			t.Fatalf("resolveLTMAddr calls = %d, want 1", ltmResolves.Load())
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
 		}
 	})
 }
