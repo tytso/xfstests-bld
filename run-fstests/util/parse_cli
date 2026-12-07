@@ -2072,16 +2072,16 @@ if test -n "$PMEM_DEVICE" ; then
     if test -n "$EXTRA_ARG" ; then
 	EXTRA_ARG="$EXTRA_ARG:"
     fi
-    EXTRA_ARG="${EXTRA_ARG}"'memmap=9G!4G:memmap=9G!14G'
+    EXTRA_ARG="${EXTRA_ARG}"'memmap=11G!4G:memmap=11G!16G'
     if test -z "$EXPLICIT_RAM" -a -z "$GCE_MACHTYPE"; then
-	MEM=26624
+	MEM=30720
 	EXPLICIT_RAM=yes
 	if test -z "$EXPLICIT_CPU" ; then
 	    NR_CPU=4
 	    EXPLICIT_CPU=yes
 	fi
-    elif test "$MEM" -lt 24576 ; then
-	MEM=24576
+    elif test "$MEM" -lt 28672 ; then
+	MEM=28672
     fi
 fi
 

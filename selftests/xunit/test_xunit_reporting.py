@@ -1493,9 +1493,9 @@ class TestTestDirUsageAndSummaryWarnings(unittest.TestCase):
                 [("xfs/144", 3)],
             )
 
-            # DAX config (/dev/pmem0 is now 9 GiB): without test-dir-usage,
+            # DAX config (/dev/pmem0 is now 11 GiB): without test-dir-usage,
             # skips are reported just like /dev/vdb; suppression is driven by
-            # measured total_kb (legacy 4 GiB suppressed, 9 GiB reported).
+            # measured total_kb (legacy 4 GiB suppressed, 11 GiB reported).
             dax_dir = t / "dax"
             self._write_suite(
                 dax_dir,
@@ -1521,7 +1521,7 @@ class TestTestDirUsageAndSummaryWarnings(unittest.TestCase):
                 [],
             )
             self.assertEqual(
-                tdu.find_test_dir_space_skips(dax_ts, str(dax_dir), total_kb=9150000),
+                tdu.find_test_dir_space_skips(dax_ts, str(dax_dir), total_kb=11200000),
                 [("generic/694", 4), ("generic/701", 5)],
             )
 

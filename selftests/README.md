@@ -85,8 +85,8 @@ instances or disks remain while `kcs-cache-disk` is preserved.
 
 `appliance-scripts/test_dax_pmem_cli.py` runs offline CLI tests for DAX
 persistent-memory setup in `run-fstests/util/parse_cli`, verifying
-`memmap=9G!4G:memmap=9G!14G`, default 26 GiB RAM and 4 vCPU sizing, the
-24 GiB RAM floor, preservation of explicit `-n` and `--machtype`, and
+`memmap=11G!4G:memmap=11G!16G`, default 30 GiB RAM and 4 vCPU sizing, the
+28 GiB RAM floor, preservation of explicit `-n` and `--machtype`, and
 `-o` option joining across `kvm-xfstests --no-action` and
 `gce-xfstests --no-action`.
 

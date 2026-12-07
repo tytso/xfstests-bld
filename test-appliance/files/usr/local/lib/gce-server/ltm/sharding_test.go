@@ -71,14 +71,14 @@ Would execute:
 
 	t.Run("DAXLocalSSDSpotAndRegionalDiskSpec", func(t *testing.T) {
 		out := `Would execute:
-	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type n1-highmem-4 --network default --local-ssd interface=NVME --provisioning-model=SPOT --metadata ^ ^fstestcfg=ext4/dax kopt=memmap=9G!4G:memmap=9G!14G disk_spec=regional/ssd/200 --tags http-server
+	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type n1-standard-8 --network default --local-ssd interface=NVME --provisioning-model=SPOT --metadata ^ ^fstestcfg=ext4/dax kopt=memmap=11G!4G:memmap=11G!16G disk_spec=regional/ssd/200 --tags http-server
 `
 		req, err := parseNoActionOutput(out, 100)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := ResourceReq{
-			MachineType: "n1-highmem-4",
+			MachineType: "n1-standard-8",
 			CPUFamily:   "N1",
 			SSDGB:       0, // local SSD replaces pd-ssd scratch disk
 			DiskGB:      defaultBootDiskGB,
@@ -182,6 +182,7 @@ func TestRealGceXfstestsNoActionProbe(t *testing.T) {
 		"e2-highmem-4 us-east1-b 4 32768",
 		"n1-standard-2 us-east1-b 2 7680",
 		"n1-highmem-4 us-east1-b 4 26624",
+		"n1-standard-8 us-east1-b 8 30720",
 		"n2-standard-4 us-east1-b 4 16384",
 		"e2-standard-2 us-central1-a 2 8192",
 		"e2-highmem-4 us-central1-a 4 32768",
@@ -269,8 +270,8 @@ func TestRealGceXfstestsNoActionProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("probe --local-ssd ext4/dax failed: %v", err)
 	}
-	if reqLSSDDAX.MachineType != "n1-highmem-4" || reqLSSDDAX.LocalSSDGB != 375 || !reqLSSDDAX.Pmem {
-		t.Fatalf("local-ssd ext4/dax req = %+v, want n1-highmem-4, LocalSSDGB=375, Pmem=true", reqLSSDDAX)
+	if reqLSSDDAX.MachineType != "n1-standard-8" || reqLSSDDAX.LocalSSDGB != 375 || !reqLSSDDAX.Pmem {
+		t.Fatalf("local-ssd ext4/dax req = %+v, want n1-standard-8, LocalSSDGB=375, Pmem=true", reqLSSDDAX)
 	}
 
 	// 4. User sizing flags (-n, -r, --machtype) are honored by gce-xfstests --no-action.
@@ -855,7 +856,7 @@ while test $# -gt 0; do
 done
 if test "$cfg" = "ext4/dax"; then
     echo "Would execute:"
-    echo "	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-highmem-4 --metadata ^ ^fstestcfg=ext4/dax kopt=memmap=9G!4G:memmap=9G!14G"
+    echo "	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-highmem-4 --metadata ^ ^fstestcfg=ext4/dax kopt=memmap=11G!4G:memmap=11G!16G"
 else
     echo "Would execute:"
     echo "	 gcloud --project proj compute instances create xfstests-ltm-probe --zone any --machine-type e2-standard-2 --metadata ^ ^fstestcfg=$cfg"
