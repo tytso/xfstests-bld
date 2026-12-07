@@ -150,6 +150,12 @@ print_help ()
 	echo "	kcs [--raw]	- Build a kernel on the KCS server (--raw prints JSON)"
 	echo "	ltm-info	- Display running LTM tests, watches, and bisections"
 	echo "			  ([-l|--long] [ID...] | --raw)"
+	echo "	stop-ltm [--abort] [--wait]"
+	echo "			- Gracefully drain and delete LTM (and KCS), or abort"
+	echo "			  running tests and builds with --abort"
+	echo "	stop-kcs [--abort] [--wait]"
+	echo "			- Gracefully drain and delete KCS (keeping cache PD),"
+	echo "			  or abort running builds with --abort"
     fi
     if flavor_in kvm ; then
 	echo "Common kvm-xfstests commands:"

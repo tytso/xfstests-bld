@@ -433,6 +433,62 @@ get_onerun_id() {
     ONERUN_ID="$(date -u +%Y%m%d%H%M%S)-$$-$rand_hex"
 }
 
+# Check whether a GCE VM instance exists.
+# Returns 0 if found, 1 if not found, or 2 on other gcloud errors.
+gce_check_instance_exists() {
+    local instance="$1"
+    local desc_args=(compute instances describe "$instance")
+    local errf rc=0
+    if test -n "${GCE_ZONE:-}"; then
+	desc_args+=(--zone "$GCE_ZONE")
+    fi
+    errf=$(mktemp "${TMPDIR:-/tmp}/gce-desc-err.XXXXXX") || return 2
+    run_gcloud_always "${desc_args[@]}" >/dev/null 2>"$errf" || rc=$?
+    if test "$rc" -eq 0; then
+	rm -f "$errf"
+	return 0
+    fi
+    if test "$rc" -ne 127 && ! grep -iq 'command not found' "$errf" && \
+	grep -iq 'not found' "$errf"; then
+	rm -f "$errf"
+	return 1
+    fi
+    cat "$errf" >&2
+    rm -f "$errf"
+    return 2
+}
+
+# Poll until all given GCE instances no longer exist.
+wait_for_instances_deleted() {
+    local interval="${GCE_STOP_WAIT_INTERVAL:-5}"
+    local inst rc remaining label
+    if [[ ! "$interval" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+	interval=5
+    fi
+    if test $# -eq 1; then
+	label="$1"
+    else
+	label="$1 and $2"
+    fi
+    echo "Waiting for $label to be deleted..."
+    while :; do
+	remaining=0
+	for inst in "$@"; do
+	    gce_check_instance_exists "$inst"
+	    rc=$?
+	    if test "$rc" -eq 0 -o "$rc" -eq 2; then
+		remaining=1
+		break
+	    fi
+	done
+	if test "$remaining" -eq 0; then
+	    echo "Done."
+	    return 0
+	fi
+	sleep "$interval"
+    done
+}
+
 if test "$1" = "--no-action" ; then
     NO_ACTION="echo"
     shift
@@ -1220,20 +1276,157 @@ case "$1" in
 	exit $?
 	;;
     stop-kcs)
-	$NO_ACTION gce-xfstests rm xfstests-kcs
-	exit $?
+	shift
+	STOP_ABORT=""
+	STOP_WAIT=""
+	while test $# -gt 0; do
+	    case "$1" in
+		--abort)
+		    STOP_ABORT="yes"
+		    ;;
+		--wait)
+		    STOP_WAIT="yes"
+		    ;;
+		-h|--help)
+		    echo "Usage: gce-xfstests stop-kcs [--abort] [--wait]"
+		    exit 0
+		    ;;
+		*)
+		    echo "gce-xfstests stop-kcs: unknown option: $1" >&2
+		    echo "Usage: gce-xfstests stop-kcs [--abort] [--wait]" >&2
+		    exit 1
+		    ;;
+	    esac
+	    shift
+	done
+	validate_gce_project "$GCE_PROJECT" || exit 1
+	stop_kcs_fallback() {
+	    local do_wait="${1:-}"
+	    if test -n "$do_wait"; then
+		$NO_ACTION "$DIR/gce-xfstests" rm --wait xfstests-kcs
+	    else
+		$NO_ACTION "$DIR/gce-xfstests" rm xfstests-kcs
+	    fi
+	}
+	if test -n "$NO_ACTION"; then
+	    if test -n "$STOP_ABORT"; then
+		echo 'Would send POST /shutdown ({"abort":true}) to xfstests-kcs'
+	    else
+		echo 'Would send POST /shutdown ({"abort":false}) to xfstests-kcs'
+	    fi
+	    if test -n "$STOP_WAIT"; then
+		echo "Would wait for xfstests-kcs to be deleted"
+	    fi
+	    exit 0
+	fi
+	gce_check_instance_exists xfstests-kcs
+	inst_rc=$?
+	if test "$inst_rc" -eq 1; then
+	    echo "The KCS instance (xfstests-kcs) is not running."
+	    exit 0
+	elif test "$inst_rc" -ne 0; then
+	    exit 1
+	fi
+	if [ ! -f "$DIR/.kcs_instance_$GCE_PROJECT" ]; then
+	    echo "The .kcs_instance_$GCE_PROJECT file is not present; cannot send shutdown request to KCS." >&2
+	    echo "Run 'gce-xfstests launch-kcs' to recreate it, or 'gce-xfstests rm xfstests-kcs' to delete the VM directly." >&2
+	    exit 1
+	fi
+	. "$DIR/util/gce-kcs-funcs"
+	sd_rc=0
+	shutdown_kcs_server "$STOP_ABORT" || sd_rc=$?
+	if test "$sd_rc" -eq 4; then
+	    echo "KCS server does not support /shutdown (HTTP ${KCS_HTTP_STATUS}); falling back to legacy immediate delete." >&2
+	    stop_kcs_fallback "$STOP_WAIT"
+	    exit $?
+	elif test "$sd_rc" -ne 0; then
+	    exit 1
+	fi
+	if test -n "$STOP_WAIT"; then
+	    wait_for_instances_deleted xfstests-kcs
+	fi
+	exit 0
 	;;
     stop-ltm)
+	shift
+	STOP_ABORT=""
+	STOP_WAIT=""
+	while test $# -gt 0; do
+	    case "$1" in
+		--abort)
+		    STOP_ABORT="yes"
+		    ;;
+		--wait)
+		    STOP_WAIT="yes"
+		    ;;
+		-h|--help)
+		    echo "Usage: gce-xfstests stop-ltm [--abort] [--wait]"
+		    exit 0
+		    ;;
+		*)
+		    echo "gce-xfstests stop-ltm: unknown option: $1" >&2
+		    echo "Usage: gce-xfstests stop-ltm [--abort] [--wait]" >&2
+		    exit 1
+		    ;;
+	    esac
+	    shift
+	done
 	validate_gce_project "$GCE_PROJECT" || exit 1
-	tmp_stop=$(mktemp "${TMPDIR:-/tmp}/stop-ltm.XXXXXX")
-	echo "poweroff -f" > "$tmp_stop"
-	gcs_cp "$tmp_stop" "gs://$GS_BUCKET/ltm-batch/$GCE_PROJECT/stop-ltm"
-	/bin/rm -f "$tmp_stop"
-	run_gcloud compute -q instances add-metadata xfstests-ltm \
-		   --metadata ltm_wait=$(date +%s) \
-		   --zone "$GCE_ZONE" > /dev/null
-	$NO_ACTION gce-xfstests abort xfstests-ltm
-	exit $?
+	stop_ltm_fallback() {
+	    local do_wait="${1:-}"
+	    local tmp_stop
+	    tmp_stop=$(mktemp "${TMPDIR:-/tmp}/stop-ltm.XXXXXX")
+	    echo "poweroff -f" > "$tmp_stop"
+	    gcs_cp "$tmp_stop" "gs://$GS_BUCKET/ltm-batch/$GCE_PROJECT/stop-ltm"
+	    /bin/rm -f "$tmp_stop"
+	    run_gcloud compute -q instances add-metadata xfstests-ltm \
+		       --metadata ltm_wait=$(date +%s) \
+		       --zone "$GCE_ZONE" > /dev/null
+	    if test -n "$do_wait"; then
+		$NO_ACTION "$DIR/gce-xfstests" abort --wait xfstests-ltm
+	    else
+		$NO_ACTION "$DIR/gce-xfstests" abort xfstests-ltm
+	    fi
+	}
+	if test -n "$NO_ACTION"; then
+	    if test -n "$STOP_ABORT"; then
+		echo 'Would send POST /shutdown ({"abort":true}) to xfstests-ltm'
+	    else
+		echo 'Would send POST /shutdown ({"abort":false}) to xfstests-ltm'
+	    fi
+	    if test -n "$STOP_WAIT"; then
+		echo "Would wait for xfstests-ltm and xfstests-kcs to be deleted"
+	    fi
+	    exit 0
+	fi
+	gce_check_instance_exists xfstests-ltm
+	inst_rc=$?
+	if test "$inst_rc" -eq 1; then
+	    echo "The LTM instance (xfstests-ltm) is not running."
+	    exit 0
+	elif test "$inst_rc" -ne 0; then
+	    exit 1
+	fi
+	if [ ! -f "$DIR/.ltm_instance_$GCE_PROJECT" ]; then
+	    echo "The .ltm_instance_$GCE_PROJECT file is not present; cannot send shutdown request to LTM." >&2
+	    echo "Run 'gce-xfstests launch-ltm' to recreate it, or 'gce-xfstests abort xfstests-ltm' to delete the VM directly." >&2
+	    exit 1
+	fi
+	. "$DIR/util/gce-ltm-funcs"
+	sd_rc=0
+	shutdown_ltm_server "$STOP_ABORT" || sd_rc=$?
+	if test "$sd_rc" -eq 4; then
+	    echo "LTM server does not support /shutdown (HTTP ${LTM_HTTP_STATUS}); falling back to legacy immediate stop." >&2
+	    echo "Note: this deletes xfstests-ltm immediately and leaves any running test VMs running." >&2
+	    stop_ltm_fallback "$STOP_WAIT"
+	    exit $?
+	elif test "$sd_rc" -ne 0; then
+	    exit 1
+	fi
+	if test -n "$STOP_WAIT"; then
+	    wait_for_instances_deleted xfstests-ltm xfstests-kcs
+	fi
+	exit 0
 	;;
 esac
 

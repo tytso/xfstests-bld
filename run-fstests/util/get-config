@@ -499,6 +499,50 @@ if test "$XFSTESTS_FLAVOR" = "gce" ; then
 	)
     }
 
+    # Parse `curl -i` output into _GCE_HTTP_STATUS and _GCE_HTTP_BODY.
+    # Strips one or more leading HTTP header blocks (e.g. 100 Continue + final).
+    function _gce_split_http_response ()
+    {
+	local raw="$1"
+	local line status="" rest="$raw"
+	_GCE_HTTP_STATUS=""
+	_GCE_HTTP_BODY="$raw"
+
+	while [[ "$rest" == HTTP/* ]]; do
+	    line="${rest%%$'\n'*}"
+	    line="${line%$'\r'}"
+	    if [[ "$line" =~ ^HTTP/[0-9.]+[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+		status="${BASH_REMATCH[1]}"
+	    else
+		return 1
+	    fi
+	    while :; do
+		if [[ "$rest" != *$'\n'* ]]; then
+		    rest=""
+		    break
+		fi
+		rest="${rest#*$'\n'}"
+		line="${rest%%$'\n'*}"
+		line="${line%$'\r'}"
+		if test -z "$line"; then
+		    if [[ "$rest" == *$'\n'* ]]; then
+			rest="${rest#*$'\n'}"
+		    else
+			rest=""
+		    fi
+		    break
+		fi
+	    done
+	    if [[ "$status" != 1* ]]; then
+		break
+	    fi
+	done
+	test -n "$status" || return 1
+	_GCE_HTTP_STATUS="$status"
+	_GCE_HTTP_BODY="$rest"
+	return 0
+    }
+
     GCE_DASHBOARD_SERVICE_IAM=dashboard
     SERVICE_ACCOUNT_VM="test-vm@$GCE_PROJECT.iam.gserviceaccount.com"
     SERVICE_ACCOUNT_LTM="ltm-kcs@$GCE_PROJECT.iam.gserviceaccount.com"

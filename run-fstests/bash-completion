@@ -193,6 +193,9 @@ _xfstests_bld_completions() {
                 launch-kcs)
                     subcmd_opts="-I --arch --image-family --image-project --oslogin --no-oslogin --oslogin-2fa --no-oslogin-2fa --wait"
                     ;;
+                stop-ltm|stop-kcs)
+                    subcmd_opts="--abort --wait -h --help"
+                    ;;
                 create-image)
                     subcmd_opts="-I --add-package --arch --datecode --distro --phoronix"
                     ;;

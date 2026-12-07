@@ -1381,10 +1381,72 @@ def _run_batch_and_rc_checks(h, hns):
     h.put_gs_object(
         bkt, "ltm-batch/proj-b/other.sh",
         'echo "OTHER_PROJ_RAN" >> "$VM_LOG_DIR/order.txt"\n')
-    rc, out, err = h.run_client(cli_a, ["stop-ltm"])
+    # Stage a running legacy LTM instance (returning 404 on /shutdown) so
+    # stop-ltm exercises the legacy ltm-batch/<project>/stop-ltm fallback.
+    fake_legacy_curl = os.path.join(cli_a["tmp"], "fake-legacy-curl")
+    h._write_exec(
+        fake_legacy_curl,
+        """#!/bin/bash
+url=""
+cookie_jar=""
+include=0
+while test $# -gt 0; do
+    case "$1" in
+        -c|--cookie-jar) cookie_jar="$2"; shift 2 ;;
+        -i|--include) include=1; shift ;;
+        http://*|https://*) url="$1"; shift ;;
+        -b|-d|-H|-X|--cacert|--resolve|--connect-timeout) shift 2 ;;
+        *) shift ;;
+    esac
+done
+case "$url" in
+    */login)
+        if test -n "$cookie_jar"; then
+            printf 'a.proj-a.gce-xfstests\\tFALSE\\t/\\tTRUE\\t0\\tsingle-session\\ttok\\n' > "$cookie_jar"
+        fi
+        if test "$include" -eq 1; then
+            printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'
+        fi
+        printf '{"status":true,"msg":"login succeeded"}\\n'
+        ;;
+    */shutdown)
+        if test "$include" -eq 1; then
+            printf 'HTTP/1.1 404 Not Found\\r\\nContent-Type: text/plain\\r\\n\\r\\n'
+        fi
+        printf '404 page not found\\n'
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+""",
+    )
+    st = h.load_state()
+    st["instances"].setdefault("proj-a", {})["xfstests-ltm"] = {
+        "zone": "us-central1-c",
+        "metadata": {},
+        "deleted": False,
+        "natIP": "127.0.0.1",
+        "networkIP": "10.0.0.2",
+    }
+    h.save_state()
+    ltm_inst_file = os.path.join(cli_a["rundir"], ".ltm_instance_proj-a")
+    with open(ltm_inst_file, "w", encoding="utf-8") as f:
+        f.write(
+            "GCE_LTM_SERVER_CERT=%s\n"
+            "GCE_LTM_NAME=xfstests-ltm\n"
+            "GCE_LTM_EXT_IP=127.0.0.1\n"
+            "GCE_LTM_PWD=dummy\n"
+            % os.path.join(cli_a["rundir"], ".gce_xfstests_cert_proj-a.pem")
+        )
+    rc, out, err = h.run_client(
+        cli_a, ["stop-ltm", "--wait"],
+        extra_env={"GCE_CURL": fake_legacy_curl},
+    )
     check(rc == 0, out + err)
     check("ltm-batch/proj-a/stop-ltm" in h.list_gs_objects(bkt),
           "stop-ltm was not uploaded to ltm-batch/proj-a/stop-ltm")
+    os.remove(ltm_inst_file)
 
     # Pass explicit trailing '/' on --gce-dir to verify stripping
     rc, out, err = h.run_vm_script(

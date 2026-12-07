@@ -6,20 +6,38 @@ LTM_HOSTNAME="a.${GCE_PROJECT//:/-}.gce-xfstests"
 function ltm_post_json() {
     local target_ip="${GCE_LTM_EXT_IP:-}"
     local retry_mode="once"
+    local include_status=0
+    local extra_curl_args=()
     local resp rc=0
 
-    if test "${1:-}" = "--retry-mode"; then
-	retry_mode="${2:-}"
-	shift 2
-    fi
+    while test $# -gt 0; do
+	case "$1" in
+	    --retry-mode)
+		retry_mode="${2:-}"
+		shift 2
+		;;
+	    --include-status)
+		include_status=1
+		shift
+		;;
+	    *)
+		break
+		;;
+	esac
+    done
 
     LTM_POST_RESP=""
     LTM_SESSION_EXPIRED=0
+    LTM_HTTP_STATUS=""
 
+    if test "$include_status" -eq 1; then
+	extra_curl_args+=(-i)
+    fi
     if test -n "${GCE_LTM_INT_IP:-}"; then
 	target_ip="$GCE_LTM_INT_IP"
     fi
     resp=$(run_gce_curl_retry "$retry_mode" "${GCE_LTM_NAME:-xfstests-ltm}" -s -S \
+	"${extra_curl_args[@]}" \
 	--cacert "$GCE_LTM_SERVER_CERT" -H "Content-Type: application/json" \
 	--resolve "$LTM_HOSTNAME:443:$target_ip" -X POST "$@") || rc=$?
     if test "$rc" -eq 2 -a -z "$resp"; then
@@ -30,6 +48,21 @@ function ltm_post_json() {
 	    printf '%s\n' "$resp" >&2
 	fi
 	return 1
+    fi
+    if test "$include_status" -eq 1; then
+	if ! _gce_split_http_response "$resp"; then
+	    printf '%s\n' "$resp" >&2
+	    return 1
+	fi
+	LTM_HTTP_STATUS="$_GCE_HTTP_STATUS"
+	resp="$_GCE_HTTP_BODY"
+	if test "$LTM_HTTP_STATUS" = "404" -o "$LTM_HTTP_STATUS" = "405"; then
+	    LTM_POST_RESP="$resp"
+	    return 4
+	fi
+	if test -z "$resp"; then
+	    return 1
+	fi
     fi
     if ! printf '%s\n' "$resp" | jq '.' >/dev/null ; then
 	printf '%s\n' "$resp" >&2
@@ -284,4 +317,57 @@ function send_to_ltm() {
 	fi
 	ltm_print_reply "${SUBMIT_FORMAT:-}"
     fi
+}
+
+# Send POST /shutdown to the LTM server.
+# Returns 0 on success, 4 if the server predates /shutdown (HTTP 404/405),
+# or 1 on any other error.
+function shutdown_ltm_server() {
+    local abort_flag="${1:-}"
+    local cookie_file="$DIR/.ltm_cookie_$GCE_PROJECT"
+    local retry_timeout="${GCE_CURL_RETRY_TIMEOUT:-300}"
+    local abort_json="false"
+    local payload rc=0 did_login=0
+
+    if test -n "$abort_flag"; then
+	abort_json="true"
+    fi
+    if [[ ! "$retry_timeout" =~ ^[0-9]+$ ]]; then
+	echo "Invalid GCE_CURL_RETRY_TIMEOUT '$retry_timeout': expected non-negative integer" >&2
+	return 1
+    fi
+    local _gce_curl_deadline=$(( SECONDS + 10#$retry_timeout ))
+
+    if test ! -f "$cookie_file" || ! grep -Fq "$LTM_HOSTNAME" "$cookie_file" 2>/dev/null
+    then
+	if ! ltm_login; then
+	    echo "To delete the LTM VM directly without draining, run: gce-xfstests abort xfstests-ltm" >&2
+	    return 1
+	fi
+	did_login=1
+    fi
+
+    payload=$(jq -cn --argjson abort "$abort_json" '{abort: $abort}')
+    ltm_post_json --retry-mode safe --include-status -b "$cookie_file" \
+	-d "$payload" "https://$LTM_HOSTNAME/shutdown" || rc=$?
+    if test "$rc" -eq 2 -a "${LTM_SESSION_EXPIRED:-0}" -eq 1 -a "$did_login" -eq 0; then
+	if ! ltm_login; then
+	    echo "To delete the LTM VM directly without draining, run: gce-xfstests abort xfstests-ltm" >&2
+	    return 1
+	fi
+	did_login=1
+	rc=0
+	ltm_post_json --retry-mode safe --include-status -b "$cookie_file" \
+	    -d "$payload" "https://$LTM_HOSTNAME/shutdown" || rc=$?
+    fi
+    if test "$rc" -eq 4; then
+	return 4
+    fi
+    if test "$rc" -ne 0; then
+	ltm_report_failure request "$rc"
+	echo "To delete the LTM VM directly without draining, run: gce-xfstests abort xfstests-ltm" >&2
+	return 1
+    fi
+    ltm_print_reply
+    return 0
 }
