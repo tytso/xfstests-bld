@@ -1,0 +1,169 @@
+#!/bin/bash
+#
+# Live self-test for `gce-xfstests stop-ltm --abort --wait`.
+#
+# ./ltm-stop [--arch <arch>] [--kernel <kernel>] [--no-action]
+#
+# Starts a fresh LTM, submits a long-running LTM test and a --commit KCS build,
+# waits until at least one shard VM and xfstests-kcs are running, runs
+# `gce-xfstests stop-ltm --abort --wait`, and verifies that no xfstests-ltm or
+# xfstests-ltm-* instances or disks remain, xfstests-kcs is gone, and
+# kcs-cache-disk is preserved.
+
+d=$(dirname "$0")
+if test "$d" = "." ; then
+    DIR=$(dirname "$(pwd)")
+else
+    DIR=$(realpath "$(dirname "$(dirname "$0")")")
+fi
+
+GCE_XFSTESTS="$DIR/run-fstests/gce-xfstests"
+DEBUG_OUTPUT="/tmp/ltm-stop.debug"
+ARCH=amd64
+KERNEL_DEB=
+NO_ACTION=
+
+. "$DIR/selftests/config"
+if test -f "$DIR/selftests/config.custom" ; then
+    . "$DIR/selftests/config.custom"
+fi
+. "$DIR/selftests/util/setup"
+. "$DIR/selftests/util/ltm"
+
+while [ "$1" != "" ]; do
+    case "$1" in
+	--arch)
+	    shift
+	    ARCH="$1"
+	    ;;
+	--kernel)
+	    shift
+	    KERNEL_DEB="$1"
+	    ;;
+	--no-action)
+	    NO_ACTION=echo
+	    ;;
+	-h|--help)
+	    echo "Usage: $0 [--arch <arch>] [--kernel <kernel>] [--no-action]"
+	    exit 0
+	    ;;
+	*)
+	    echo "Invalid option $1" >&2
+	    exit 1
+	    ;;
+    esac
+    shift
+done
+
+if test -z "$KERNEL_DEB" ; then
+    if test "$ARCH" = "x86_64" ; then
+	KERNEL_DEB="$DIR/selftests/kernels/kernel-amd64.deb"
+    else
+	KERNEL_DEB="$DIR/selftests/kernels/kernel-$ARCH.deb"
+    fi
+fi
+
+DATECODE="$(date -u +%Y%m%d%H%M%S)"
+ARCH_FLAG=
+if test "$ARCH" != "amd64" -a "$ARCH" != "x86_64" ; then
+    ARCH_FLAG="--arch $ARCH"
+fi
+
+if test -n "$NO_ACTION" ; then
+    echo "$GCE_XFSTESTS stop-ltm --wait"
+    echo "$GCE_XFSTESTS launch-ltm --skip-rc --wait"
+    echo "$GCE_XFSTESTS ltm -c ext4/4k,ext4/1k -g quick $ARCH_FLAG --kernel $KERNEL_DEB --no-email --no-junit-email --testrunid stoptest-$DATECODE"
+    echo "$GCE_XFSTESTS ltm -c ext4/4k generic/001 $ARCH_FLAG --repo https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux.git --commit v6.18.22 --no-email --no-junit-email --testrunid stopkcs-$DATECODE"
+    echo "$GCE_XFSTESTS stop-ltm --abort --wait"
+    echo "verify_ltm_kcs_stopped --check-shards"
+    exit 0
+fi
+
+rm -f "$DEBUG_OUTPUT"
+
+case "$KERNEL_DEB" in
+    gs://*)
+	GS_KERNEL="$KERNEL_DEB"
+	;;
+    *)
+	if test ! -f "$KERNEL_DEB" ; then
+	    echo "ERROR: Could not find KERNEL_DEB=$KERNEL_DEB" >&2
+	    exit 1
+	fi
+	GS_BUCKET="$($GCE_XFSTESTS get-bucket)"
+	if test -z "$GS_BUCKET" ; then
+	    echo "ERROR: could not determine GS_BUCKET" >&2
+	    exit 1
+	fi
+	if ! $GCE_XFSTESTS upload-kernel --kernel "$KERNEL_DEB" "kernel-$ARCH.deb" ; then
+	    echo "ERROR: failed to upload $KERNEL_DEB" >&2
+	    exit 1
+	fi
+	GS_KERNEL="$GS_BUCKET/kernel-$ARCH.deb"
+	;;
+esac
+
+GCE_PROJECT="$($GCE_XFSTESTS get-project)"
+if test -z "$GCE_PROJECT" ; then
+    echo "ERROR: could not determine GCE_PROJECT" >&2
+    exit 1
+fi
+
+if ! relaunch_ltm ; then
+    exit 1
+fi
+
+echo "Launching long-running LTM test (stoptest-$DATECODE)..."
+if ! $GCE_XFSTESTS ltm -c ext4/4k,ext4/1k -g quick $ARCH_FLAG \
+     --kernel "$GS_KERNEL" --no-email --no-junit-email \
+     --testrunid "stoptest-$DATECODE" --note "ltm-stop selftest" ; then
+    echo "ERROR: failed to launch LTM test" >&2
+    exit 1
+fi
+
+echo "Launching KCS build via LTM (stopkcs-$DATECODE)..."
+if ! $GCE_XFSTESTS ltm -c ext4/4k generic/001 $ARCH_FLAG \
+     --repo https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux.git \
+     --commit v6.18.22 --no-email --no-junit-email \
+     --testrunid "stopkcs-$DATECODE" --note "ltm-stop kcs selftest" ; then
+    echo "ERROR: failed to launch KCS build" >&2
+    exit 1
+fi
+
+echo -n "Waiting for test VM(s) and xfstests-kcs to appear..."
+deadline=$(( SECONDS + 300 ))
+while true; do
+    shards=$(gcloud --project="$GCE_PROJECT" compute instances list \
+	--filter="name~'^xfstests-ltm-'" --format="value(name)")
+    kcs_up=""
+    if $GCE_XFSTESTS describe-vm xfstests-kcs >& /dev/null ; then
+	kcs_up="yes"
+    fi
+    if test -n "$shards" -a -n "$kcs_up" ; then
+	echo " ready!"
+	echo "Active shard VMs: $(echo "$shards" | tr '\n' ' ')"
+	break
+    fi
+    if test "$SECONDS" -ge "$deadline" ; then
+	echo " timed out!" >&2
+	echo "ERROR: timed out waiting for shard VMs (got: '$shards') and xfstests-kcs (up='$kcs_up')" >&2
+	exit 1
+    fi
+    echo -n "."
+    sleep 5
+done
+
+echo "Running: gce-xfstests stop-ltm --abort --wait"
+if ! $GCE_XFSTESTS stop-ltm --abort --wait ; then
+    echo "ERROR: stop-ltm --abort --wait failed" >&2
+    exit 1
+fi
+
+echo "Verifying no LTM/shard/KCS resources remain and kcs-cache-disk is preserved..."
+if ! verify_ltm_kcs_stopped --check-shards ; then
+    echo "Selftest ltm-stop FAILED." >&2
+    exit 1
+fi
+
+echo "Selftest ltm-stop passed!"
+exit 0

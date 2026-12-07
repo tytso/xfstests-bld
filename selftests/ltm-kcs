@@ -117,6 +117,7 @@ do
     fi
 done
 
+found_errors=0
 for i in $GCE_TEST_VMS ; do
     echo -n "Checking test VM $i: "
     totals=$($GCE_XFSTESTS get-results "$i" | grep "^Totals: ")
@@ -128,5 +129,24 @@ for i in $GCE_TEST_VMS ; do
     else
 	echo "FAILED!"
 	echo "   Test results available via: gce-xfstests get-results $i"
+	found_errors=1
     fi
 done
+
+if test -n "$NO_ACTION" ; then
+    echo "$GCE_XFSTESTS stop-ltm --wait"
+    exit $found_errors
+fi
+
+echo -n "Draining LTM and KCS servers... "
+if ! $GCE_XFSTESTS stop-ltm --wait ; then
+    echo "FAILED!"
+    found_errors=1
+else
+    echo "Done!"
+    if ! verify_ltm_kcs_stopped --check-shards ; then
+	found_errors=1
+    fi
+fi
+
+exit $found_errors

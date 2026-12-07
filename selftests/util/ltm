@@ -47,7 +47,7 @@ function ltm_managing_tests ()
 	return 0
     fi
 
-    if [ "$sharders" != "[]" ]  || [ "$bisectors" != "null" ]; then
+    if [ "$sharders" != "[]" ] || ( [ "$bisectors" != "null" ] && [ "$bisectors" != "[]" ] ); then
 	log_debug "Found active sharders/bisectors:"
 	log_debug "$ltm_info"
 	return 0
@@ -72,13 +72,55 @@ function shutdown_ltm ()
     fi
 
     if test -n "$NO_ACTION" ; then
-	echo $GCE_XFSTESTS abort xfstests-ltm
+	echo $GCE_XFSTESTS stop-ltm --wait
 	return 0
     fi
 
     echo -n "Shutting down LTM server... "
-    $GCE_XFSTESTS abort --wait xfstests-ltm &>> $DEBUG_OUTPUT
+    if ! $GCE_XFSTESTS stop-ltm --wait &>> $DEBUG_OUTPUT; then
+	echo "Failed!"
+	return 1
+    fi
     echo "Done!"
+}
+
+function verify_ltm_kcs_stopped ()
+{
+    local check_shards=""
+    if test "${1:-}" = "--check-shards"; then
+	check_shards="yes"
+    fi
+
+    local proj rem_insts rem_disks rc=0
+    proj="$($GCE_XFSTESTS get-project)"
+
+    if $GCE_XFSTESTS describe-vm xfstests-ltm >& /dev/null ; then
+	echo "ERROR: xfstests-ltm instance still exists after shutdown" >&2
+	rc=1
+    fi
+    if $GCE_XFSTESTS describe-vm xfstests-kcs >& /dev/null ; then
+	echo "ERROR: xfstests-kcs instance still exists after shutdown" >&2
+	rc=1
+    fi
+    if test -n "$check_shards" ; then
+	rem_insts=$(gcloud --project="$proj" compute instances list \
+	    --filter="name~'^xfstests-ltm(-|$)'" --format="value(name)")
+	if test -n "$rem_insts" ; then
+	    echo "ERROR: leftover LTM/shard instances: $rem_insts" >&2
+	    rc=1
+	fi
+	rem_disks=$(gcloud --project="$proj" compute disks list \
+	    --filter="name~'^xfstests-ltm(-|$)'" --format="value(name)")
+	if test -n "$rem_disks" ; then
+	    echo "ERROR: leftover LTM/shard disks: $rem_disks" >&2
+	    rc=1
+	fi
+    fi
+    if ! $GCE_XFSTESTS describe-disk kcs-cache-disk >& /dev/null ; then
+	echo "ERROR: kcs-cache-disk was deleted or not found after shutdown" >&2
+	rc=1
+    fi
+    return $rc
 }
 
 function relaunch_ltm ()
