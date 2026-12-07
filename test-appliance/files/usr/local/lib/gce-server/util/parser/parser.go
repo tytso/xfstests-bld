@@ -87,6 +87,13 @@ An error is returned if a requested configuration cannot be resolved, so
 that it is rejected instead of being silently left out of the test run.
 */
 func Cmd(cmdLine string) ([]string, map[string][]string, error) {
+	return CmdWithOptions(cmdLine, Options{})
+}
+
+// CmdWithOptions parses a cmdline into validArgs and configs, expanding
+// configuration .list files using kernel version and architecture macros
+// derived from opts.
+func CmdWithOptions(cmdLine string, opts Options) ([]string, map[string][]string, error) {
 	args := strings.Fields(cmdLine)
 	validArgs, _ := sanitizeCmd(args)
 	validArgs = expandAliases(validArgs)
@@ -96,11 +103,11 @@ func Cmd(cmdLine string) ([]string, map[string][]string, error) {
 	if err := validateGroupArgsSyntax(validArgs); err != nil {
 		return []string{}, make(map[string][]string), err
 	}
-	newArgs, configs, err := processConfigs(validArgs)
+	newArgs, configs, condEmptyFS, err := processConfigs(validArgs, opts)
 	if err != nil {
 		return newArgs, configs, err
 	}
-	if err := validateGroupArgs(newArgs, configs); err != nil {
+	if err := validateGroupArgs(newArgs, configs, condEmptyFS); err != nil {
 		return []string{}, make(map[string][]string), err
 	}
 	return newArgs, configs, nil
@@ -434,24 +441,25 @@ func parseConfigSpec(configArg string) (localPrimaryFS string, fs string, cfg st
 // processConfigs finds the configuration args following "-c" and parses
 // them. If no "-c" option is specified (or aliases like "smoke"), it uses
 // primaryFS as the filesystem and "all" as the config.
-func processConfigs(args []string) ([]string, map[string][]string, error) {
+func processConfigs(args []string, opts Options) ([]string, map[string][]string, map[string]string, error) {
 	configs := make(map[string][]string)
+	condEmptyFS := make(map[string]string)
 	newArgs, configArgs, err := extractConfigArgs(args)
 	if err != nil {
-		return []string{}, configs, err
+		return []string{}, configs, condEmptyFS, err
 	}
 
 	if len(configArgs) == 0 {
-		err := defaultConfigs(configs)
+		err := singleConfig(configs, primaryFS+"/all", opts, condEmptyFS)
 		if err != nil {
-			return newArgs, configs, err
+			return newArgs, configs, condEmptyFS, err
 		}
 	} else {
 		for _, configArg := range configArgs {
 			for _, c := range strings.Split(configArg, ",") {
-				err := singleConfig(configs, c)
+				err := singleConfig(configs, c, opts, condEmptyFS)
 				if err != nil {
-					return newArgs, configs, err
+					return newArgs, configs, condEmptyFS, err
 				}
 			}
 		}
@@ -461,24 +469,11 @@ func processConfigs(args []string) ([]string, map[string][]string, error) {
 	for _, cfgs := range configs {
 		numConfigs += len(cfgs)
 	}
-	if numConfigs == 0 {
-		return newArgs, configs, fmt.Errorf("no test configurations selected")
+	if numConfigs == 0 && !(opts.AllowConditionalEmpty && len(condEmptyFS) > 0) {
+		return newArgs, configs, condEmptyFS, fmt.Errorf("no test configurations selected")
 	}
 
-	return newArgs, configs, nil
-}
-
-func defaultConfigs(configs map[string][]string) error {
-	configFile := fmt.Sprintf("%s/fs/%s/cfg/all.list", xfsPath, primaryFS)
-	lines, err := check.ReadLines(configFile)
-	if err != nil {
-		return err
-	}
-
-	for _, line := range lines {
-		configs[primaryFS] = append(configs[primaryFS], line)
-	}
-	return nil
+	return newArgs, configs, condEmptyFS, nil
 }
 
 // aliasScript sources a file system's config file and prints the canonical
@@ -533,7 +528,7 @@ Possible pattern of configs:
 Configuration names are canonicalized with configAlias.  A file system or
 configuration which does not exist is an error.
 */
-func singleConfig(configs map[string][]string, configArg string) error {
+func singleConfig(configs map[string][]string, configArg string, opts Options, condEmptyFS map[string]string) error {
 	localPrimaryFS, fs, cfg, hasSlash, err := parseConfigSpec(configArg)
 	if err != nil {
 		return err
@@ -559,21 +554,12 @@ func singleConfig(configs map[string][]string, configArg string) error {
 	cfg = configAlias(fs, cfg)
 	configLines := []string{}
 	configFile := fmt.Sprintf("%s/fs/%s/cfg/%s", xfsPath, fs, cfg)
+	condEmpty := false
 
 	if check.FileExists(configFile + ".list") {
-		lines, err := check.ReadLines(configFile + ".list")
+		configLines, condEmpty, err = expandConfigList(configArg, fs, cfg, configFile+".list", opts)
 		if err != nil {
 			return err
-		}
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.Contains(line, "#") {
-				continue
-			}
-			configLines = append(configLines, configAlias(fs, line))
-		}
-		if len(configLines) == 0 {
-			return fmt.Errorf("invalid config %q: %s/%s.list is empty", configArg, fs, cfg)
 		}
 	} else if check.FileExists(configFile) {
 		configLines = []string{cfg}
@@ -583,6 +569,15 @@ func singleConfig(configs map[string][]string, configArg string) error {
 
 	if len(localPrimaryFS) > 0 {
 		fs = fmt.Sprintf("%s:%s", localPrimaryFS, fs)
+	}
+
+	if condEmpty {
+		if condEmptyFS != nil {
+			if _, exists := condEmptyFS[fs]; !exists {
+				condEmptyFS[fs] = cfg
+			}
+		}
+		return nil
 	}
 
 	for _, line := range configLines {

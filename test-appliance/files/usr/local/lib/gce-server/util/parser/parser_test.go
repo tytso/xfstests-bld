@@ -184,10 +184,10 @@ func setupFakeXfsRoot(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(plainDir, "default"), []byte("# cfg\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(plainDir, "all.list"), []byte("# comment\n\ndefault\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(plainDir, "all.list"), []byte("// comment\n\ndefault\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(plainDir, "empty.list"), []byte("# nothing\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(plainDir, "empty.list"), []byte("// nothing\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	return root

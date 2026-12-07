@@ -324,7 +324,9 @@ func (idx *groupIndex) candidatesInDir(dir string) []string {
 
 // validateGroupArgs checks R2 (name existence) and R3 (per-file-system
 // non-emptiness for -g) against the installed xfstests tree on the LTM.
-func validateGroupArgs(args []string, configs map[string][]string) error {
+// condEmptyFS carries filesystems whose conditional .list files expanded to
+// zero configs under AllowConditionalEmpty so R3 still validates them.
+func validateGroupArgs(args []string, configs map[string][]string, condEmptyFS map[string]string) error {
 	groups, noGroupCheck, err := extractGroupArgs(args)
 	if err != nil {
 		return err
@@ -344,18 +346,25 @@ func validateGroupArgs(args []string, configs map[string][]string) error {
 		testDir    string
 		exampleCfg string
 	}
-	fsKeys := make([]string, 0, len(configs))
-	for k := range configs {
+	fsKeySet := make(map[string]string, len(configs)+len(condEmptyFS))
+	for k, cfgs := range configs {
+		if len(cfgs) > 0 {
+			fsKeySet[k] = cfgs[0]
+		}
+	}
+	for k, cfg := range condEmptyFS {
+		if _, exists := fsKeySet[k]; !exists {
+			fsKeySet[k] = cfg
+		}
+	}
+	fsKeys := make([]string, 0, len(fsKeySet))
+	for k := range fsKeySet {
 		fsKeys = append(fsKeys, k)
 	}
 	sort.Strings(fsKeys)
 
 	fsEntries := make([]fsEntry, 0, len(fsKeys))
 	for _, k := range fsKeys {
-		cfgs := configs[k]
-		if len(cfgs) == 0 {
-			continue
-		}
 		fsName := k
 		if colon := strings.IndexByte(k, ':'); colon >= 0 {
 			fsName = k[colon+1:]
@@ -368,7 +377,7 @@ func validateGroupArgs(args []string, configs map[string][]string) error {
 			fsKey:      k,
 			fsName:     fsName,
 			testDir:    testDir,
-			exampleCfg: fmt.Sprintf("%s/%s", k, cfgs[0]),
+			exampleCfg: fmt.Sprintf("%s/%s", k, fsKeySet[k]),
 		})
 	}
 

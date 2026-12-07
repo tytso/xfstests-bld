@@ -35,6 +35,7 @@ PACKAGES="$ADD_PACKAGES acl \
 	ccache \
 	clang \
 	cpio \
+	cpp \
 	cryptsetup \
 	curl \
 	dc \
