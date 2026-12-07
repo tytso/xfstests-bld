@@ -301,17 +301,9 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 		sharder.log.WithField("MaxShards", sharder.maxShards).Info("Using max_shards cap")
 	}
 
-	if !parser.HasGroupIndex() {
-		log.Warn("No xfstests group.list files found; skipping server-side group name validation")
+	if err := sharder.resolveKernelAndConfigs(); err != nil {
+		return nil, err
 	}
-	sharder.validArgs, sharder.configs, err = getConfigs(sharder.origCmd)
-	if err != nil {
-		log.WithError(err).Error("Failed to parse config from origCmd")
-		return nil, fmt.Errorf("invalid test configuration: %w", err)
-	}
-	sharder.soakDuration, sharder.hasStress = ParseRunModifiers(sharder.origCmd, sharder.validArgs)
-
-	sharder.getKernelInfo()
 
 	sharder.gce, err = gcp.NewService(sharder.gsBucket)
 	check.Panic(err, log, "Failed to connect to GCE service")
@@ -513,7 +505,13 @@ func (sharder *ShardScheduler) getKernelInfo() {
 		sharder.log.WithError(err).Error("Refusing to query invalid gsKernel URI")
 		return
 	}
-	cmd := exec.Command("gce-xfstests", "get-kernel-info", sharder.gsKernel)
+	cmd := exec.Command(gceXfstestsPath, "get-kernel-info", sharder.gsKernel)
+	if len(gceXfstestsEnv) > 0 {
+		cmd.Env = os.Environ()
+		for k, v := range gceXfstestsEnv {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
 	stdout := new(bytes.Buffer)
 	stderr := new(bytes.Buffer)
 	cmd.Stdout = stdout
@@ -525,27 +523,74 @@ func (sharder *ShardScheduler) getKernelInfo() {
 		return
 	}
 	for _, v := range strings.Split(stdout.String(), "\n") {
-		arg := strings.Split(v, "=")
-		if len(arg) < 2 {
+		key, val, ok := strings.Cut(v, "=")
+		if !ok {
 			continue
 		}
-		if arg[0] == "KERNEL_ARCH" {
-			sharder.kernelArch = strings.TrimSuffix(arg[1], "\n")
-		} else if arg[0] == "KERNEL_VERSION" {
-			ver := strings.TrimSuffix(arg[1], "\n")
-			if err := check.ValidateTestID(ver); err != nil {
-				sharder.log.WithField("kernelVersion", ver).WithError(err).Warn("Ignoring invalid kernel version from get-kernel-info")
+		val = strings.TrimSpace(val)
+		if key == "KERNEL_ARCH" {
+			sharder.kernelArch = val
+		} else if key == "KERNEL_VERSION" && val != "" {
+			if err := check.ValidateTestID(val); err != nil {
+				sharder.log.WithField("kernelVersion", val).WithError(err).Warn("Ignoring invalid kernel version from get-kernel-info")
 			} else {
-				sharder.setKernelVersion(ver)
+				sharder.setKernelVersion(val)
 			}
 		}
 	}
 }
 
-// getConfigs calls a parser to extract the valid args and configs from
+// effectiveKernelVersion returns the kernel version string used when
+// expanding conditional configuration .list files, or "" when unknown.
+func (sharder *ShardScheduler) effectiveKernelVersion() string {
+	ver := sharder.getKernelVersion()
+	if ver == unknownKernelVersion {
+		return ""
+	}
+	return ver
+}
+
+// effectiveArch returns the target architecture used when expanding
+// conditional configuration .list files, preferring the detected kernelArch
+// when unambiguous and falling back to the request's --arch option.
+func (sharder *ShardScheduler) effectiveArch() string {
+	if _, _, ok := parser.CanonicalArch(sharder.kernelArch); ok {
+		return sharder.kernelArch
+	}
+	if _, _, ok := parser.CanonicalArch(sharder.arch); ok {
+		return sharder.arch
+	}
+	return ""
+}
+
+// resolveKernelAndConfigs fetches kernel metadata before expanding config
+// .list files so kernel-version and architecture conditionals see the target
+// kernel's attributes.
+func (sharder *ShardScheduler) resolveKernelAndConfigs() error {
+	sharder.getKernelInfo()
+
+	if !parser.HasGroupIndex() {
+		sharder.log.Warn("No xfstests group.list files found; skipping server-side group name validation")
+	}
+	validArgs, configs, err := getConfigs(sharder.origCmd, parser.Options{
+		KernelVersion: sharder.effectiveKernelVersion(),
+		KernelArch:    sharder.effectiveArch(),
+		Warnf:         sharder.log.Warnf,
+	})
+	if err != nil {
+		sharder.log.WithError(err).Error("Failed to parse config from origCmd")
+		return fmt.Errorf("invalid test configuration: %w", err)
+	}
+	sharder.validArgs = validArgs
+	sharder.configs = configs
+	sharder.soakDuration, sharder.hasStress = ParseRunModifiers(sharder.origCmd, sharder.validArgs)
+	return nil
+}
+
+// getConfigs calls the parser to extract the valid args and configs from
 // the raw cmdline.
-func getConfigs(origCmd string) ([]string, []string, error) {
-	validArgs, configs, err := parser.Cmd(origCmd)
+func getConfigs(origCmd string, opts parser.Options) ([]string, []string, error) {
+	validArgs, configs, err := parser.CmdWithOptions(origCmd, opts)
 	if err != nil {
 		return []string{}, []string{}, err
 	}

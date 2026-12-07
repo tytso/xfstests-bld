@@ -60,7 +60,14 @@ func validateTaskCmdLine(c server.TaskRequest, log *logrus.Entry) error {
 	if !parser.HasGroupIndex() {
 		log.Warn("No xfstests group.list files found; skipping server-side group name validation")
 	}
-	if _, _, err := parser.Cmd(origCmd); err != nil {
+	arch := ""
+	if c.Options != nil {
+		arch = c.Options.Arch
+	}
+	if _, _, err := parser.CmdWithOptions(origCmd, parser.Options{
+		KernelArch:            arch,
+		AllowConditionalEmpty: true,
+	}); err != nil {
 		return fmt.Errorf("invalid test configuration: %w", err)
 	}
 	return nil

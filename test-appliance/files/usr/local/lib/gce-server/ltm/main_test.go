@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -637,5 +638,245 @@ func TestRunTestsInternalReplayCacheAndIsolation(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for forwardKCS")
 		}
+	}
+}
+
+func TestValidateTaskCmdLineConditionalLists(t *testing.T) {
+	root := setupLTMFakeXfsRoot(t)
+	restoreXfs := parser.SetXfsPath(root)
+	defer restoreXfs()
+
+	ext4Dir := filepath.Join(root, "fs", "ext4", "cfg")
+	if err := os.WriteFile(filepath.Join(ext4Dir, "64k"), []byte("# cfg\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	onlyNew := "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,19,0) && BITS_PER_LONG == 64\n64k\n#endif\n"
+	if err := os.WriteFile(filepath.Join(ext4Dir, "only_new.list"), []byte(onlyNew), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ext4Dir, "empty.list"), []byte("// empty\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ext4Dir, "broken.list"), []byte("# bad directive\n4k\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	logEntry := logrus.NewEntry(logger)
+
+	makeReq := func(cmd, arch string) server.TaskRequest {
+		return server.TaskRequest{
+			CmdLine: base64.StdEncoding.EncodeToString([]byte(cmd)),
+			Options: &server.UserOptions{
+				CommitID: "HEAD",
+				GitRepo:  "https://github.com/tytso/ext4.git",
+				Arch:     arch,
+			},
+		}
+	}
+
+	// Conditional-only list passes pre-validation before KCS builds the kernel.
+	if err := validateTaskCmdLine(makeReq("gce-xfstests ltm -c ext4/only_new -g quick --commit HEAD", "amd64"), logEntry); err != nil {
+		t.Fatalf("expected conditional-only list to pass pre-validation, got: %v", err)
+	}
+
+	// R3 per-FS group validation still catches btrfs-only group on ext4/only_new.
+	if err := validateTaskCmdLine(makeReq("gce-xfstests ltm -c ext4/only_new -g balance --commit HEAD", "amd64"), logEntry); err == nil || !strings.Contains(err.Error(), `test group "balance" has no tests for ext4`) {
+		t.Fatalf("expected R3 group error for ext4/only_new -g balance, got: %v", err)
+	}
+
+	// Unconditionally empty list is still rejected.
+	if err := validateTaskCmdLine(makeReq("gce-xfstests ltm -c ext4/empty -g quick --commit HEAD", "amd64"), logEntry); err == nil || !strings.Contains(err.Error(), "empty.list is empty") {
+		t.Fatalf("expected empty list error, got: %v", err)
+	}
+
+	// Malformed # directive is caught immediately at pre-validation time.
+	if err := validateTaskCmdLine(makeReq("gce-xfstests ltm -c ext4/broken -g quick --commit HEAD", "amd64"), logEntry); err == nil || !strings.Contains(err.Error(), "failed to preprocess ext4/broken.list") {
+		t.Fatalf("expected cpp error for broken.list, got: %v", err)
+	}
+}
+
+func TestResolveKernelAndConfigs(t *testing.T) {
+	root := setupLTMFakeXfsRoot(t)
+	restoreXfs := parser.SetXfsPath(root)
+	defer restoreXfs()
+
+	ext4Dir := filepath.Join(root, "fs", "ext4", "cfg")
+	for _, cfg := range []string{"64k", "arm64_only"} {
+		if err := os.WriteFile(filepath.Join(ext4Dir, cfg), []byte("# cfg\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allList := strings.Join([]string{
+		"4k",
+		"1k",
+		"#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,19,0) && BITS_PER_LONG == 64",
+		"64k",
+		"#endif",
+		"#ifdef ARCH_ARM64",
+		"arm64_only",
+		"#endif",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ext4Dir, "all.list"), []byte(allList), 0644); err != nil {
+		t.Fatal(err)
+	}
+	onlyNew := "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,19,0) && BITS_PER_LONG == 64\n64k\n#endif\n"
+	if err := os.WriteFile(filepath.Join(ext4Dir, "only_new.list"), []byte(onlyNew), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	stubPath := filepath.Join(t.TempDir(), "fake-gce-xfstests")
+	stubScript := "#!/bin/bash\n" +
+		"if test \"$1\" = \"get-kernel-info\"; then\n" +
+		"    echo \"KERNEL_ARCH=${FAKE_KERNEL_ARCH}\"\n" +
+		"    echo \"KERNEL_VERSION=${FAKE_KERNEL_VERSION}\"\n" +
+		"    exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(stubPath, []byte(stubScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := gceXfstestsPath
+	origEnv := gceXfstestsEnv
+	t.Cleanup(func() {
+		gceXfstestsPath = origPath
+		gceXfstestsEnv = origEnv
+	})
+	gceXfstestsPath = stubPath
+
+	cases := []struct {
+		name        string
+		origCmd     string
+		gsKernel    string
+		reqArch     string
+		fakeArch    string
+		fakeVer     string
+		wantConfigs []string
+		wantErr     string
+		wantWarn    bool
+	}{
+		{
+			name:        "6.19 amd64 includes 64k",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "amd64",
+			fakeArch:    "amd64",
+			fakeVer:     "6.19.0-rc1",
+			wantConfigs: []string{"ext4/4k", "ext4/1k", "ext4/64k"},
+		},
+		{
+			name:        "6.18 amd64 excludes 64k",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "amd64",
+			fakeArch:    "amd64",
+			fakeVer:     "6.18.4",
+			wantConfigs: []string{"ext4/4k", "ext4/1k"},
+		},
+		{
+			name:        "6.19 arm64 includes 64k and arm64_only",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/Image",
+			reqArch:     "amd64",
+			fakeArch:    "arm64",
+			fakeVer:     "v6.19-rc2",
+			wantConfigs: []string{"ext4/4k", "ext4/1k", "ext4/64k", "ext4/arm64_only"},
+		},
+		{
+			name:        "6.19 i386 excludes 64k",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "i386",
+			fakeArch:    "i386",
+			fakeVer:     "6.19.0",
+			wantConfigs: []string{"ext4/4k", "ext4/1k"},
+		},
+		{
+			name:        "ambiguous x86 kernelArch falls back to request arch amd64",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "amd64",
+			fakeArch:    "x86",
+			fakeVer:     "6.19.0",
+			wantConfigs: []string{"ext4/4k", "ext4/1k", "ext4/64k"},
+		},
+		{
+			name:        "ambiguous x86 kernelArch falls back to request arch i386",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "i386",
+			fakeArch:    "x86",
+			fakeVer:     "6.19.0",
+			wantConfigs: []string{"ext4/4k", "ext4/1k"},
+		},
+		{
+			name:        "conditional-only list succeeds after getKernelInfo resolves 6.19",
+			origCmd:     "gce-xfstests ltm -c ext4/only_new -g quick",
+			gsKernel:    "gs://bkt/bzImage",
+			reqArch:     "amd64",
+			fakeArch:    "amd64",
+			fakeVer:     "6.19.0",
+			wantConfigs: []string{"ext4/64k"},
+		},
+		{
+			name:     "conditional-only list fails after getKernelInfo resolves 6.18",
+			origCmd:  "gce-xfstests ltm -c ext4/only_new -g quick",
+			gsKernel: "gs://bkt/bzImage",
+			reqArch:  "amd64",
+			fakeArch: "amd64",
+			fakeVer:  "6.18.0",
+			wantErr:  "only_new.list is empty",
+		},
+		{
+			name:        "kernel none warns and defaults conservatively",
+			origCmd:     "gce-xfstests ltm -c ext4/all -g quick",
+			gsKernel:    "",
+			reqArch:     "amd64",
+			wantConfigs: []string{"ext4/4k", "ext4/1k"},
+			wantWarn:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gceXfstestsEnv = map[string]string{
+				"FAKE_KERNEL_ARCH":    tc.fakeArch,
+				"FAKE_KERNEL_VERSION": tc.fakeVer,
+			}
+			var logBuf bytes.Buffer
+			logger := logrus.New()
+			logger.SetOutput(&logBuf)
+			logger.SetLevel(logrus.WarnLevel)
+
+			s := &ShardScheduler{
+				origCmd:       tc.origCmd,
+				gsKernel:      tc.gsKernel,
+				kernelVersion: unknownKernelVersion,
+				arch:          tc.reqArch,
+				log:           logrus.NewEntry(logger),
+			}
+			err := s.resolveKernelAndConfigs()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("resolveKernelAndConfigs() err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveKernelAndConfigs() unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(s.configs, tc.wantConfigs) {
+				t.Errorf("configs = %v, want %v", s.configs, tc.wantConfigs)
+			}
+			hasWarn := strings.Contains(logBuf.String(), "level=warning")
+			if tc.wantWarn && !hasWarn {
+				t.Errorf("expected warning in logs, got %q", logBuf.String())
+			}
+			if !tc.wantWarn && hasWarn {
+				t.Errorf("unexpected warning in logs: %q", logBuf.String())
+			}
+		})
 	}
 }
