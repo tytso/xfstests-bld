@@ -200,7 +200,7 @@ func InternalQuery(log *logrus.Entry) StatusResponse {
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(js))
 	check.Panic(err, log, "Failed to format request")
 
-	resp, err := sendRequest(req, kcsTimeout, log)
+	resp, err := sendRequest(req, internalKCSTimeout, log)
 	check.Panic(err, log, "Failed to send request")
 
 	defer resp.Body.Close()

@@ -24,6 +24,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sirupsen/logrus"
 )
 
 func TestNewInitializesHTTPServerAndConcurrentShutdown(t *testing.T) {
@@ -533,17 +535,25 @@ func saveSendRequestGlobals(t *testing.T) {
 	t.Helper()
 	origCert := certPath
 	origName := tlsServerName
+	origKCSTimeout := internalKCSTimeout
+	origLTMTimeout := internalLTMTimeout
 	origInterval := internalRetryInterval
 	origDial := internalDialTimeout
 	origHandshake := internalTLSHandshakeTimeout
 	origMax := internalMaxAttempts
+	origResolveKCS := resolveKCSAddr
+	origResolveLTM := resolveLTMAddr
 	t.Cleanup(func() {
 		certPath = origCert
 		tlsServerName = origName
+		internalKCSTimeout = origKCSTimeout
+		internalLTMTimeout = origLTMTimeout
 		internalRetryInterval = origInterval
 		internalDialTimeout = origDial
 		internalTLSHandshakeTimeout = origHandshake
 		internalMaxAttempts = origMax
+		resolveKCSAddr = origResolveKCS
+		resolveLTMAddr = origResolveLTM
 	})
 }
 
@@ -1024,6 +1034,231 @@ func TestSendRequestTransportHardeningAndRetries(t *testing.T) {
 		}
 		if time.Since(start) > 2*time.Second {
 			t.Fatalf("cancellation waited too long: %v", time.Since(start))
+		}
+	})
+}
+
+func TestSendInternalRequestReplayAndFreshIDs(t *testing.T) {
+	now := time.Now()
+	validCertFile, validPair := generateTestCertFiles(t,
+		now.Add(-time.Hour), now.Add(24*time.Hour),
+		[]string{"*.test-project.gce-xfstests"},
+	)
+
+	discardLogger := func() *logrus.Entry {
+		l := logrus.New()
+		l.SetOutput(io.Discard)
+		return logrus.NewEntry(l)
+	}
+
+	t.Run("slow handler timeout retries with same request_id and runs side effect once", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalLTMTimeout = 120 * time.Millisecond
+		internalRetryInterval = 20 * time.Millisecond
+		internalMaxAttempts = 5
+
+		cache := NewReplayCache(time.Hour, 64)
+		var sideEffects atomic.Int32
+		var seenMu sync.Mutex
+		var seenIDs []string
+		var gotReplayed atomic.Bool
+
+		url, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := ParseTaskRequest(w, r, true)
+			if err != nil {
+				return
+			}
+			seenMu.Lock()
+			seenIDs = append(seenIDs, c.RequestID)
+			seenMu.Unlock()
+
+			digest, err := TaskRequestDigest(c)
+			if err != nil {
+				t.Errorf("TaskRequestDigest: %v", err)
+				return
+			}
+			handle, rec, err := cache.Begin(r.Context(), c.RequestID, digest)
+			if err != nil {
+				return
+			}
+			if rec != nil {
+				gotReplayed.Store(rec.Response.Replayed)
+				_ = WriteJSON(w, rec.StatusCode, rec.Response)
+				return
+			}
+			defer handle.Abort()
+
+			// Exceed the first client attempt's timeout before completing.
+			time.Sleep(180 * time.Millisecond)
+			sideEffects.Add(1)
+			resp := SimpleResponse{Status: true, TestID: c.ExtraOptions.TestID, Msg: "Launching tests"}
+			handle.Complete(http.StatusOK, resp)
+			_ = WriteJSON(w, http.StatusOK, resp)
+		}))
+
+		addr := strings.TrimPrefix(url, "https://")
+		resolveLTMAddr = func(*logrus.Entry) string { return addr }
+
+		req := TaskRequest{
+			CmdLine: "c21va2U=",
+			Options: &UserOptions{GsKernel: "gs://bkt/bzImage"},
+			ExtraOptions: &InternalOptions{
+				TestID:    "20261206190000",
+				Requester: KCSTest,
+			},
+		}
+		SendInternalRequest(req, discardLogger(), false)
+
+		if sideEffects.Load() != 1 {
+			t.Fatalf("sideEffects = %d, want 1", sideEffects.Load())
+		}
+		if !gotReplayed.Load() {
+			t.Fatal("expected retry to hit replay cache with Replayed=true")
+		}
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		if len(seenIDs) < 2 {
+			t.Fatalf("expected at least 2 HTTP attempts, got %v", seenIDs)
+		}
+		for i := 1; i < len(seenIDs); i++ {
+			if seenIDs[i] != seenIDs[0] {
+				t.Fatalf("retry changed request_id: %v", seenIDs)
+			}
+		}
+	})
+
+	t.Run("distinct sends overwrite inherited request_id and bisect loop avoids 409", func(t *testing.T) {
+		saveSendRequestGlobals(t)
+		certPath = validCertFile
+		tlsServerName = "a.test-project.gce-xfstests"
+		internalKCSTimeout = 2 * time.Second
+		internalLTMTimeout = 2 * time.Second
+		internalRetryInterval = 20 * time.Millisecond
+		internalMaxAttempts = 3
+
+		kcsCache := NewReplayCache(time.Hour, 64)
+		ltmCache := NewReplayCache(time.Hour, 64)
+
+		var kcsIDs, ltmIDs []string
+		var mu sync.Mutex
+		var storedOnKCS, storedOnLTM TaskRequest
+
+		makePeerHandler := func(cache *ReplayCache, recordIDs *[]string, store *TaskRequest) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				c, err := ParseTaskRequest(w, r, true)
+				if err != nil {
+					return
+				}
+				digest, err := TaskRequestDigest(c)
+				if err != nil {
+					_ = SendErrorResponse(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				handle, rec, err := cache.Begin(r.Context(), c.RequestID, digest)
+				if errors.Is(err, ErrRequestIDConflict) {
+					_ = SendErrorResponse(w, http.StatusConflict, err.Error())
+					return
+				}
+				if err != nil {
+					return
+				}
+				if rec != nil {
+					_ = WriteJSON(w, rec.StatusCode, rec.Response)
+					return
+				}
+				defer handle.Abort()
+
+				mu.Lock()
+				*recordIDs = append(*recordIDs, c.RequestID)
+				// Deliberately keep c.RequestID on the stored copy to verify
+				// SendInternalRequest overwrites it even without handler clearing.
+				*store = c
+				mu.Unlock()
+
+				resp := SimpleResponse{Status: true, TestID: c.ExtraOptions.TestID, Msg: "ok"}
+				handle.Complete(http.StatusOK, resp)
+				_ = WriteJSON(w, http.StatusOK, resp)
+			}
+		}
+
+		kcsURL, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, makePeerHandler(kcsCache, &kcsIDs, &storedOnKCS))
+		ltmURL, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+			return raw, true
+		}, makePeerHandler(ltmCache, &ltmIDs, &storedOnLTM))
+
+		kcsAddr := strings.TrimPrefix(kcsURL, "https://")
+		ltmAddr := strings.TrimPrefix(ltmURL, "https://")
+		resolveKCSAddr = func(*logrus.Entry) string { return kcsAddr }
+		resolveLTMAddr = func(*logrus.Entry) string { return ltmAddr }
+
+		log := discardLogger()
+
+		// 1. LTM -> KCS: LTMBisectStart (even with pre-populated RequestID).
+		startReq := TaskRequest{
+			RequestID: "pre-populated-id",
+			CmdLine:   "c21va2U=",
+			Options:   &UserOptions{GoodCommit: "v6.11", BadCommit: "v6.12"},
+			ExtraOptions: &InternalOptions{
+				TestID:    "20261206190000",
+				Requester: LTMBisectStart,
+			},
+		}
+		SendInternalRequest(startReq, log, true)
+		if startReq.RequestID != "pre-populated-id" {
+			t.Fatalf("SendInternalRequest mutated caller RequestID to %q", startReq.RequestID)
+		}
+
+		// 2. KCS -> LTM: KCSBisectStep built from storedOnKCS.
+		step1Req := storedOnKCS
+		step1Opts := *step1Req.Options
+		step1Opts.CommitID = "11111111"
+		step1Req.Options = &step1Opts
+		step1Extra := *step1Req.ExtraOptions
+		step1Extra.TestID = "20261206190000-11111111"
+		step1Extra.Requester = KCSBisectStep
+		step1Req.ExtraOptions = &step1Extra
+		SendInternalRequest(step1Req, log, false)
+
+		// 3. LTM -> KCS: LTMBisectStep report built from storedOnLTM.
+		reportReq := storedOnLTM
+		reportExtra := *reportReq.ExtraOptions
+		reportExtra.TestID = "20261206190000"
+		reportExtra.Requester = LTMBisectStep
+		reportExtra.TestResult = Pass
+		reportReq.ExtraOptions = &reportExtra
+		SendInternalRequest(reportReq, log, true)
+
+		// 4. KCS -> LTM: second KCSBisectStep built from storedOnKCS.
+		step2Req := storedOnKCS
+		step2Opts := *step2Req.Options
+		step2Opts.CommitID = "22222222"
+		step2Req.Options = &step2Opts
+		step2Extra := *step2Req.ExtraOptions
+		step2Extra.TestID = "20261206190000-22222222"
+		step2Extra.Requester = KCSBisectStep
+		step2Req.ExtraOptions = &step2Extra
+		SendInternalRequest(step2Req, log, false)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(kcsIDs) != 2 || len(ltmIDs) != 2 {
+			t.Fatalf("expected 2 KCS and 2 LTM calls, got kcs=%v ltm=%v", kcsIDs, ltmIDs)
+		}
+		all := map[string]bool{}
+		for _, id := range append(append([]string{}, kcsIDs...), ltmIDs...) {
+			if id == "" || id == "pre-populated-id" {
+				t.Fatalf("unexpected request_id %q", id)
+			}
+			if all[id] {
+				t.Fatalf("reused request_id %q across distinct sends (kcs=%v ltm=%v)", id, kcsIDs, ltmIDs)
+			}
+			all[id] = true
 		}
 	})
 }

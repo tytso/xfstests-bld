@@ -265,6 +265,14 @@ LTM's `ShardWorker` ([ltm/shard.go](../test-appliance/files/usr/local/lib/gce-se
 * **One-shot session re-login**: When a request sent with an existing cookie file is rejected by `LoginHandler` with `"Login failed"` or `"Failed to retrieve user session"`, `*_post_json` removes the cookie and sets `LTM_SESSION_EXPIRED=1` / `KCS_SESSION_EXPIRED=1`; `send_to_ltm` / `send_to_kcs` then runs `ltm_login` / `kcs_login` once and resends the request once.
 * **`launch-ltm --wait` / `launch-kcs --wait`**: Opt-in flag calling `ltm_login` / `kcs_login` after launch (or on an existing instance, overriding `GCE_CURL_RETRY_TIMEOUT=0` to `300`); without `--wait`, launch behaviour is unchanged so the servers' own `runLaunchKCS` / `fetchLTMConfig` invocations are unaffected.
 
+## Internal LTM/KCS retries and replay safety
+
+Inter-service `/internal` POST requests (`LTMBuild`, `LTMBisectStart`, `LTMBisectStep`, `KCSTest`, and `KCSBisectStep`) are sent by `server.SendInternalRequest` ([util/server/server.go](../test-appliance/files/usr/local/lib/gce-server/util/server/server.go)) and deduplicated by `server.ReplayCache` ([util/server/replay.go](../test-appliance/files/usr/local/lib/gce-server/util/server/replay.go)):
+
+* **Per-send `request_id`**: `SendInternalRequest` unconditionally generates a fresh random 32-char hex `request_id` once per logical send and reuses it across transport/timeout retries.  Handlers clear `c.RequestID` right after the cache lookup so stored `TaskRequest` structs (`sharder.testRequest`, `bisector.testRequest`) never leak an old ID into a later hop.
+* **Singleflight replay cache**: Both LTM and KCS attach a bounded 2-hour `ReplayCache` (4096 entries) to `/internal` (after internal password authentication).  Concurrent retries of an in-flight handler (such as a slow synchronous `NewShardScheduler`) block until the owner finishes and receive the same status and `SimpleResponse` with `"replayed": true`; mismatched payloads for the same `request_id` return `409 Conflict`.  Responses are committed to the cache before writing to the socket so a dropped HTTP 200 is replayed cleanly, while `503` shutdown rejections and pre-commit panics abort their entry.
+* **Transport hardening**: `sendRequest` uses per-call transports with `DisableKeepAlives: true`, 10 s dial and TLS handshake timeouts, redirect suppression, no trailing sleep after the final failed attempt, wrapped error returns, and immediate fail-fast on certificate/pinning errors and context cancellation.
+
 ## Testing LTM, KCS, and offline suites locally
 
 Run all offline Python and Go (`go vet` + `go test -race`) suites in one command without touching real GCP or GCS resources:

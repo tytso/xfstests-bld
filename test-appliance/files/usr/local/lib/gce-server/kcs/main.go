@@ -17,6 +17,7 @@ The endpoints are:
 package main
 
 import (
+	"errors"
 	"net/http"
 
 	"thunk.org/gce-server/util/check"
@@ -26,9 +27,15 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+var (
+	startBuildFunc = StartBuild
+	runBisectFunc  = RunBisect
+	getTimeStamp   = mymath.GetTimeStamp
+)
+
 // runCompile is the endpoint for a build request.
 // Sends a simple status response back to requester.
-func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry, internal bool) {
+func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry, replay *server.ReplayCache, internal bool) {
 	endpoint := "/gce-xfstests"
 	if internal {
 		endpoint = "/internal"
@@ -40,10 +47,43 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 		return
 	}
 	log.WithFields(logrus.Fields{
+		"requestID":    c.RequestID,
 		"cmdLine":      c.CmdLine,
 		"options":      c.Options,
 		"extraOptions": c.ExtraOptions,
 	}).Info("Received build request")
+
+	var handle *server.ReplayHandle
+	if internal {
+		digest, err := server.TaskRequestDigest(c)
+		check.Panic(err, log, "Failed to compute request digest")
+		var rec *server.ReplayRecord
+		handle, rec, err = replay.Begin(r.Context(), c.RequestID, digest)
+		switch {
+		case errors.Is(err, server.ErrRequestIDConflict):
+			log.WithField("requestID", c.RequestID).Warn("Conflicting duplicate request_id")
+			_ = server.SendErrorResponse(w, http.StatusConflict, err.Error())
+			return
+		case err != nil:
+			log.WithField("requestID", c.RequestID).WithError(err).Warn("Duplicate request aborted while waiting")
+			return
+		case rec != nil:
+			log.WithField("requestID", c.RequestID).Info("Replaying cached response for duplicate request_id")
+			if err := server.WriteJSON(w, rec.StatusCode, rec.Response); err != nil {
+				log.WithError(err).Warn("Failed to send replayed response")
+			}
+			return
+		}
+		defer handle.Abort()
+	}
+	c.RequestID = ""
+
+	finish := func(status int, resp server.SimpleResponse) {
+		handle.Complete(status, resp)
+		if err := server.WriteJSON(w, status, resp); err != nil {
+			log.WithError(err).Warn("Failed to send the response")
+		}
+	}
 
 	if c.Options.ReportFailEmail == "" {
 		c.Options.ReportFailEmail = c.Options.ReportEmail
@@ -54,11 +94,11 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 	}
 
 	if c.ExtraOptions == nil {
-		testID := mymath.GetTimeStamp()
+		testID := getTimeStamp()
 		log.WithField("testID", testID).Info("User request, generating testID")
 		if err := check.ValidateTestID(testID); err != nil {
 			log.WithField("testID", testID).WithError(err).Error("Invalid generated testID")
-			_ = server.SendErrorResponse(w, http.StatusBadRequest, err.Error())
+			finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
 			return
 		}
 		if !TryBeginTask() {
@@ -69,7 +109,7 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 
 		go func() {
 			defer EndTask()
-			StartBuild(c, testID, serverLog)
+			startBuildFunc(c, testID, serverLog)
 		}()
 		response.TestID = testID
 		response.Msg = "Building kernel for user"
@@ -81,7 +121,7 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 			log.WithField("testID", testID).Info("LTM build request, use existing testID")
 			if err := check.ValidateTestID(testID); err != nil {
 				log.WithField("testID", testID).WithError(err).Error("Invalid testID in LTM build request")
-				_ = server.SendErrorResponse(w, http.StatusBadRequest, err.Error())
+				finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
 				return
 			}
 			if !TryBeginTask() {
@@ -92,7 +132,7 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 
 			go func() {
 				defer EndTask()
-				StartBuild(c, testID, serverLog)
+				startBuildFunc(c, testID, serverLog)
 			}()
 			response.TestID = testID
 			response.Msg = "Building kernel for LTM"
@@ -104,7 +144,7 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 			log.WithField("testID", testID).Info("LTM bisect request, use existing testID")
 			if err := check.ValidateTestID(testID); err != nil {
 				log.WithField("testID", testID).WithError(err).Error("Invalid testID in LTM bisect request")
-				_ = server.SendErrorResponse(w, http.StatusBadRequest, err.Error())
+				finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
 				return
 			}
 			if !TryBeginTask() {
@@ -115,20 +155,19 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 
 			go func() {
 				defer EndTask()
-				RunBisect(c, testID, serverLog)
+				runBisectFunc(c, testID, serverLog)
 			}()
 			response.TestID = testID
 			response.Msg = "Running git bisect task"
 		default:
 			log.WithField("requester", c.ExtraOptions.Requester).Error("Unrecognized internal request")
-			_ = server.SendErrorResponse(w, http.StatusBadRequest, "Unrecognized request")
+			finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: "Unrecognized request"})
 			return
 		}
 	}
 
 	log.WithField("response", response).Info("Sending response")
-	err = server.SendResponse(w, r, response)
-	check.Panic(err, log, "Failed to send the response")
+	finish(http.StatusOK, response)
 }
 
 // status is the endpoint for querying running status.
@@ -164,11 +203,11 @@ func main() {
 
 	s.Handler().Handle("/gce-xfstests", s.LoginHandler(s.FailureHandler(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			runCompile(w, r, s.Log(), false)
+			runCompile(w, r, s.Log(), s.ReplayCache(), false)
 		})))).Methods("POST")
 	s.Handler().Handle("/internal", s.FailureHandler(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			runCompile(w, r, s.Log(), true)
+			runCompile(w, r, s.Log(), s.ReplayCache(), true)
 		}))).Methods("POST")
 	s.Handler().Handle("/internal-status", s.FailureHandler(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

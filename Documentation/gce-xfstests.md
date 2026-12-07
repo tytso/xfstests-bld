@@ -347,7 +347,9 @@ announcement-only so it will not have a large number of posts.
 The pre-built image will receive periodic updates, and while we try to
 keep backwards compatibility, it may be that some new images may
 require updating your local copy of the xfstests-bld git repository to
-get the latest version of the gce-xfstests script.
+get the latest version of the gce-xfstests script.  If you run an LTM
+server, stop and relaunch it after a new image is released so LTM and
+KCS run the same image version.
 
 If you don't want to use the pre-built image, please see the section
 [Creating a new GCE test appliance image](#creating-a-new-gce-test-appliance-image) below for instructions to

@@ -126,20 +126,48 @@ func (r ResultType) String() string {
 }
 
 const (
-	kcsTimeout     = 5 * time.Minute
-	ltmTimeout     = 5 * time.Minute
 	launchInterval = 2 * time.Minute
 	maxAttempts    = 10
 )
 
 var (
+	internalKCSTimeout          = 5 * time.Minute
+	internalLTMTimeout          = 5 * time.Minute
 	internalRetryInterval       = 1 * time.Minute
 	internalDialTimeout         = 10 * time.Second
 	internalTLSHandshakeTimeout = 10 * time.Second
 	internalMaxAttempts         = 10
 
 	errPeerCertVerification = errors.New("peer certificate verification failed")
+
+	resolveKCSAddr = defaultResolveKCSAddr
+	resolveLTMAddr = defaultResolveLTMAddr
 )
+
+func defaultResolveKCSAddr(log *logrus.Entry) string {
+	accessKCS(log, true)
+	UpdateConfig(log)
+	config := gcp.KCSConfig()
+	if config == nil {
+		log.Panic("Failed to get KCS config")
+	}
+	ip, err := config.Get("GCE_KCS_INT_IP")
+	check.Panic(err, log, "Failed to get ip for KCS")
+	return ip
+}
+
+func defaultResolveLTMAddr(log *logrus.Entry) string {
+	if gcp.LTMConfig() == nil {
+		fetchLTMConfig(log)
+	}
+	config := gcp.LTMConfig()
+	if config == nil {
+		log.Panic("Failed to get LTM config")
+	}
+	ip, err := config.Get("GCE_LTM_INT_IP")
+	check.Panic(err, log, "Failed to get ip for LTM")
+	return ip
+}
 
 // UserOptions contains configs user sends to LTM or KCS.
 type UserOptions struct {
@@ -728,31 +756,25 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 		check.Panic(err, log, "Invalid testID in internal request")
 	}
 
-	var config *gcp.Config
+	var addr string
 	if toKCS {
-		accessKCS(log, true)
-		UpdateConfig(log)
-		config = gcp.KCSConfig()
-
+		addr = resolveKCSAddr(log)
 	} else {
-		if gcp.LTMConfig() == nil {
-			fetchLTMConfig(log)
-		}
-		config = gcp.LTMConfig()
+		addr = resolveLTMAddr(log)
 	}
-	if config == nil {
-		log.Panicf("Failed to get %s config", receiver)
-	}
-	ip, err := config.Get("GCE_" + receiver + "_INT_IP")
-	check.Panic(err, log, "Failed to get ip for "+receiver)
 
-	url := fmt.Sprintf("https://%s/internal", ip)
+	url := fmt.Sprintf("https://%s/internal", addr)
+
+	reqID, err := GenerateRequestID()
+	check.Panic(err, log, "Failed to generate request_id")
+	c.RequestID = reqID
 
 	extraCopy := *c.ExtraOptions
 	extraCopy.Password = ""
 	c.ExtraOptions = &extraCopy
 
 	log.WithFields(logrus.Fields{
+		"requestID":    c.RequestID,
 		"cmdLine":      c.CmdLine,
 		"options":      c.Options,
 		"extraOptions": c.ExtraOptions,
@@ -765,9 +787,9 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(js))
 	check.Panic(err, log, "Failed to format request")
 
-	timeout := ltmTimeout
+	timeout := internalLTMTimeout
 	if toKCS {
-		timeout = kcsTimeout
+		timeout = internalKCSTimeout
 	}
 
 	resp, err := sendRequest(req, timeout, log)
@@ -787,6 +809,13 @@ func SendInternalRequest(c TaskRequest, log *logrus.Entry, toKCS bool) {
 	check.Panic(err, log, "Failed to parse json response")
 
 	log.WithField("resp", c1).Debug("Received response from " + receiver)
+	if c1.Replayed {
+		log.WithFields(logrus.Fields{
+			"requestID": c.RequestID,
+			"replayed":  true,
+			"testID":    c1.TestID,
+		}).Info("Received replayed response from " + receiver)
+	}
 
 	if !c1.Status {
 		log.WithField("msg", c1.Msg).Panic("Request failed with message from " + receiver)
