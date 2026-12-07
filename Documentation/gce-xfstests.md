@@ -310,7 +310,8 @@ Other optional parameters include:
     below).
 * GCE_CURL_RETRY_TIMEOUT
   * How long (in seconds) `gce-xfstests ltm`, `gce-xfstests ltm-info`,
-    and `gce-xfstests kcs` keep retrying when the LTM or KCS server is
+    `gce-xfstests kcs`, `gce-xfstests stop-ltm`, and `gce-xfstests
+    stop-kcs` keep retrying when the LTM or KCS server is
     not answering yet (for example, right after `launch-ltm` or
     `launch-kcs`).  The default is `300`.  Set to `0` to disable
     retries and fail immediately on the first transport error.
@@ -616,6 +617,70 @@ test ID, kernel version, and overall completion percentage:
   be fetched with `gce-xfstests get-results <test_id>`).
 * Passing `--raw` prints the raw JSON document returned by the LTM
   `/status` endpoint.
+* When LTM or KCS has a pending shutdown, `gce-xfstests ltm-info`
+  displays a banner at the top showing the shutdown mode (`drain` or
+  `abort`), start time, and remaining test, bisection, and build counts
+  (for example, `LTM is shutting down (drain since 16:02): waiting for 3
+  tests, 1 bisection`).
+
+### Stopping LTM and KCS (`stop-ltm` and `stop-kcs`)
+
+To shut down the LTM or KCS server cleanly (for example, before
+relaunching with an updated test appliance image), use:
+
+        gce-xfstests stop-ltm [--abort] [--wait]
+        gce-xfstests stop-kcs [--abort] [--wait]
+
+* **Graceful drain (default)**:
+  * `gce-xfstests stop-ltm` sends `POST /shutdown` (`{"abort": false}`)
+    to `xfstests-ltm`.  LTM immediately stops all active git branch
+    watchers, rejects new `/gce-xfstests` user requests with HTTP 503,
+    and waits for all running tests, builds, and bisections to finish.
+    Once idle, LTM cascades a drain shutdown to `xfstests-kcs` (if
+    running) and deletes the `xfstests-ltm` VM along with its disks.
+  * `gce-xfstests stop-kcs` sends `POST /shutdown` (`{"abort": false}`)
+    to `xfstests-kcs`.  KCS rejects new builds and new bisections with
+    HTTP 503 while still admitting follow-up bisection steps for
+    existing bisections, waits for active builds and bisections to
+    finish, syncs and unmounts `/cache`, verifies that `kcs-cache-disk`
+    will not be auto-deleted, and deletes the `xfstests-kcs` VM while
+    preserving `kcs-cache-disk`.
+* **Immediate abort (`--abort`)**:
+  * Passing `--abort` sends `{"abort": true}` and can also upgrade an
+    already-pending drain to an abort.
+  * On LTM, `--abort` immediately cascades an abort to KCS, stops all
+    watchers, aborts all active and queued test shards (setting
+    `shutdown_reason=abort` and enabling disk auto-delete on every test
+    VM, ignoring `GCE_LTM_KEEP_DEAD_VM`), discards normal result
+    aggregation, emails a short abort notice for each aborted run, and
+    deletes `xfstests-ltm` and its disks.
+  * On KCS, `--abort` terminates running build process groups
+    (`SIGTERM`, then `SIGKILL` after a grace period), cleans up active
+    and idle bisections (sending a single abort notice per bisection
+    without skipping commits), unmounts `/cache`, and deletes
+    `xfstests-kcs` while preserving `kcs-cache-disk`.
+* **Waiting (`--wait`)**:
+  * Without `--wait`, both commands return as soon as the server accepts
+    the shutdown request.
+  * With `--wait`, `stop-ltm` polls until both `xfstests-ltm` and
+    `xfstests-kcs` are deleted (so `gce-xfstests stop-ltm --wait &&
+    gce-xfstests launch-ltm` is safe), and `stop-kcs` polls until
+    `xfstests-kcs` is deleted.  Interrupting `--wait` does not cancel
+    the shutdown.
+* **Older servers and error handling**:
+  * If the instance is already stopped, both commands print a notice and
+    exit 0.
+  * If an older LTM or KCS server predates `/shutdown` and answers HTTP
+    404 or 405, `stop-ltm` and `stop-kcs` print a notice and fall back
+    to the legacy immediate `gcloud` deletion path (for LTM, queuing
+    `ltm-batch/$GCE_PROJECT/stop-ltm` and running `gce-xfstests abort
+    xfstests-ltm`, which leaves running test VMs alive; for KCS,
+    running `gce-xfstests rm xfstests-kcs`).
+  * If the server is unreachable or `.ltm_instance_$GCE_PROJECT` /
+    `.kcs_instance_$GCE_PROJECT` is missing, the command exits non-zero
+    without falling back and prints the direct `gce-xfstests abort
+    xfstests-ltm` or `gce-xfstests rm xfstests-kcs` command to delete the
+    VM manually.
 
 > **_UPGRADE NOTE:_** Before launching LTM or KCS with the latest
 > pre-built test appliance image, LTM users must update to the latest
@@ -647,9 +712,10 @@ the `xfstests-ltm` VM:
     gs://$GS_BUCKET/kernel.deb` when no `--kernel`, `--commit`,
     `--watch`, or `--bisect-bad` option is given) and queues it in
     `gs://$GS_BUCKET/ltm-batch/$GCE_PROJECT/ltm-batch-cmd`.
-  * `gce-xfstests stop-ltm` queues a `stop-ltm` shutdown script in
-    `gs://$GS_BUCKET/ltm-batch/$GCE_PROJECT/stop-ltm` and aborts the
-    `xfstests-ltm` instance.
+  * When talking to an older LTM server that predates `/shutdown`,
+    `gce-xfstests stop-ltm` falls back to queuing a `stop-ltm` shutdown
+    script in `gs://$GS_BUCKET/ltm-batch/$GCE_PROJECT/stop-ltm` and
+    aborting the `xfstests-ltm` instance.
 * **Persistent LTM startup scripts (`gs://$GS_BUCKET/ltm-rc/$GCE_PROJECT/`)**:
   Shell script fragments uploaded (for example via `gcloud storage cp`)
   to `gs://$GS_BUCKET/ltm-rc/$GCE_PROJECT/` are executed in sorted order
@@ -730,7 +796,8 @@ the following line to `~/.config/gce-xfstests`:
         GCE_CURL=gce-gcs-curl
 
 When this feature is enabled, commands such as `gce-xfstests ltm`,
-`gce-xfstests ltm-info`, and `gce-xfstests kcs` relay commands through
+`gce-xfstests ltm-info`, `gce-xfstests kcs`, `gce-xfstests stop-ltm`,
+and `gce-xfstests stop-kcs` relay commands through
 files in the GCS bucket directory `gs://$GS_BUCKET/gcs-relay` instead of
 using a TCP connection to port 443.  This means that the LTM and KCS VMs
 do not need to have firewall rule which allows connections from the

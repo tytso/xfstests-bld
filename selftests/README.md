@@ -8,6 +8,7 @@ offline tests:
 * build-kernel
 * appliance
 * ltm-kcs
+* ltm-stop
 * run-all-offline-tests
 * appliance-scripts/test_dax_pmem_cli.py
 * appliance-scripts/test_gce_finalize_wait.py
@@ -20,8 +21,10 @@ offline tests:
 * group-check/test_group_check.py
 * ltm-info/test_ltm_info.py
 * ltm-info/test_ltm_submit.py
+* ltm-retry/test_ltm_retry.py
 * ltm-serial/test_gce_logger.py
 * ltm-sharding/test_max_shards.py
+* ltm-shutdown/test_stop_cmds.py
 * shared-bucket/test_shared_bucket.py
 * test-times/test_test_times.py
 * xunit/test_xunit_reporting.py
@@ -65,7 +68,18 @@ gce-xfstests.
 
 ## ltm-kcs
 
-This test script will run self-tests for the LTM and KCS server.
+This test script will run self-tests for the LTM and KCS server, ending
+with `gce-xfstests stop-ltm --wait` to drain both servers and verify
+that `xfstests-ltm`, `xfstests-kcs`, and shard instances/disks are
+removed while `kcs-cache-disk` is preserved.
+
+## ltm-stop
+
+This live GCE test script launches a fresh LTM, starts a long-running
+LTM test and a `--commit` KCS build, waits until shard VMs and
+`xfstests-kcs` are running, runs `gce-xfstests stop-ltm --abort --wait`,
+and verifies that no `xfstests-ltm`, `xfstests-ltm-*`, or `xfstests-kcs`
+instances or disks remain while `kcs-cache-disk` is preserved.
 
 ## appliance-scripts
 
@@ -186,6 +200,15 @@ propagation, metadata throttling, `runtests.sh` phase markers, and
 `ltm-sharding/test_max_shards.py` runs offline tests for `--max-shards`
 CLI validation, `gce-ltm-funcs` JSON integer serialization, non-LTM/KCS/KVM
 rejection, stray `MAX_SHARDS` environment isolation, and bash completion.
+
+## ltm-shutdown
+
+`ltm-shutdown/test_stop_cmds.py` runs offline tests for `gce-xfstests
+stop-ltm` and `gce-xfstests stop-kcs` (`--abort`, `--wait`, `--no-action`,
+instance-not-running handling, missing instance files, unreachable
+servers, one-shot session re-login, HTTP 404/405 fallback to legacy
+`gcloud` deletion, and direct `curl`, `gce-gcs-curl`, and `gce-ssh-curl`
+transports).
 
 ## test-times
 

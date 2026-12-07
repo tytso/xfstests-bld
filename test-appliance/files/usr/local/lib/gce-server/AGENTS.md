@@ -43,6 +43,11 @@ coordinator for test requests.
 - **Inter-service Communication**: Forwards kernel build and git
     bisection requests to kcs.
 
+- **Graceful & Abort Shutdown**: Exposes `/shutdown` (cookie session
+    auth) to stop all git watchers, drain active tests/builds/bisections
+    (or abort and delete all test VMs when `abort: true`), cascade
+    shutdown to kcs via `/internal-shutdown`, and delete the ltm VM.
+
 ### 2. Kernel Compilation Service (kcs)
 
 The kcs runs on a dedicated utility VM, acting as a compilation and
@@ -58,10 +63,14 @@ bisection engine.
     regressions. KCS compiles the kernel for each bisection step and
     coordinates with LTM to run tests on that kernel.
 
-- **Lifecycle Management (Auto-shutdown)**: To minimize costs, KCS
-    monitors its own activity. If it remains idle for more than 1 hour
-    (tracked by `StartTracker`) and has no active bisection tasks, it
-    automatically shuts down and deletes its own VM.
+- **Lifecycle Management (Auto-shutdown & `/shutdown`)**: To minimize
+    costs, KCS monitors its own activity. If it remains idle for more
+    than 1 hour (tracked by `StartTracker`) and has no active bisection
+    tasks, it automatically shuts down and deletes its own VM while
+    preserving `kcs-cache-disk`. It also exposes `/shutdown` and
+    `/internal-shutdown` to drain active builds/bisections or abort them
+    immediately (terminating tracked process groups via `util/check`)
+    before unmounting `/cache` and deleting its VM.
 
 ---
 
@@ -77,7 +86,8 @@ The `util` directory contains modular Go packages that provide the foundation fo
     and orchestrating the kernel build and upload process.
 
 - **`server`**: Framework for HTTP servers, routing, error handling,
-    and session authentication.
+    session authentication, and shared shutdown lifecycle (`Lifecycle`,
+    `/shutdown` handler, `/internal-shutdown` client).
 
 - **`email`**: Handles sending test and build reports to users.
 
@@ -85,7 +95,9 @@ The `util` directory contains modular Go packages that provide the foundation fo
     configuration options into structured formats.
 
 - **`check` / `logging` / `mymath`**: Common helpers for error
-    handling, logging (via `logrus`), and timestamp generation.
+    handling, tracked subprocess execution with process-group
+    termination (`TerminateAll`, `LimitedRunContext`), logging (via
+    `logrus`), and timestamp generation.
 
 ---
 

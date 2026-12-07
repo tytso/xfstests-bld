@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `appliance-scripts/`, `bash-completion/`, `cfg-list/`, `compare-runs/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-retry/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, `xfs-mkfs-config/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of build/runtime scripts (`build-kernel`, `appliance`, `ltm-kcs`, `ltm-auto-resume`, `ltm-stop`), standalone offline suites under `appliance-scripts/`, `bash-completion/`, `cfg-list/`, `compare-runs/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-retry/`, `ltm-serial/`, `ltm-sharding/`, `ltm-shutdown/`, `shared-bucket/`, `test-times/`, `xfs-mkfs-config/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -41,11 +41,18 @@ Tests building and running the test appliance images.
 Tests the Lightweight Test Manager (LTM) and Kernel Compilation Service (KCS) in GCE.
 - **Prerequisites**: Requires GCE setup and kernels in `selftests/kernels/`.
 - **Behavior**:
-  - Shuts down existing LTM.
+  - Shuts down existing LTM with `gce-xfstests stop-ltm --wait`.
   - Uploads prebuilt kernel deb (tests LTM path).
   - Triggers build from git repo/commit (tests KCS path).
   - Launches LTM with a batch file and waits for results in GCS.
   - Verifies test results.
+  - Drains LTM and KCS with `gce-xfstests stop-ltm --wait` and verifies `xfstests-ltm`, `xfstests-kcs`, and shard instances/disks are removed while `kcs-cache-disk` is preserved.
+
+### 3b. ltm-stop
+Live GCE test for `gce-xfstests stop-ltm --abort --wait`.
+- **Prerequisites**: Requires GCE setup and kernels in `selftests/kernels/`.
+- **Behavior**:
+  - Relaunches LTM, submits a long-running LTM test and a `--commit` KCS build, waits for shard VMs and `xfstests-kcs` to appear, runs `gce-xfstests stop-ltm --abort --wait`, and verifies all `xfstests-ltm`, `xfstests-ltm-*`, and `xfstests-kcs` instances and disks are deleted while `kcs-cache-disk` remains intact.
 
 ### 4. curl-relay/test_gcs_relay.py
 Offline loopback self-test suite for `GCE_CURL`, `run-fstests/util/gce-gcs-curl`,
@@ -104,4 +111,9 @@ Offline self-test suite for `fstests-bld/gen-tarball` xfsprogs >= v7.2.0 packagi
 
 ### 16. cfg-list/test_cfg_list.py
 Offline self-test suite for `cpp -undef -P` preprocessing of filesystem configuration `.list` files and architecture/version macro generation (`emit_kernel_cpp_defs`, `gen_version_files`, `expand_cfg_list`, `get_one_fs_config`, `runtests.sh` exclude-file `ARCH_*`/`BITS_PER_LONG` conditionals, `gce-record-setup-error`, shipped `.list` validation, and `ext4/all.list` / `ext4/cfg/64k` `REQUIRE_FEATURE=blocksize_gt_pagesize` behavior).
+
+### 17. ltm-shutdown/test_stop_cmds.py
+Offline self-test suite for `gce-xfstests stop-ltm` and `gce-xfstests stop-kcs`.
+- **Prerequisites**: Python 3 (stdlib only), `bash`, `curl`, `jq`, and `openssl`. No GCP credentials, VMs, or external network access required.
+- **Behavior**: Exercises `POST /shutdown` drain and `--abort` requests, `--wait` instance-deletion polling, not-running instances, missing `.ltm_instance`/`.kcs_instance` files, unreachable servers (error without fallback), one-shot session re-login, HTTP 404/405 fallback to legacy `gcloud` stop commands, `--no-action` and CLI option validation, and direct `curl`, `gce-gcs-curl` + `gce-gcs-relay`, and `gce-ssh-curl` + `fake_ssh.py` transports.
 
