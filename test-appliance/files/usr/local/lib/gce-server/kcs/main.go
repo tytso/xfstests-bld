@@ -236,10 +236,12 @@ func status(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry) {
 	log.Info("generating running status info")
 
 	active := ActiveTasksCount()
+	builds := activeBuildsCount()
 	response := server.StatusResponse{
-		Bisectors:   BisectorStatus(),
-		ActiveTasks: &active,
-		Shutdown:    kcsLifecycle.Info(kcsWaitingCounts()),
+		Bisectors:    BisectorStatus(),
+		ActiveTasks:  &active,
+		ActiveBuilds: &builds,
+		Shutdown:     kcsLifecycle.Info(kcsWaitingCounts()),
 	}
 	log.WithField("response", response).Info("Sending response")
 

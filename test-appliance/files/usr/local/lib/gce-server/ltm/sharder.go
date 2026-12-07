@@ -187,6 +187,7 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 			sharderLock.Lock()
 			delete(pendingSharders, testID)
 			sharderLock.Unlock()
+			noteLTMWorkChange()
 			if gceSvc != nil {
 				gceSvc.Close()
 			}
@@ -336,6 +337,7 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 	sharderMap[testID] = &sharder
 	registered = true
 	sharderLock.Unlock()
+	noteLTMWorkChange()
 
 	return &sharder, nil
 }
@@ -1298,6 +1300,7 @@ func (sharder *ShardScheduler) clean() {
 	sharderLock.Lock()
 	delete(sharderMap, sharder.testID)
 	sharderLock.Unlock()
+	noteLTMWorkChange()
 
 	sharder.log.Info("Remove local aggregate results")
 	os.RemoveAll(sharder.aggDir)
@@ -1323,4 +1326,10 @@ func SharderStatus() []server.SharderInfo {
 		return infoList[i].ID < infoList[j].ID
 	})
 	return infoList
+}
+
+func activeOrPendingSharderCount() int {
+	sharderLock.Lock()
+	defer sharderLock.Unlock()
+	return len(sharderMap) + len(pendingSharders)
 }

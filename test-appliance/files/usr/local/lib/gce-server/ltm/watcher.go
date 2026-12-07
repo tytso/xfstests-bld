@@ -128,6 +128,7 @@ func NewGitWatcher(c server.TaskRequest, testID string) (*GitWatcher, error) {
 			watcherLock.Lock()
 			delete(pendingWatchers, testID)
 			watcherLock.Unlock()
+			noteLTMWorkChange()
 			if log != nil {
 				logging.CloseLog(log)
 			}
@@ -196,9 +197,14 @@ func NewGitWatcher(c server.TaskRequest, testID string) (*GitWatcher, error) {
 
 	watcherLock.Lock()
 	delete(pendingWatchers, testID)
+	if ltmLifecycle.IsShuttingDown() {
+		watcher.stopping = true
+		watcher.stop()
+	}
 	watcherMap[testID] = watcher
 	registered = true
 	watcherLock.Unlock()
+	noteLTMWorkChange()
 
 	return watcher, nil
 }
@@ -228,6 +234,12 @@ func (watcher *GitWatcher) watch() {
 	defer aggTicker.Stop()
 
 	start := time.Now()
+	select {
+	case <-watcher.done:
+		watcher.log.Info("Watcher stopped before initial test run")
+		return
+	default:
+	}
 	if !watcher.testRequest.Options.WatchSkipInitial {
 		watcher.InitTest()
 	} else {
@@ -332,7 +344,9 @@ func (watcher *GitWatcher) InitTest() {
 	req := watcher.cloneTaskRequest(commit, testID)
 
 	watcher.forwardWG.Add(1)
+	beginLTMForward()
 	go func(req server.TaskRequest, id string) {
+		defer finishLTMForward()
 		defer watcher.forwardWG.Done()
 		if err := forwardKCSFunc(req, id); err != nil {
 			watcher.log.WithError(err).Error("Failed to forward request to KCS")
@@ -370,6 +384,7 @@ func (watcher *GitWatcher) Clean() {
 
 		watcher.stop()
 		watcher.forwardWG.Wait()
+		noteLTMWorkChange()
 		if watcher.log != nil {
 			watcher.log.Info("Cleaning up watcher resources")
 		}
@@ -443,7 +458,33 @@ func StopWatcher(c server.TaskRequest) error {
 	watcher.stopping = true
 	watcher.stop()
 	watcherLock.Unlock()
+	noteLTMWorkChange()
 	return nil
+}
+
+// StopAllWatchers stops every active git watcher and returns their sorted IDs.
+func StopAllWatchers() []string {
+	watcherLock.Lock()
+	stopped := make([]string, 0, len(watcherMap))
+	for id, watcher := range watcherMap {
+		if !watcher.stopping {
+			watcher.stopping = true
+			watcher.stop()
+			stopped = append(stopped, id)
+		}
+	}
+	watcherLock.Unlock()
+	sort.Strings(stopped)
+	if len(stopped) > 0 {
+		noteLTMWorkChange()
+	}
+	return stopped
+}
+
+func hasActiveOrPendingWatchers() bool {
+	watcherLock.Lock()
+	defer watcherLock.Unlock()
+	return len(watcherMap) > 0 || len(pendingWatchers) > 0
 }
 
 // WatcherStatus returns the info for active git watchers.

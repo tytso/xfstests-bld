@@ -12,10 +12,13 @@ The endpoints are:
 	/internal - handles internal requests from KCS server.
 
 	/status - handles queries for running status from user.
+
+	/shutdown - handles user shutdown requests.
 */
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -124,6 +127,13 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, replay 
 	}
 	c.RequestID = ""
 
+	if !tryAdmitLTMRequest(internal) {
+		log.Warn("Rejecting request while LTM is shutting down")
+		_ = server.SendErrorResponse(w, http.StatusServiceUnavailable, "LTM server is shutting down")
+		return
+	}
+	defer finishLTMRequest()
+
 	finish := func(status int, resp server.SimpleResponse) {
 		handle.Complete(status, resp)
 		if err := server.WriteJSON(w, status, resp); err != nil {
@@ -227,7 +237,9 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, replay 
 				TestID:    testID,
 				Requester: server.LTMBisectStart,
 			}
+			beginLTMForward()
 			go func(req server.TaskRequest, id string) {
+				defer finishLTMForward()
 				if err := forwardKCS(req, id); err != nil {
 					log.WithError(err).Error("Failed to forward bisect request to KCS")
 				}
@@ -241,7 +253,9 @@ func runTests(w http.ResponseWriter, r *http.Request, log *logrus.Entry, replay 
 				TestID:    testID,
 				Requester: server.LTMBuild,
 			}
+			beginLTMForward()
 			go func(req server.TaskRequest, id string) {
+				defer finishLTMForward()
 				if err := forwardKCS(req, id); err != nil {
 					log.WithError(err).Error("Failed to forward build request to KCS")
 				}
@@ -335,14 +349,22 @@ func status(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry) {
 	log := serverLog.WithField("endpoint", "/status")
 	log.Info("generating running status info")
 
-	KCSStatus := server.InternalQuery(log)
+	qCtx, cancel := context.WithTimeout(r.Context(), ltmKCSQueryTimeout)
+	KCSStatus, _, qErr := queryKCSStatusFunc(qCtx, log)
+	cancel()
+	if qErr != nil {
+		log.WithError(qErr).Warn("Failed to query KCS status; returning LTM status only")
+		KCSStatus = server.StatusResponse{}
+	}
 	sharders := SharderStatus()
 	enrichBisectorProgress(KCSStatus.Bisectors, sharders)
 
 	response := server.StatusResponse{
-		Sharders:  sharders,
-		Watchers:  WatcherStatus(),
-		Bisectors: KCSStatus.Bisectors,
+		Sharders:    sharders,
+		Watchers:    WatcherStatus(),
+		Bisectors:   KCSStatus.Bisectors,
+		Shutdown:    ltmLifecycle.Info(ltmWaitingCounts(KCSStatus)),
+		KCSShutdown: KCSStatus.Shutdown,
 	}
 	log.WithField("response", response).Info("Sending response")
 
@@ -356,6 +378,7 @@ func main() {
 		panic(err)
 	}
 	defer s.Close()
+	ltmLifecycle = s.Lifecycle()
 
 	s.Handler().Handle("/gce-xfstests", s.LoginHandler(s.FailureHandler(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -369,6 +392,15 @@ func main() {
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			status(w, r, s.Log())
 		})))).Methods("POST")
+	s.Handler().Handle("/shutdown", s.LoginHandler(s.FailureHandler(
+		server.ShutdownHandler(s.Log(), false, func(req server.ShutdownRequest) (int, server.ShutdownResponse) {
+			return handleLTMShutdown(s.Log(), req)
+		})))).Methods("POST")
 
+	stopShutdownMgr := make(chan struct{})
+	mgrFinished := make(chan struct{})
+	go StartLTMShutdownManager(s, stopShutdownMgr, mgrFinished)
 	s.Start()
+	close(stopShutdownMgr)
+	<-mgrFinished
 }

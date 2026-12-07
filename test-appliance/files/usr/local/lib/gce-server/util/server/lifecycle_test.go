@@ -391,3 +391,102 @@ func TestSendInternalRequestContextCancelsRetries(t *testing.T) {
 		t.Fatalf("hits = %d, want 1", hits.Load())
 	}
 }
+
+func TestTryInternalQueryAndSendInternalShutdown(t *testing.T) {
+	saveSendRequestGlobals(t)
+	origLookup := lookupRunningKCSAddr
+	origRetry := internalShutdownRetryInterval
+	t.Cleanup(func() {
+		lookupRunningKCSAddr = origLookup
+		internalShutdownRetryInterval = origRetry
+	})
+	internalShutdownRetryInterval = 10 * time.Millisecond
+
+	now := time.Now()
+	validCertFile, validPair := generateTestCertFiles(t,
+		now.Add(-time.Hour), now.Add(24*time.Hour),
+		[]string{"*.test-project.gce-xfstests"},
+	)
+	certPath = validCertFile
+	tlsServerName = "a.test-project.gce-xfstests"
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	log := logrus.NewEntry(logger)
+
+	// KCS not running -> no error, running=false.
+	lookupRunningKCSAddr = func(context.Context, *logrus.Entry) (string, bool, error) {
+		return "", false, nil
+	}
+	st, running, err := TryInternalQuery(context.Background(), log)
+	if err != nil || running || len(st.Bisectors) != 0 {
+		t.Fatalf("TryInternalQuery(not running) = (%+v, %v, %v)", st, running, err)
+	}
+	if err := SendInternalShutdown(context.Background(), true, log); err != nil {
+		t.Fatalf("SendInternalShutdown(not running) = %v, want nil", err)
+	}
+
+	// KCS running: test /internal-status and /internal-shutdown (200 and 404/405).
+	var shutdownStatus atomic.Int32
+	shutdownStatus.Store(http.StatusOK)
+	var gotAbort atomic.Bool
+	srvURL, _ := startScriptedHTTPSServer(t, validPair, func(_ int, raw net.Conn) (net.Conn, bool) {
+		return raw, true
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal-status":
+			req, err := ParseTaskRequest(w, r, true)
+			if err != nil || req.ExtraOptions.Requester != Query {
+				return
+			}
+			active := 2
+			builds := 1
+			_ = WriteJSON(w, http.StatusOK, StatusResponse{
+				ActiveTasks:  &active,
+				ActiveBuilds: &builds,
+				Shutdown:     &ShutdownInfo{Mode: ShutdownDrain, Since: "2026-12-07T21:00:00Z"},
+			})
+		case "/internal-shutdown":
+			code := int(shutdownStatus.Load())
+			if code != http.StatusOK {
+				http.Error(w, "not found", code)
+				return
+			}
+			ShutdownHandler(log, true, func(req ShutdownRequest) (int, ShutdownResponse) {
+				gotAbort.Store(req.Abort)
+				return http.StatusOK, ShutdownResponse{Status: true, Msg: "ok"}
+			}).ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	addr := strings.TrimPrefix(srvURL, "https://")
+	lookupRunningKCSAddr = func(context.Context, *logrus.Entry) (string, bool, error) {
+		return addr, true, nil
+	}
+
+	st, running, err = TryInternalQuery(context.Background(), log)
+	if err != nil || !running {
+		t.Fatalf("TryInternalQuery(running) = (%+v, %v, %v)", st, running, err)
+	}
+	if st.ActiveTasks == nil || *st.ActiveTasks != 2 || st.ActiveBuilds == nil || *st.ActiveBuilds != 1 {
+		t.Fatalf("unexpected KCS status counts: %+v", st)
+	}
+	if st.Shutdown == nil || st.Shutdown.Mode != ShutdownDrain {
+		t.Fatalf("unexpected KCS shutdown info: %+v", st.Shutdown)
+	}
+
+	if err := SendInternalShutdown(context.Background(), true, log); err != nil {
+		t.Fatalf("SendInternalShutdown(200) = %v, want nil", err)
+	}
+	if !gotAbort.Load() {
+		t.Fatal("expected abort=true to be sent to KCS")
+	}
+
+	for _, code := range []int32{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		shutdownStatus.Store(code)
+		if err := SendInternalShutdown(context.Background(), false, log); !errors.Is(err, ErrShutdownUnsupported) {
+			t.Fatalf("SendInternalShutdown(%d) = %v, want ErrShutdownUnsupported", code, err)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -254,4 +255,106 @@ func ShutdownHandler(serverLog *logrus.Entry, internal bool, action ShutdownActi
 			log.WithError(err).Warn("Failed to send shutdown response")
 		}
 	}
+}
+
+var (
+	internalShutdownTimeout       = 30 * time.Second
+	internalShutdownRetryInterval = 2 * time.Second
+	internalShutdownMaxAttempts   = 3
+)
+
+// SendInternalShutdown sends /internal-shutdown to KCS if it is running.
+// Returns nil if KCS is not running (VM absent or already shutting down) or
+// accepted the request. Returns ErrShutdownUnsupported if KCS responds with
+// HTTP 404 or 405.
+func SendInternalShutdown(ctx context.Context, abort bool, log *logrus.Entry) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, internalShutdownTimeout)
+		defer cancel()
+	}
+
+	lookup := defaultLookupRunningKCSAddr
+	if lookupRunningKCSAddr != nil {
+		lookup = lookupRunningKCSAddr
+	}
+	ip, running, err := lookup(ctx, log)
+	if err != nil {
+		return err
+	}
+	if !running {
+		if log != nil {
+			log.Info("KCS is not running; skipping internal shutdown request")
+		}
+		return nil
+	}
+
+	js, err := json.Marshal(ShutdownRequest{
+		Abort:    abort,
+		Password: password,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to encode internal shutdown request: %w", err)
+	}
+
+	url := fmt.Sprintf("https://%s/internal-shutdown", ip)
+	attempts := internalShutdownMaxAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		resp, err := doInternalHTTP(ctx, url, js, internalShutdownTimeout)
+		if err != nil {
+			lastErr = err
+			if isNonRetryableError(err) || ctx.Err() != nil {
+				return err
+			}
+			if attempt < attempts {
+				timer := time.NewTimer(internalShutdownRetryInterval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+			continue
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			return ErrShutdownUnsupported
+		}
+		if resp.StatusCode != http.StatusOK {
+			if readErr != nil {
+				return fmt.Errorf("KCS /internal-shutdown returned %d (read error: %v)", resp.StatusCode, readErr)
+			}
+			return fmt.Errorf("KCS /internal-shutdown returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var sdResp ShutdownResponse
+		if err := json.Unmarshal(body, &sdResp); err != nil {
+			return fmt.Errorf("failed to decode KCS /internal-shutdown response: %w", err)
+		}
+		if !sdResp.Status {
+			return fmt.Errorf("KCS rejected /internal-shutdown: %s", sdResp.Msg)
+		}
+		if log != nil {
+			log.WithFields(logrus.Fields{
+				"abort": abort,
+				"msg":   sdResp.Msg,
+			}).Info("KCS accepted internal shutdown request")
+		}
+		return nil
+	}
+	return fmt.Errorf("failed to send internal shutdown to KCS after %d attempt(s): %w", attempts, lastErr)
 }

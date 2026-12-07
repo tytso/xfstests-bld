@@ -2,11 +2,15 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/ioutil"
+	"net"
 	"net/http"
 	"strings"
+	"time"
+
 	"thunk.org/gce-server/util/check"
 	"thunk.org/gce-server/util/gcp"
 
@@ -161,12 +165,129 @@ func (b BisectorInfo) String() string {
 
 // StatusResponse returns the running status to user.
 type StatusResponse struct {
-	Sharders    []SharderInfo  `json:"sharders"`
-	Watchers    []WatcherInfo  `json:"watchers"`
-	Bisectors   []BisectorInfo `json:"bisectors"`
-	ActiveTasks *int           `json:"active_tasks,omitempty"`
-	Shutdown    *ShutdownInfo  `json:"shutdown,omitempty"`
-	KCSShutdown *ShutdownInfo  `json:"kcs_shutdown,omitempty"`
+	Sharders     []SharderInfo  `json:"sharders"`
+	Watchers     []WatcherInfo  `json:"watchers"`
+	Bisectors    []BisectorInfo `json:"bisectors"`
+	ActiveTasks  *int           `json:"active_tasks,omitempty"`
+	ActiveBuilds *int           `json:"active_builds,omitempty"`
+	Shutdown     *ShutdownInfo  `json:"shutdown,omitempty"`
+	KCSShutdown  *ShutdownInfo  `json:"kcs_shutdown,omitempty"`
+}
+
+var (
+	lookupRunningKCSAddr func(context.Context, *logrus.Entry) (string, bool, error)
+	internalQueryTimeout = 30 * time.Second
+)
+
+func defaultLookupRunningKCSAddr(ctx context.Context, log *logrus.Entry) (string, bool, error) {
+	active, err := tryAccessKCS(ctx, log, false)
+	if err != nil {
+		return "", false, err
+	}
+	if !active {
+		return "", false, nil
+	}
+	launchLock.Lock()
+	err = gcp.Update()
+	launchLock.Unlock()
+	if err != nil {
+		return "", true, fmt.Errorf("failed to update config: %w", err)
+	}
+	config := gcp.KCSConfig()
+	if config == nil {
+		return "", true, fmt.Errorf("failed to get KCS config")
+	}
+	ip, err := config.Get("GCE_KCS_INT_IP")
+	if err != nil {
+		return "", true, fmt.Errorf("failed to get ip for KCS: %w", err)
+	}
+	return ip, true, nil
+}
+
+func doInternalHTTP(ctx context.Context, url string, body []byte, timeout time.Duration) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tlsConfig, err := buildInternalTLSConfig(certPath, tlsServerName)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: internalDialTimeout}
+	transport := &http.Transport{
+		TLSClientConfig:     tlsConfig,
+		DisableKeepAlives:   true,
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: internalTLSHandshakeTimeout,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, err
+	}
+	return resp, nil
+}
+
+// TryInternalQuery queries KCS /internal-status without launching KCS and
+// without panicking on transient failures.
+// Returns (status, kcsRunning, err). When KCS is not running (VM missing or
+// already has shutdown_reason metadata), returns (StatusResponse{}, false, nil).
+func TryInternalQuery(ctx context.Context, log *logrus.Entry) (StatusResponse, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookup := defaultLookupRunningKCSAddr
+	if lookupRunningKCSAddr != nil {
+		lookup = lookupRunningKCSAddr
+	}
+	ip, running, err := lookup(ctx, log)
+	if err != nil {
+		return StatusResponse{}, running, err
+	}
+	if !running {
+		return StatusResponse{}, false, nil
+	}
+
+	c := TaskRequest{
+		ExtraOptions: &InternalOptions{
+			Requester: Query,
+			Password:  password,
+		},
+	}
+	js, err := json.Marshal(c)
+	if err != nil {
+		return StatusResponse{}, true, fmt.Errorf("failed to encode status query: %w", err)
+	}
+
+	url := fmt.Sprintf("https://%s/internal-status", ip)
+	resp, err := doInternalHTTP(ctx, url, js, internalQueryTimeout)
+	if err != nil {
+		return StatusResponse{}, true, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := ioutil.ReadAll(resp.Body)
+		return StatusResponse{}, true, fmt.Errorf("KCS /internal-status returned %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	var st StatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return StatusResponse{}, true, fmt.Errorf("failed to decode KCS status: %w", err)
+	}
+	return st, true, nil
 }
 
 // InternalQuery sends a query request from LTM to KCS.
