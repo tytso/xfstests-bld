@@ -1,4 +1,7 @@
 SIZE=small
 export EXT_MKFS_OPTIONS="-b 65536"
 export EXT_MOUNT_OPTIONS=""
+if test "$(getconf PAGE_SIZE)" -lt 65536 ; then
+    REQUIRE_FEATURE=blocksize_gt_pagesize
+fi
 TESTNAME="Ext4 64k block"

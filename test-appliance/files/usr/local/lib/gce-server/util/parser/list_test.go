@@ -359,3 +359,82 @@ func TestCmdWithOptionsUndefAndErrors(t *testing.T) {
 		t.Fatalf("expected missing cpp error, got: %v", err)
 	}
 }
+
+func TestShippedConfigListsAndExt464k(t *testing.T) {
+	shippedRoot, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "..", "..", "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(shippedRoot, "fs", "ext4", "cfg", "all.list")); err != nil {
+		t.Fatalf("could not locate shipped fs configs at %s: %v", shippedRoot, err)
+	}
+	restore := SetXfsPath(shippedRoot)
+	defer restore()
+
+	listFiles, err := filepath.Glob(filepath.Join(shippedRoot, "fs", "*", "cfg", "*.list"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listFiles) < 20 {
+		t.Fatalf("expected at least 20 shipped .list files, found %d", len(listFiles))
+	}
+
+	matrix := []Options{
+		{KernelVersion: "6.12.0", KernelArch: "amd64"},
+		{KernelVersion: "6.18.9", KernelArch: "amd64"},
+		{KernelVersion: "6.19.0", KernelArch: "amd64"},
+		{KernelVersion: "6.19.0-rc1", KernelArch: "arm64"},
+		{KernelVersion: "6.19.0", KernelArch: "i386"},
+		{KernelVersion: "7.0.0", KernelArch: "riscv64"},
+		{},
+	}
+	for _, lf := range listFiles {
+		fs := filepath.Base(filepath.Dir(filepath.Dir(lf)))
+		listName := strings.TrimSuffix(filepath.Base(lf), ".list")
+		for _, opts := range matrix {
+			_, configs, err := CmdWithOptions(fmt.Sprintf("ltm -c %s/%s", fs, listName), opts)
+			if err != nil {
+				t.Errorf("shipped %s/%s with %+v failed: %v", fs, listName, opts, err)
+				continue
+			}
+			if len(configs[fs]) == 0 {
+				t.Errorf("shipped %s/%s with %+v expanded empty", fs, listName, opts)
+			}
+		}
+	}
+
+	ext4Cases := []struct {
+		opts    Options
+		want64k bool
+	}{
+		{Options{KernelVersion: "6.12.7", KernelArch: "amd64"}, false},
+		{Options{KernelVersion: "6.18.99", KernelArch: "amd64"}, false},
+		{Options{KernelVersion: "6.18.0", KernelArch: "arm64"}, false},
+		{Options{KernelVersion: "6.19.0", KernelArch: "i386"}, false},
+		{Options{KernelVersion: "6.19.0", KernelArch: "armv7l"}, false},
+		{Options{KernelVersion: "", KernelArch: "amd64"}, false},
+		{Options{KernelVersion: "6.19.0", KernelArch: ""}, false},
+		{Options{KernelVersion: "6.19.0", KernelArch: "x86"}, false},
+		{Options{KernelVersion: "6.19.0", KernelArch: "amd64"}, true},
+		{Options{KernelVersion: "6.19.0-rc1", KernelArch: "x86_64"}, true},
+		{Options{KernelVersion: "v6.19-rc1", KernelArch: "aarch64"}, true},
+		{Options{KernelVersion: "7.0.0", KernelArch: "riscv64"}, true},
+	}
+	for _, tc := range ext4Cases {
+		_, configs, err := CmdWithOptions("ltm full", tc.opts)
+		if err != nil {
+			t.Fatalf("ltm full with %+v failed: %v", tc.opts, err)
+		}
+		has64k := false
+		for _, c := range configs["ext4"] {
+			if c == "64k" {
+				has64k = true
+				break
+			}
+		}
+		if has64k != tc.want64k {
+			t.Errorf("ext4/all.list with %+v: has64k=%v, want %v (configs=%v)",
+				tc.opts, has64k, tc.want64k, configs["ext4"])
+		}
+	}
+}

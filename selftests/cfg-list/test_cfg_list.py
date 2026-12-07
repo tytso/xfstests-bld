@@ -478,5 +478,187 @@ class TestRuntestsAndSetupErrorIntegration(unittest.TestCase):
             self.assertIn("Disk quota exceeded", report)
 
 
+class TestShippedListsAndExt464k(unittest.TestCase):
+    def _expand_shipped(self, fs: str, list_name: str, uname_r: str, uname_m: str) -> list[str]:
+        with tempfile.TemporaryDirectory(prefix="cfg-ship-") as td:
+            t = Path(td)
+            stub_bin = t / "bin"
+            write_uname_stub(stub_bin, uname_r, uname_m)
+            env = {
+                "PATH": f"{stub_bin}:/usr/bin:/bin",
+                "RUN_DIR": str(t / "run"),
+            }
+            script = (
+                f'. "{RUNTESTS_UTILS}"\n'
+                f'FSTESTTYP="{fs}"\n'
+                f'FSTESTCFG="{fs}/{list_name}"\n'
+                f'get_one_fs_config "{FS_ROOT}" ; rc=$?\n'
+                'echo "RC=$rc"\n'
+                'echo "CFG=$FSTESTCFG"\n'
+                'echo "ERR=$CONFIG_ERR_REASON"\n'
+            )
+            bash_bin = shutil.which("bash") or "/bin/bash"
+            res = subprocess.run([bash_bin, "-c", script], env=env, capture_output=True, text=True, check=True)
+            parsed = {}
+            for line in res.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    parsed[k] = v
+            self.assertEqual(parsed.get("RC"), "3", f"{fs}/{list_name} ({uname_r}, {uname_m}): {res.stdout}")
+            return parsed["CFG"].split()
+
+    def test_all_shipped_lists_preprocess_cleanly(self):
+        list_files = sorted(FS_ROOT.glob("*/cfg/*.list"))
+        self.assertGreaterEqual(len(list_files), 20)
+        matrix = [
+            ("6.12.0", "x86_64"),
+            ("6.18.9", "x86_64"),
+            ("6.19.0", "x86_64"),
+            ("6.19.0-rc1", "aarch64"),
+            ("6.19.0", "i686"),
+            ("7.0.0", "riscv64"),
+        ]
+        for lf in list_files:
+            fs = lf.parents[1].name
+            list_name = lf.stem
+            for uname_r, uname_m in matrix:
+                with self.subTest(list=f"{fs}/{list_name}", uname_r=uname_r, uname_m=uname_m):
+                    entries = self._expand_shipped(fs, list_name, uname_r, uname_m)
+                    self.assertTrue(entries)
+                    for item in entries:
+                        self.assertTrue(item.startswith(f"{fs}/"), item)
+
+    def test_ext4_all_list_includes_64k_only_on_64bit_6_19_plus(self):
+        cases = [
+            ("6.12.7", "x86_64", False),
+            ("6.18.99", "x86_64", False),
+            ("6.18.0", "aarch64", False),
+            ("6.19.0", "i686", False),
+            ("6.19.0", "armv7l", False),
+            ("6.19.0", "x86_64", True),
+            ("6.19.0-rc1", "x86_64", True),
+            ("6.19-rc1", "aarch64", True),
+            ("7.0.0", "riscv64", True),
+        ]
+        for uname_r, uname_m, want_64k in cases:
+            with self.subTest(uname_r=uname_r, uname_m=uname_m):
+                entries = self._expand_shipped("ext4", "all", uname_r, uname_m)
+                if want_64k:
+                    self.assertIn("ext4/64k", entries)
+                else:
+                    self.assertNotIn("ext4/64k", entries)
+                self.assertIn("ext4/4k", entries)
+                self.assertIn("ext4/dax", entries)
+
+    def test_ext4_64k_require_feature_guard(self):
+        cases = [
+            # (page_size, has_sysfs_feature, expect_skip)
+            (4096, False, True),
+            (4096, True, False),
+            (16384, False, True),
+            (65536, False, False),
+        ]
+        for page_size, has_feature, expect_skip in cases:
+            with self.subTest(page_size=page_size, has_feature=has_feature), \
+                 tempfile.TemporaryDirectory(prefix="cfg-64k-") as td:
+                t = Path(td)
+                results = t / "results"
+                run_dir = t / "run"
+                ret_dir = t / "ret"
+                sysfs = t / "sys"
+                xfstests_dir = t / "xfstests"
+                stub_bin = t / "stub-bin"
+                for d in (results, run_dir, ret_dir, sysfs / "fs" / "ext4" / "features", xfstests_dir / "bin", stub_bin):
+                    d.mkdir(parents=True)
+                if has_feature:
+                    (sysfs / "fs" / "ext4" / "features" / "blocksize_gt_pagesize").write_text("supported\n", encoding="utf-8")
+
+                fs_copy = t / "fs"
+                shutil.copytree(FS_ROOT / "ext4", fs_copy / "ext4")
+                ext4_cfg = fs_copy / "ext4" / "config"
+                ext4_cfg.write_text(
+                    ext4_cfg.read_text(encoding="utf-8")
+                    .replace("/sbin/e2fsck", "e2fsck")
+                    .replace("/sbin/mke2fs", "mke2fs"),
+                    encoding="utf-8",
+                )
+
+                write_uname_stub(stub_bin, "6.19.0", "x86_64")
+                make_executable(
+                    stub_bin / "getconf",
+                    f'#!/bin/bash\nif test "$1" = "PAGE_SIZE" -o "$1" = "PAGESIZE"; then echo "{page_size}"; exit 0; fi\nexec /usr/bin/getconf "$@"\n',
+                )
+                for noop in ("umount", "dmesg", "logger", "gce-logger", "truncate-test-files", "e2fsck", "mke2fs"):
+                    make_executable(stub_bin / noop, "#!/bin/bash\nexit 0\n")
+                make_executable(stub_bin / "blkid", "#!/bin/bash\necho ext4\n")
+                make_executable(stub_bin / "free", "#!/bin/bash\necho Mem: 4096\n")
+                make_executable(xfstests_dir / "bin" / "syncfs", "#!/bin/bash\nexit 0\n")
+                (xfstests_dir / "git-versions").write_text("xfstests\tv1.0\n", encoding="utf-8")
+                make_executable(
+                    xfstests_dir / "check",
+                    "#!/bin/bash\n"
+                    'if test "$1" = "--help" ; then echo "xunit-quiet" ; exit 0 ; fi\n'
+                    'if test "$1" = "-n" ; then echo "FSTYP -- ext4" ; echo "" ; echo "generic/001" ; exit 0 ; fi\n'
+                    'mkdir -p "$RESULT_BASE"\n'
+                    'cat > "$RESULT_BASE/result.xml" <<EOF\n'
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<testsuite name="xfstests" tests="1" failures="0" errors="0" skipped="0" time="1">\n'
+                    '  <properties/>\n'
+                    '  <testcase classname="xfstests.global" name="generic/001" time="1"/>\n'
+                    '</testsuite>\n'
+                    'EOF\n'
+                    "exit 0\n",
+                )
+
+                test_config = t / "test-config"
+                test_config.write_text(
+                    "export PRI_TST_DEV=/dev/null\n"
+                    "export PRI_TST_MNT=/mnt/pri\n"
+                    "export SM_TST_DEV=/dev/zero\n"
+                    "export SM_TST_MNT=/mnt/sm\n"
+                    "export SM_SCR_DEV=/dev/null\n"
+                    "export SM_SCR_MNT=/mnt/scr\n"
+                    "export LG_TST_DEV=/dev/null\n"
+                    "export LG_TST_MNT=/mnt/lg\n"
+                    "export LG_SCR_DEV=/dev/null\n"
+                    "export LG_SCR_MNT=/mnt/lgscr\n"
+                    "export XFSTESTS_FLAVOR=kvm\n"
+                    f'PATH="{stub_bin}:{BIN_DIR}:/usr/bin:/bin"\n',
+                    encoding="utf-8",
+                )
+                env = {
+                    "PATH": f"{stub_bin}:{BIN_DIR}:/usr/bin:/bin",
+                    "PYTHONPATH": str(PY_DIST),
+                    "RESULTS": str(results),
+                    "RUN_DIR": str(run_dir),
+                    "RETDIR": str(ret_dir),
+                    "SYSFS_ROOT": str(sysfs),
+                    "MERGED_XML": str(t / "merged.xml"),
+                    "FS_CFG_ROOT": str(fs_copy),
+                    "XFSTESTS_DIR": str(xfstests_dir),
+                    "BIN_DIR": str(BIN_DIR),
+                    "TEST_CONFIG": str(test_config),
+                    "RUNTESTS_UTILS": str(RUNTESTS_UTILS),
+                    "GCE_FUNCS": str(t / "nonexistent-gce-funcs"),
+                    "GCE_LOGGER": str(stub_bin / "gce-logger"),
+                    "FSTESTAPI": "1 5",
+                    "FSTESTTYP": "ext4",
+                    "FSTESTCFG": "ext4/64k",
+                    "FSTESTSET": "generic/001",
+                    "FSTESTOPT": "",
+                    "ORIG_CMDLINE": "dGVzdA==",
+                }
+                res = subprocess.run(["bash", str(RUNTESTS_SH)], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual((ret_dir / "exit_code").read_text().strip(), "0")
+                report = (results / "report").read_text(encoding="utf-8")
+                if expect_skip:
+                    self.assertIn("CONFIG SKIPPED (ext4/64k): Kernel does not support blocksize_gt_pagesize", res.stdout)
+                    self.assertIn("Kernel does not support blocksize_gt_pagesize", report)
+                else:
+                    self.assertNotIn("CONFIG SKIPPED", res.stdout)
+                    self.assertIn("ext4/64k: 1 tests", report)
+
+
 if __name__ == "__main__":
     unittest.main()

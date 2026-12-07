@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `appliance-scripts/`, `bash-completion/`, `compare-runs/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-retry/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, `xfs-mkfs-config/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of three main build/runtime scripts (which should generally be run in order), standalone offline suites under `appliance-scripts/`, `bash-completion/`, `cfg-list/`, `compare-runs/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-retry/`, `ltm-serial/`, `ltm-sharding/`, `shared-bucket/`, `test-times/`, `xfs-mkfs-config/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -101,4 +101,7 @@ Offline self-test suite for client-side LTM/KCS request retries, session re-logi
 
 ### 15. xfs-mkfs-config/test_xfs_mkfs_config.py
 Offline self-test suite for `fstests-bld/gen-tarball` xfsprogs >= v7.2.0 packaging checks, `/usr/local/lib/xfs-mkfs-defaults/mkfs.xfs`, `runtests_utils` XFS LTS selection and wrapper activation (`xfs`, `xfs:overlay`, `xfs:nfs`), `--mkfs-config none`, `xfs/metadir`, and `runtests.sh` end-to-end provenance and error handling.
+
+### 16. cfg-list/test_cfg_list.py
+Offline self-test suite for `cpp -undef -P` preprocessing of filesystem configuration `.list` files and architecture/version macro generation (`emit_kernel_cpp_defs`, `gen_version_files`, `expand_cfg_list`, `get_one_fs_config`, `runtests.sh` exclude-file `ARCH_*`/`BITS_PER_LONG` conditionals, `gce-record-setup-error`, shipped `.list` validation, and `ext4/all.list` / `ext4/cfg/64k` `REQUIRE_FEATURE=blocksize_gt_pagesize` behavior).
 

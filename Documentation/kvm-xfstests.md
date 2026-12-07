@@ -97,10 +97,22 @@ appliance is:
 
 By default <cfg> defaults to all, which for ext4 will run the
 following configurations: "4k", "1k", "ext3", "encrypt", "nojournal",
-"ext3conv", "adv", "dioread_nolock, "data_journal", "inline",
-"bigalloc_4k", "bigalloc_1k", and "dax".  You may specify a single
-configuration or a comma separated list if you want to run a subset of
-all possible file system configurations.
+"ext3conv", "adv", "dioread_nolock", "data_journal", "bigalloc_4k",
+"bigalloc_1k", "dax", and (on 64-bit Linux 6.19 and newer kernels) "64k".
+You may specify a single configuration or a comma separated list if you
+want to run a subset of all possible file system configurations.
+
+Configuration `.list` files (such as `fs/<fs>/cfg/all.list`) and exclude
+files (`global_exclude`, `fs/<fs>/exclude`, `fs/<fs>/cfg/<cfg>.exclude`,
+and `exclude.<flavor>`) are preprocessed with `cpp -undef` using `//` or
+`/* ... */` comments (not `#` comments).  The following macros are
+predefined: `KERNEL_VERSION(a,b,c)`, `LINUX_VERSION_MAJOR`,
+`LINUX_VERSION_PATCHLEVEL`, `LINUX_VERSION_SUBLEVEL`, `LINUX_VERSION_CODE`,
+`ARCH_<UPPER>` (for example `ARCH_AMD64`, `ARCH_ARM64`, `ARCH_I386`,
+`ARCH_RISCV64`), and `BITS_PER_LONG` (`64` or `32`).  For `<` comparisons
+in `.list` files that should not trigger when the target kernel version is
+unknown (such as LTM runs with `--kernel none`), guard with
+`#if defined(LINUX_VERSION_CODE) && LINUX_VERSION_CODE < KERNEL_VERSION(...)`.
 
 Tests can be specified using an xfstests group via "-g <group>", or
 via one or more specific xfstests subtests (e.g., "generic/068").  The

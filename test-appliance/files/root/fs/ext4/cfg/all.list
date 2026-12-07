@@ -10,3 +10,8 @@ data_journal
 bigalloc_4k
 bigalloc_1k
 dax
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,19,0) && BITS_PER_LONG == 64
+// Ext4 block size > PAGE_SIZE (LBS) landed in Linux 6.19 and requires
+// CONFIG_TRANSPARENT_HUGEPAGE (64-bit kernels only)
+64k
+#endif
