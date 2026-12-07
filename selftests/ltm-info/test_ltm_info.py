@@ -1239,6 +1239,120 @@ def rm_results_removes_companion_xml():
         )
 
 
+@test
+def shutdown_banners_drain_abort_and_kcs():
+    # LTM drain banner with active tests.
+    data = sample_full_status()
+    data["shutdown"] = {
+        "mode": "drain",
+        "since": "2026-12-07T16:02:45Z",
+        "waiting": {"tests": 3, "bisections": 1, "builds": 0},
+    }
+    rc, out, err = run_formatter(data)
+    check(rc == 0 and err == "", (rc, out, err))
+    assert_max_80_cols(out, "ltm_drain_banner")
+    lines = out.splitlines()
+    check(
+        lines[0] == "LTM is shutting down (drain since 16:02): waiting for 3 tests, 1 bisection",
+        lines[0],
+    )
+    check(lines[1] == "Tests:", lines[:3])
+
+    # LTM abort banner + KCS abort banner simultaneously.
+    data["shutdown"] = {
+        "mode": "abort",
+        "since": "2026-12-07T16:05:10.500Z",
+        "waiting": {"tests": 1, "bisections": 0, "builds": 2},
+    }
+    data["kcs_shutdown"] = {
+        "mode": "abort",
+        "since": "2026-12-07T16:05:11Z",
+        "waiting": {"tests": 0, "bisections": 0, "builds": 1},
+    }
+    rc, out, err = run_formatter(data)
+    check(rc == 0 and err == "", (rc, out, err))
+    assert_max_80_cols(out, "ltm_and_kcs_abort")
+    lines = out.splitlines()
+    check(
+        lines[0] == "LTM is shutting down (abort since 16:05): aborting 1 test, 2 builds",
+        lines[0],
+    )
+    check(
+        lines[1] == "KCS is shutting down (abort since 16:05): aborting 1 build",
+        lines[1],
+    )
+    check(lines[2] == "Tests:", lines[:4])
+
+    # KCS-only drain banner (e.g. `gce-xfstests stop-kcs` while LTM runs)
+    # when no tests are active.
+    empty = {
+        "sharders": [],
+        "watchers": [],
+        "bisectors": [],
+        "kcs_shutdown": {
+            "mode": "drain",
+            "since": "2026-12-07T16:03:00Z",
+            "waiting": {"tests": 0, "bisections": 0, "builds": 1},
+        },
+    }
+    rc, out, err = run_formatter(empty)
+    check(rc == 0 and err == "", (rc, out, err))
+    assert_max_80_cols(out, "kcs_only_empty")
+    check(
+        out == "KCS is shutting down (drain since 16:03): waiting for 1 build\nNo active tests.\n",
+        repr(out),
+    )
+
+    # Shutdown with no waiting counts (or all zero) omits the waiting clause,
+    # and still shows up when filtering by ID (matching or missing).
+    no_wait = {
+        "sharders": [],
+        "watchers": [],
+        "bisectors": [],
+        "shutdown": {"mode": "drain", "since": "2026-12-07T16:09:00Z"},
+    }
+    rc, out, err = run_formatter(no_wait)
+    check(rc == 0 and err == "", (rc, out, err))
+    check(out == "LTM is shutting down (drain since 16:09)\nNo active tests.\n", repr(out))
+
+    rc, out, err = run_formatter(no_wait, ["missing-job"])
+    check(rc == 1 and "job not found: missing-job" in err, (rc, out, err))
+    check(out == "LTM is shutting down (drain since 16:09)\n", repr(out))
+
+
+@test
+def shutdown_banner_edge_cases_and_old_server_compat():
+    # Wrapping > 80 cols and control-character sanitization.
+    wide = {
+        "sharders": [],
+        "watchers": [],
+        "bisectors": [],
+        "shutdown": {
+            "mode": "drain\x1b[31m",
+            "since": "2026-12-07T16:02:00Z",
+            "waiting": {"tests": 12, "bisections": 10, "builds": 5},
+        },
+    }
+    rc, out, err = run_formatter(wide)
+    check(rc == 0 and err == "", (rc, out, err))
+    assert_max_80_cols(out, "wide_shutdown_banner")
+    check("\x1b" not in out, repr(out))
+    flat = " ".join(out.split())
+    check("12 tests" in flat and "10 bisections" in flat and "5 builds" in flat, repr(out))
+
+    # Null / empty / missing shutdown fields produce identical output to old servers.
+    base = sample_full_status()
+    rc0, out0, err0 = run_formatter(base)
+    check(rc0 == 0 and err0 == "", (rc0, out0, err0))
+    for extra in (
+        {"shutdown": None, "kcs_shutdown": None},
+        {"shutdown": {"mode": ""}, "kcs_shutdown": {}},
+    ):
+        d = dict(base, **extra)
+        rc1, out1, err1 = run_formatter(d)
+        check(rc1 == 0 and err1 == "" and out1 == out0, (extra, out1))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Offline tests for gce-ltm-info")
     parser.add_argument("--list", action="store_true", help="List tests and exit")

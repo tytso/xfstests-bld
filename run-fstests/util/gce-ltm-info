@@ -21,6 +21,9 @@ SHARD_UPD_MAX = 20
 
 BISECT_LOG_RE = re.compile(r"^# (bad|good|skip): \[([0-9a-fA-F]+)\]\s*(.*)$")
 CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+RFC3339_HM_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ](\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
 
 
 def truncate(text, width):
@@ -59,6 +62,50 @@ def format_pct(val):
     if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
         return "%d%%" % min(val, 100)
     return "?"
+
+
+def format_shutdown_since(raw):
+    text = clean_single_line(raw)
+    if not text:
+        return ""
+    m = RFC3339_HM_RE.match(text)
+    if m:
+        return m.group(1)
+    return truncate(text, 20)
+
+
+def format_shutdown_banner(label, info):
+    if not isinstance(info, dict):
+        return []
+    mode = clean_single_line(info.get("mode") or "")
+    if not mode:
+        return []
+    since = format_shutdown_since(info.get("since"))
+    qual = "%s since %s" % (mode, since) if since else mode
+    line = "%s is shutting down (%s)" % (label, qual)
+
+    waiting = info.get("waiting")
+    if isinstance(waiting, dict):
+        parts = []
+        for key, singular, plural in (
+            ("tests", "test", "tests"),
+            ("bisections", "bisection", "bisections"),
+            ("builds", "build", "builds"),
+        ):
+            n = waiting.get(key)
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                parts.append("%d %s" % (n, singular if n == 1 else plural))
+        if parts:
+            verb = "aborting" if mode == "abort" else "waiting for"
+            line = "%s: %s %s" % (line, verb, ", ".join(parts))
+
+    return textwrap.wrap(
+        line,
+        width=MAX_COLS,
+        subsequent_indent="  ",
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
 
 
 def wrap_command(cmd):
@@ -481,6 +528,10 @@ def render_status(data, long_mode=False, ids=None):
     watchers = data.get("watchers") or []
     bisectors = data.get("bisectors") or []
 
+    banners = []
+    banners.extend(format_shutdown_banner("LTM", data.get("shutdown")))
+    banners.extend(format_shutdown_banner("KCS", data.get("kcs_shutdown")))
+
     sharder_by_id, claimed, inferred_bisector_child = find_claimed_sharders(
         sharders, watchers, bisectors
     )
@@ -489,7 +540,7 @@ def render_status(data, long_mode=False, ids=None):
     )
 
     if not ids and not sel_s and not sel_w and not sel_b:
-        return "No active tests.\n", missing
+        return "\n".join(banners + ["No active tests."]) + "\n", missing
 
     s_rows = [sharder_summary(s) for s in sel_s]
     w_rows = [watcher_summary(w, sharder_by_id) for w in sel_w]
@@ -497,6 +548,8 @@ def render_status(data, long_mode=False, ids=None):
     all_rows = s_rows + w_rows + b_rows
 
     if not all_rows:
+        if banners:
+            return "\n".join(banners) + "\n", missing
         return "", missing
 
     id_w = min(max(len(r[0]) for r in all_rows), SUMMARY_ID_MAX)
@@ -504,7 +557,7 @@ def render_status(data, long_mode=False, ids=None):
     kv_w = min(max(len(r[1]) for r in all_rows), avail_kv)
 
     show_history = bool(ids)
-    out = []
+    out = list(banners)
 
     if sel_s:
         out.append("Tests:")
