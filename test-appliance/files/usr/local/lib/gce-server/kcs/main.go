@@ -13,6 +13,10 @@ The endpoints are:
 	/internal - handles internal requests from LTM server.
 
 	/internal-status - handles queries for running status from LTM server.
+
+	/shutdown - handles user shutdown requests.
+
+	/internal-shutdown - handles internal shutdown requests from LTM server.
 */
 package main
 
@@ -20,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"thunk.org/gce-server/util/check"
 	"thunk.org/gce-server/util/mymath"
@@ -178,9 +183,7 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 			response.TestID = testID
 			response.Msg = "Building kernel for LTM"
 
-		case server.LTMBisectStart:
-			fallthrough
-		case server.LTMBisectStep:
+		case server.LTMBisectStart, server.LTMBisectStep:
 			testID := c.ExtraOptions.TestID
 			log.WithField("testID", testID).Info("LTM bisect request, use existing testID")
 			if err := check.ValidateTestID(testID); err != nil {
@@ -188,7 +191,8 @@ func runCompile(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry,
 				finish(http.StatusBadRequest, server.SimpleResponse{Status: false, Msg: err.Error()})
 				return
 			}
-			if !TryBeginTask() {
+			continuing := c.ExtraOptions.Requester == server.LTMBisectStep
+			if !TryBeginTaskKind(continuing) {
 				log.Warn("Rejecting LTM bisect request while KCS is shutting down")
 				_ = server.SendErrorResponse(w, http.StatusServiceUnavailable, "KCS server is shutting down")
 				return
@@ -226,13 +230,58 @@ func status(w http.ResponseWriter, r *http.Request, serverLog *logrus.Entry) {
 	}
 	log.Info("generating running status info")
 
+	active := ActiveTasksCount()
 	response := server.StatusResponse{
-		Bisectors: BisectorStatus(),
+		Bisectors:   BisectorStatus(),
+		ActiveTasks: &active,
+		Shutdown:    kcsLifecycle.Info(kcsWaitingCounts()),
 	}
 	log.WithField("response", response).Info("Sending response")
 
 	err = server.SendResponse(w, r, response)
 	check.Panic(err, log, "Failed to send the response")
+}
+
+func formatKCSShutdownMsg(mode server.ShutdownMode, waiting *server.ShutdownWaiting) string {
+	var parts []string
+	if waiting != nil {
+		if waiting.Builds == 1 {
+			parts = append(parts, "1 build")
+		} else if waiting.Builds > 1 {
+			parts = append(parts, fmt.Sprintf("%d builds", waiting.Builds))
+		}
+		if waiting.Bisections == 1 {
+			parts = append(parts, "1 bisection")
+		} else if waiting.Bisections > 1 {
+			parts = append(parts, fmt.Sprintf("%d bisections", waiting.Bisections))
+		}
+	}
+	if mode == server.ShutdownAbort {
+		if len(parts) == 0 {
+			return "KCS is shutting down (abort)"
+		}
+		return "KCS is aborting " + strings.Join(parts, " and ")
+	}
+	if len(parts) == 0 {
+		return "KCS is shutting down"
+	}
+	return "KCS is draining: waiting for " + strings.Join(parts, " and ")
+}
+
+func handleKCSShutdown(req server.ShutdownRequest) (int, server.ShutdownResponse) {
+	if req.Abort {
+		return http.StatusBadRequest, server.ShutdownResponse{
+			Status: false,
+			Msg:    "abort shutdown is not implemented yet",
+		}
+	}
+	mode, _, _ := kcsLifecycle.RequestShutdown(false)
+	waiting := kcsWaitingCounts()
+	return http.StatusOK, server.ShutdownResponse{
+		Status:   true,
+		Msg:      formatKCSShutdownMsg(mode, waiting),
+		Shutdown: kcsLifecycle.Info(waiting),
+	}
 }
 
 func main() {
@@ -241,6 +290,7 @@ func main() {
 		panic(err)
 	}
 	defer s.Close()
+	kcsLifecycle = s.Lifecycle()
 
 	s.Handler().Handle("/gce-xfstests", s.LoginHandler(s.FailureHandler(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -254,6 +304,10 @@ func main() {
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			status(w, r, s.Log())
 		}))).Methods("POST")
+	s.Handler().Handle("/shutdown", s.LoginHandler(s.FailureHandler(
+		server.ShutdownHandler(s.Log(), false, handleKCSShutdown)))).Methods("POST")
+	s.Handler().Handle("/internal-shutdown", s.FailureHandler(
+		server.ShutdownHandler(s.Log(), true, handleKCSShutdown))).Methods("POST")
 
 	stopTracker := make(chan struct{})
 	finished := make(chan struct{})

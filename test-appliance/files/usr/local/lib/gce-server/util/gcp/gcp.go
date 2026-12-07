@@ -93,6 +93,45 @@ func (gce *Service) DeleteInstance(projID string, zone string, instance string) 
 	return err
 }
 
+func (gce *Service) waitZoneOperation(projID string, zone string, opName string) error {
+	for {
+		op, err := gce.service.ZoneOperations.Wait(projID, zone, opName).Context(gce.ctx).Do()
+		if err != nil {
+			return err
+		}
+		if op.Status == "DONE" {
+			if op.Error != nil && len(op.Error.Errors) > 0 {
+				msgs := make([]string, 0, len(op.Error.Errors))
+				for _, e := range op.Error.Errors {
+					msgs = append(msgs, fmt.Sprintf("%s: %s", e.Code, e.Message))
+				}
+				return fmt.Errorf("zone operation %s failed: %s", opName, strings.Join(msgs, "; "))
+			}
+			return nil
+		}
+	}
+}
+
+// SetDiskAutoDelete sets the auto-delete flag on an attached disk and waits
+// for the zonal compute operation to complete.
+func (gce *Service) SetDiskAutoDelete(projID string, zone string, instance string, deviceName string, autoDelete bool) error {
+	op, err := gce.service.Instances.SetDiskAutoDelete(projID, zone, instance, autoDelete, deviceName).Context(gce.ctx).Do()
+	if err != nil {
+		return err
+	}
+	if op != nil && op.Name != "" && op.Status != "DONE" {
+		return gce.waitZoneOperation(projID, zone, op.Name)
+	}
+	if op != nil && op.Error != nil && len(op.Error.Errors) > 0 {
+		msgs := make([]string, 0, len(op.Error.Errors))
+		for _, e := range op.Error.Errors {
+			msgs = append(msgs, fmt.Sprintf("%s: %s", e.Code, e.Message))
+		}
+		return fmt.Errorf("setDiskAutoDelete failed: %s", strings.Join(msgs, "; "))
+	}
+	return nil
+}
+
 func (gce *Service) getRegionInfo(projID string, region string) (*compute.Region, error) {
 	return gce.service.Regions.Get(projID, region).Context(gce.ctx).Do()
 }

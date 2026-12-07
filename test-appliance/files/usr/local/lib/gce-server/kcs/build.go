@@ -55,6 +55,12 @@ func releaseBuild(testID string) {
 	buildMapLock.Unlock()
 }
 
+func activeBuildsCount() int {
+	buildMapLock.Lock()
+	defer buildMapLock.Unlock()
+	return len(activeBuilds)
+}
+
 func getRepoBuildLock(id string) *sync.Mutex {
 	repoLock.Lock()
 	defer repoLock.Unlock()

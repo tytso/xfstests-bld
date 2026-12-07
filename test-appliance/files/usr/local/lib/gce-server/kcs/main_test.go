@@ -43,8 +43,10 @@ func resetKCSMainGlobals(t *testing.T) {
 	trackerMu.Lock()
 	origShuttingDown := shuttingDown
 	origActive := activeTasks
+	origLifecycle := kcsLifecycle
 	shuttingDown = false
 	activeTasks = 0
+	kcsLifecycle = server.NewLifecycle()
 	trackerMu.Unlock()
 
 	buildMapLock.Lock()
@@ -67,6 +69,7 @@ func resetKCSMainGlobals(t *testing.T) {
 		trackerMu.Lock()
 		shuttingDown = origShuttingDown
 		activeTasks = origActive
+		kcsLifecycle = origLifecycle
 		trackerMu.Unlock()
 	})
 }

@@ -591,6 +591,7 @@ func (bisector *GitBisector) Clean() {
 		bisectorLock.Lock()
 		delete(bisectorMap, bisector.testID)
 		bisectorLock.Unlock()
+		notifyNewBuild()
 
 		close(bisector.done)
 		if bisector.log != nil {
@@ -733,9 +734,14 @@ func reserveBisectorID(testID string) bool {
 
 // HasActiveOrPendingBisectors reports whether any bisector is active or initializing.
 func HasActiveOrPendingBisectors() bool {
+	return ActiveOrPendingBisectorCount() > 0
+}
+
+// ActiveOrPendingBisectorCount returns the number of active and initializing bisectors.
+func ActiveOrPendingBisectorCount() int {
 	bisectorLock.Lock()
 	defer bisectorLock.Unlock()
-	return len(bisectorMap) > 0 || len(pendingBisectors) > 0
+	return len(bisectorMap) + len(pendingBisectors)
 }
 
 /*

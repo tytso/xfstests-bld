@@ -210,6 +210,8 @@ func TestStartTrackerTaskTrackingAndStop(t *testing.T) {
 	origShuttingDown := shuttingDown
 	origActive := activeTasks
 	origLast := lastActivity
+	origLifecycle := kcsLifecycle
+	kcsLifecycle = server.NewLifecycle()
 	trackerMu.Unlock()
 
 	t.Cleanup(func() {
@@ -219,6 +221,7 @@ func TestStartTrackerTaskTrackingAndStop(t *testing.T) {
 		shuttingDown = origShuttingDown
 		activeTasks = origActive
 		lastActivity = origLast
+		kcsLifecycle = origLifecycle
 		trackerMu.Unlock()
 		select {
 		case <-newBuild:
@@ -248,14 +251,14 @@ func TestStartTrackerTaskTrackingAndStop(t *testing.T) {
 
 	// Part 1: active task blocks auto-shutdown across buildTimeout; EndTask
 	// allows idle shutdown and rejects subsequent TryBeginTask calls.
-	shutdownCh := make(chan struct{}, 1)
+	shutdownCh := make(chan string, 1)
 	trackerMu.Lock()
 	buildTimeout = 40 * time.Millisecond
 	shuttingDown = false
 	activeTasks = 0
 	lastActivity = time.Now()
-	shutdownFunc = func(*server.Instance) {
-		shutdownCh <- struct{}{}
+	shutdownFunc = func(_ *server.Instance, reason string) {
+		shutdownCh <- reason
 	}
 	trackerMu.Unlock()
 
@@ -279,7 +282,10 @@ func TestStartTrackerTaskTrackingAndStop(t *testing.T) {
 	WaitTasks()
 
 	select {
-	case <-shutdownCh:
+	case reason := <-shutdownCh:
+		if reason != "KCS keeps idle" {
+			t.Fatalf("idle shutdown reason = %q, want %q", reason, "KCS keeps idle")
+		}
 	case <-time.After(2 * time.Second):
 		close(stop1)
 		t.Fatal("timed out waiting for idle shutdown after EndTask()")
@@ -302,7 +308,7 @@ func TestStartTrackerTaskTrackingAndStop(t *testing.T) {
 	shuttingDown = false
 	activeTasks = 0
 	lastActivity = time.Now()
-	shutdownFunc = func(*server.Instance) {
+	shutdownFunc = func(*server.Instance, string) {
 		unexpectedShutdown.Add(1)
 	}
 	trackerMu.Unlock()
