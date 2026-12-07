@@ -558,3 +558,20 @@ func ValidateBuildOpts(opts string) error {
 	}
 	return nil
 }
+
+// ValidateRequestID validates a request idempotency token.
+// It requires 1 to 128 ASCII characters from [A-Za-z0-9._-].
+func ValidateRequestID(id string) error {
+	if id == "" || len(id) > 128 {
+		return fmt.Errorf("request_id must be 1 to 128 characters")
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return fmt.Errorf("request_id contains invalid character %q", c)
+	}
+	return nil
+}

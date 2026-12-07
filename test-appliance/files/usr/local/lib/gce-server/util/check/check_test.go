@@ -4,6 +4,7 @@ import (
 	"io"
 	"math"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -463,6 +464,33 @@ func TestValidateMaxShards(t *testing.T) {
 	for _, invalid := range []int{0, -1, -100, MaxShardsLimit + 1, math.MaxInt} {
 		if err := ValidateMaxShards(invalid); err == nil {
 			t.Errorf("expected ValidateMaxShards(%d) to fail, got nil", invalid)
+		}
+	}
+}
+
+func TestValidateRequestID(t *testing.T) {
+	for _, valid := range []string{
+		"a",
+		"0123456789abcdef0123456789abcdef",
+		"Req_ID-1.2.3",
+		strings.Repeat("x", 128),
+	} {
+		if err := ValidateRequestID(valid); err != nil {
+			t.Errorf("expected ValidateRequestID(%q) to succeed, got: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		strings.Repeat("x", 129),
+		"bad space",
+		"bad/slash",
+		"bad:colon",
+		"bad\nnewline",
+		"bad\x00nul",
+		"bad!bang",
+	} {
+		if err := ValidateRequestID(invalid); err == nil {
+			t.Errorf("expected ValidateRequestID(%q) to fail, got nil", invalid)
 		}
 	}
 }

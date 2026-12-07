@@ -183,6 +183,7 @@ type LoginRequest struct {
 // TaskRequest contains the full cmd from user in base 64 and some configs.
 // LTM and KCS could add an additional field ExtraOptions when talks.
 type TaskRequest struct {
+	RequestID    string           `json:"request_id,omitempty"`
 	CmdLine      string           `json:"orig_cmdline"`
 	Options      *UserOptions     `json:"options"`
 	ExtraOptions *InternalOptions `json:"extra_options"`
@@ -190,9 +191,10 @@ type TaskRequest struct {
 
 // SimpleResponse returns whether a web request succeeds along with a message.
 type SimpleResponse struct {
-	Status bool   `json:"status"`
-	TestID string `json:"testID"`
-	Msg    string `json:"msg"`
+	Status   bool   `json:"status"`
+	TestID   string `json:"testID"`
+	Msg      string `json:"msg"`
+	Replayed bool   `json:"replayed,omitempty"`
 }
 
 // Instance implements an https server with encrypted sessions and log.
@@ -202,8 +204,9 @@ type Instance struct {
 	name       string
 	router     *mux.Router
 
-	store *sessions.CookieStore
-	log   *logrus.Entry
+	store       *sessions.CookieStore
+	replayCache *ReplayCache
+	log         *logrus.Entry
 }
 
 // server maintained secrets and mutex to avoid race conditions.
@@ -302,11 +305,12 @@ func New(addr string, name string) (*Instance, error) {
 			Addr:    addr,
 			Handler: router,
 		},
-		name:   name,
-		addr:   addr,
-		router: router,
-		store:  store,
-		log:    log,
+		name:        name,
+		addr:        addr,
+		router:      router,
+		store:       store,
+		replayCache: NewReplayCache(defaultReplayTTL, defaultReplayMaxEntries),
+		log:         log,
 	}
 
 	server.router.HandleFunc("/", server.Index).Methods("GET")
@@ -323,6 +327,11 @@ func (server *Instance) Handler() *mux.Router {
 // Log returns the log for the https server.
 func (server *Instance) Log() *logrus.Entry {
 	return server.log
+}
+
+// ReplayCache returns the server's internal request replay cache.
+func (server *Instance) ReplayCache() *ReplayCache {
+	return server.replayCache
 }
 
 // Close closes the server's log file handle.
@@ -502,6 +511,13 @@ func ParseTaskRequest(w http.ResponseWriter, r *http.Request, internal bool) (Ta
 		return c, fmt.Errorf("unexpected extra_options on external endpoint")
 	}
 
+	if c.RequestID != "" {
+		if err := check.ValidateRequestID(c.RequestID); err != nil {
+			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid request_id: %v", err))
+			return c, err
+		}
+	}
+
 	if c.Options.TestRunID != "" {
 		if err := check.ValidateTestID(c.Options.TestRunID); err != nil {
 			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid test_run_id: %v", err))
@@ -650,6 +666,18 @@ func ParseTaskRequest(w http.ResponseWriter, r *http.Request, internal bool) (Ta
 	}
 
 	return c, nil
+}
+
+// WriteJSON encodes resp as JSON and writes statusCode and the body to w.
+func WriteJSON(w http.ResponseWriter, statusCode int, resp interface{}) error {
+	js, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_, err = w.Write(js)
+	return err
 }
 
 // SendResponse sends a formatted response back to the requester.
