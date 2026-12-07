@@ -42,6 +42,75 @@ do
     shift
 done
 
+check_xfsprogs_requirements()
+{
+    local xfs_major="" xfs_minor="" ver_pair="" ver_out=""
+    local f="" has_lts_conf=""
+
+    if test ! -x bld/sbin/mkfs.xfs ; then
+	echo "Error: bld/sbin/mkfs.xfs not found; build xfsprogs >= v7.2.0 first." >&2
+	exit 1
+    fi
+
+    if test -f xfsprogs-dev/VERSION ; then
+	xfs_major=$(awk -F= '/^PKG_MAJOR=/{print $2; exit}' xfsprogs-dev/VERSION)
+	xfs_minor=$(awk -F= '/^PKG_MINOR=/{print $2; exit}' xfsprogs-dev/VERSION)
+    fi
+    if test -z "$xfs_major" -o -z "$xfs_minor" ; then
+	if test -f xfsprogs.ver ; then
+	    ver_pair=$(sed -n -E 's/^xfsprogs[[:space:]]+v?([0-9]+)\.([0-9]+).*/\1 \2/p' xfsprogs.ver | head -n 1)
+	    if test -n "$ver_pair" ; then
+		xfs_major=${ver_pair%% *}
+		xfs_minor=${ver_pair#* }
+	    fi
+	fi
+    fi
+    if test -z "$xfs_major" -o -z "$xfs_minor" ; then
+	if test -z "$CROSS_COMPILE" ; then
+	    ver_out=$(./bld/sbin/mkfs.xfs -V 2>/dev/null || true)
+	    ver_pair=$(echo "$ver_out" | sed -n -E 's/.*version[[:space:]]+([0-9]+)\.([0-9]+).*/\1 \2/p' | head -n 1)
+	    if test -n "$ver_pair" ; then
+		xfs_major=${ver_pair%% *}
+		xfs_minor=${ver_pair#* }
+	    fi
+	fi
+    fi
+
+    if [[ "$xfs_major" =~ ^[0-9]+$ ]] && [[ "$xfs_minor" =~ ^[0-9]+$ ]] ; then
+	if test "$xfs_major" -lt 7 || \
+	   { test "$xfs_major" -eq 7 -a "$xfs_minor" -lt 2 ; } ; then
+	    echo "Error: xfsprogs ${xfs_major}.${xfs_minor} is too old; xfstests-bld requires xfsprogs >= v7.2.0." >&2
+	    echo "Check XFSPROGS_COMMIT in config/config.custom." >&2
+	    exit 1
+	fi
+    fi
+
+    if test -z "$CROSS_COMPILE" && ./bld/sbin/mkfs.xfs -V >/dev/null 2>&1 ; then
+	if ! (./bld/sbin/mkfs.xfs 2>&1 || true) | grep -q 'defaults=' ; then
+	    echo "Error: bld/sbin/mkfs.xfs does not support -c defaults=; xfstests-bld requires xfsprogs >= v7.2.0." >&2
+	    echo "Check XFSPROGS_COMMIT in config/config.custom." >&2
+	    exit 1
+	fi
+    elif ! grep -a -q 'defaults=' bld/sbin/mkfs.xfs ; then
+	echo "Error: bld/sbin/mkfs.xfs does not support -c defaults=; xfstests-bld requires xfsprogs >= v7.2.0." >&2
+	echo "Check XFSPROGS_COMMIT in config/config.custom." >&2
+	exit 1
+    fi
+
+    for f in bld/share/xfsprogs/mkfs/lts_*.conf ; do
+	if test -f "$f" ; then
+	    has_lts_conf=yes
+	    break
+	fi
+    done
+    if test -z "$has_lts_conf" ; then
+	echo "Error: bld/share/xfsprogs/mkfs/lts_*.conf not found; rebuild xfsprogs >= v7.2.0." >&2
+	exit 1
+    fi
+}
+
+check_xfsprogs_requirements
+
 if type -P pigz >/dev/null; then
     GZIP="pigz -9nT"
 else
@@ -114,6 +183,10 @@ fi
 if test -d bld/man ; then
     mkdir -p xfstests/share/man
     cp -r bld/man/* xfstests/share/man
+fi
+if test -d bld/share/xfsprogs ; then
+    mkdir -p xfstests/share/xfsprogs
+    cp -r bld/share/xfsprogs/* xfstests/share/xfsprogs
 fi
 # ima-evm-utils is optional.
 if test -e bld/lib/libimaevm.so.0.0.0; then
