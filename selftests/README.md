@@ -26,6 +26,7 @@ offline tests:
 * ltm-sharding/test_max_shards.py
 * ltm-shutdown/test_stop_cmds.py
 * shared-bucket/test_shared_bucket.py
+* test-list/test_test_list.py
 * test-times/test_test_times.py
 * xunit/test_xunit_reporting.py
 
@@ -209,6 +210,18 @@ instance-not-running handling, missing instance files, unreachable
 servers, one-shot session re-login, HTTP 404/405 fallback to legacy
 `gcloud` deletion, and direct `curl`, `gce-gcs-curl`, and `gce-ssh-curl`
 transports).
+
+## test-list
+
+`test-list/test_test_list.py` runs offline tests for long custom test
+sets and `--test-list` across the appliance and client scripts:
+space/comma `FSTESTEXC` handling, `test-appliance/files/root/boot_utils`
+continuation-file parsing/writing, `gce-load-kernel` kexec and `.deb`
+1792-byte threshold offloading, `gce-xfstests` `--metadata-from-file`
+and 64 KiB limits, `--test-list` parsing/validation/deduplication and
+bash completion, `gce-xfstests ltm` `options.test_list` JSON
+serialization, `gen_results_summary.py` trailer shortening, and
+`kvm-xfstests` `/dev/vdh` upload-disk transport (`fstestapi=1.6`).
 
 ## test-times
 

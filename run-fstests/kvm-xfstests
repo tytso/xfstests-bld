@@ -275,49 +275,6 @@ if test -n "$VIRTFS_SCRATCH_PATH"; then
     fi
 fi
 
-VDH="$ourtmp/kvm-vdh"
-tar -c -f "$VDH" -T /dev/null
-
-if test -z "$NO_ACTION" -a "$UPDATE_XFSTESTS" = "yes"
-then
-    tar -r -f $VDH -C "$DIR/../fstests-bld" xfstests.tar.gz
-fi
-
-if test -z "$NO_ACTION" -a "$UPDATE_EXTRA_TESTS" = "yes"
-then
-    tar -r -f $VDH -C "$ourtmp" extra-tests.tar.gz
-fi
-
-if test -z "$NO_ACTION" -a "$UPDATE_FILES" = "yes"
-then
-    TDIR=$(mktemp -d /tmp/files.XXXXXXXX)
-    if test -z "$TDIR"; then
-	echo "Couldn't create temp directory"
-	exit 1
-    fi
-    (cd "$DIR/../test-appliance"; \
-     tar -X kvm-exclude-files -C files \
-		--owner=root --group=root --mode=go+u-w -cf - . | \
-	 gzip -9n > "$TDIR/files.tar.gz")
-    tar -r -f $VDH -C "$TDIR" files.tar.gz
-    rm -rf "$TDIR"
-fi
-
-if test -n "$MODULES" -a -f "$MODULES"
-then
-    if test -z "$NO_ACTION" ; then
-	tar -r -f $VDH -C $(dirname "$MODULES") \
-	    --transform="s/.*/modules.tar.xz/" $(basename "$MODULES")
-    else
-	echo "Using modules from $MODULES"
-    fi
-fi
-
-truncate -s 256M "$VDH"
-chmod 600 "$VDH"
-
-mkdir -p /tmp/kvm-xfstests-$USER
-
 case "$ARCH" in
     i386|amd64)
 	QEMU_ARCH=x86_64
@@ -356,12 +313,107 @@ if test -n "$VIRTCONSOLE" ; then
     CONARG="console=hvc0 $CONARG"
 fi
 
+KVM_TEST_ARGS_FILE=""
 APPEND_ARG="$QUIET root=$ROOT_DEV $CONARG nokaslr $ARG $EXTRA_ARG"
-APPEND_LEN=$(LC_ALL=C printf '%s' "$APPEND_ARG" | wc -c)
+APPEND_LEN=$(( $(LC_ALL=C printf '%s' "$APPEND_ARG" | wc -c) ))
 if (( APPEND_LEN > 1792 )) ; then
-    echo 1>&2 "Kernel command line too long ($APPEND_LEN bytes; limit 1792 bytes)"
-    exit 1
+    _kvm_fstestset=""
+    _kvm_fstestexc=""
+    _kvm_orig_cmdline=""
+    _kvm_new_tokens=()
+    IFS=$' \t\r\n' read -r -a _kvm_tokens <<< "$ARG"
+    for _tok in "${_kvm_tokens[@]}" ; do
+	case "$_tok" in
+	    fstestset=*)
+		_kvm_fstestset="${_tok#fstestset=}"
+		;;
+	    fstestexc=*)
+		_kvm_fstestexc="${_tok#fstestexc=}"
+		;;
+	    orig_cmdline=*)
+		_kvm_orig_cmdline="${_tok#orig_cmdline=}"
+		;;
+	    fstestapi=*)
+		_api="${_tok#fstestapi=}"
+		_api_maj="${_api%%.*}"
+		_api_min="${_api#*.}"
+		if [[ "$_api_maj" =~ ^[0-9]+$ && "$_api_min" =~ ^[0-9]+$ ]] && \
+			(( _api_maj < 1 || (_api_maj == 1 && _api_min < 6) )) ; then
+		    _kvm_new_tokens+=("fstestapi=1.6")
+		else
+		    _kvm_new_tokens+=("$_tok")
+		fi
+		;;
+	    *)
+		_kvm_new_tokens+=("$_tok")
+		;;
+	esac
+    done
+    _kvm_new_tokens+=("fstestset=-g,needs-newer-appliance" "fstestargs=file")
+    _saved_ifs="$IFS"
+    IFS=' '
+    ARG="${_kvm_new_tokens[*]}"
+    IFS="$_saved_ifs"
+    APPEND_ARG="$QUIET root=$ROOT_DEV $CONARG nokaslr $ARG $EXTRA_ARG"
+    APPEND_LEN=$(( $(LC_ALL=C printf '%s' "$APPEND_ARG" | wc -c) ))
+    if (( APPEND_LEN > 1792 )) ; then
+	echo 1>&2 "Kernel command line too long ($APPEND_LEN bytes; limit 1792 bytes)"
+	exit 1
+    fi
+    KVM_TEST_ARGS_FILE="$ourtmp/test-args"
+    {
+	printf 'fstestset=%s\n' "$_kvm_fstestset"
+	printf 'fstestexc=%s\n' "$_kvm_fstestexc"
+	printf 'orig_cmdline=%s\n' "$_kvm_orig_cmdline"
+    } > "$KVM_TEST_ARGS_FILE"
 fi
+
+VDH="$ourtmp/kvm-vdh"
+tar -c -f "$VDH" -T /dev/null
+
+if test -z "$NO_ACTION" -a "$UPDATE_XFSTESTS" = "yes"
+then
+    tar -r -f $VDH -C "$DIR/../fstests-bld" xfstests.tar.gz
+fi
+
+if test -z "$NO_ACTION" -a "$UPDATE_EXTRA_TESTS" = "yes"
+then
+    tar -r -f $VDH -C "$ourtmp" extra-tests.tar.gz
+fi
+
+if test -z "$NO_ACTION" -a "$UPDATE_FILES" = "yes"
+then
+    TDIR=$(mktemp -d /tmp/files.XXXXXXXX)
+    if test -z "$TDIR"; then
+	echo "Couldn't create temp directory"
+	exit 1
+    fi
+    (cd "$DIR/../test-appliance"; \
+     tar -X kvm-exclude-files -C files \
+		--owner=root --group=root --mode=go+u-w -cf - . | \
+	 gzip -9n > "$TDIR/files.tar.gz")
+    tar -r -f $VDH -C "$TDIR" files.tar.gz
+    rm -rf "$TDIR"
+fi
+
+if test -n "$MODULES" -a -f "$MODULES"
+then
+    if test -z "$NO_ACTION" ; then
+	tar -r -f $VDH -C $(dirname "$MODULES") \
+	    --transform="s/.*/modules.tar.xz/" $(basename "$MODULES")
+    else
+	echo "Using modules from $MODULES"
+    fi
+fi
+
+if test -n "$KVM_TEST_ARGS_FILE" ; then
+    tar -r -f "$VDH" -C "$ourtmp" test-args
+fi
+
+truncate -s 256M "$VDH"
+chmod 600 "$VDH"
+
+mkdir -p /tmp/kvm-xfstests-$USER
 
 $NO_ACTION $IONICE $QEMU -boot order=c $NET \
 	-machine $MACHINE_TYPE,accel=$ACCEL -cpu $CPU_TYPE \

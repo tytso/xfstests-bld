@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -579,7 +580,7 @@ class GceLoadKernelTests(unittest.TestCase):
 def build_client_env(tmp: Path) -> dict[str, object]:
     """Create a hermetic environment with a recording gcloud stub and dummy KVM files."""
     fake_bin = tmp / "bin"
-    fake_bin.mkdir()
+    fake_bin.mkdir(parents=True, exist_ok=True)
     capture_path = tmp / "gcloud-capture.json"
     make_executable(
         fake_bin / "gcloud",
@@ -765,27 +766,6 @@ class GceMetadataAndLimitsTests(unittest.TestCase):
             )
             self.assertNotEqual(res_exc.returncode, 0)
             self.assertIn("Exclude test set too long", res_exc.stderr)
-
-    def test_kvm_rejects_overlong_cmdline_before_vdh_support(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ctx = build_client_env(Path(tmp))
-            tests = [f"generic/{i:03d}" for i in range(1, 101)]
-            res = subprocess.run(
-                [
-                    str(RUN_FSTESTS / "kvm-xfstests"),
-                    "--no-action",
-                    "--kernel", str(ctx["dummy"]),
-                    "--skip-kernel-arch-probe",
-                    "-I", str(ctx["dummy"]),
-                    "-c", "ext4/4k",
-                    *tests,
-                ],
-                env=ctx["env"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("Kernel command line too long", res.stderr)
 
 
 class TestListOptionTests(unittest.TestCase):
@@ -1198,6 +1178,216 @@ class ResultsSummaryShortenTests(unittest.TestCase):
             merged_suite = next(iter(merged))
             props = {p.name: p.value for p in merged_suite.properties()}
             self.assertEqual(props["FSTESTSET"], long_val)
+
+
+class KvmUploadDiskTests(unittest.TestCase):
+    """Verify kvm-xfstests /dev/vdh test-args transport and 1792-byte threshold."""
+
+    def _setup_kvm_env(self, tmp: Path, root_dev: str = "/dev/vda") -> dict[str, object]:
+        ctx = build_client_env(tmp)
+        capture_path = tmp / "qemu-capture.json"
+        make_executable(
+            ctx["fake_bin"] / "qemu-system-x86_64",
+            f'#!/usr/bin/env python3\n'
+            f'import json, os, sys, tarfile, tempfile\n'
+            f'argv = sys.argv[1:]\n'
+            f'append_val = ""\n'
+            f'vdh_path = None\n'
+            f'for i, a in enumerate(argv):\n'
+            f'    if a == "--append" and i + 1 < len(argv):\n'
+            f'        append_val = argv[i + 1]\n'
+            f'    elif a == "-drive" and i + 1 < len(argv):\n'
+            f'        spec = argv[i + 1]\n'
+            f'        for part in spec.split(","):\n'
+            f'            if part.startswith("file="):\n'
+            f'                p = part[5:]\n'
+            f'                if p.endswith("/kvm-vdh"):\n'
+            f'                    vdh_path = p\n'
+            f'members = []\n'
+            f'test_args = None\n'
+            f'if vdh_path and os.path.exists(vdh_path):\n'
+            f'    with tarfile.open(vdh_path, "r:") as tf:\n'
+            f'        members = tf.getnames()\n'
+            f'        if "test-args" in members:\n'
+            f'            test_args = tf.extractfile("test-args").read().decode("utf-8")\n'
+            f'    # Mimic appliance replacing /dev/vdh with /tmp/retdir tar before exit.\n'
+            f'    with tempfile.TemporaryDirectory() as retdir:\n'
+            f'        with open(os.path.join(retdir, "exit_code"), "w", encoding="utf-8") as ef:\n'
+            f'            ef.write("0\\n")\n'
+            f'        with tarfile.open(vdh_path, "w:") as out_tf:\n'
+            f'            out_tf.add(retdir, arcname=".")\n'
+            f'with open({str(capture_path)!r}, "w", encoding="utf-8") as out:\n'
+            f'    json.dump({{"argv": argv, "append": append_val, "vdh_members": members, "test_args": test_args}}, out)\n'
+            f'sys.exit(0)\n',
+        )
+
+        disks_dir = tmp / "disks"
+        disks_dir.mkdir()
+        disk_cfg = []
+        for name in ("VDB", "VDC", "VDD", "VDE", "VDF", "VDG", "VDI", "VDJ"):
+            dp = disks_dir / name.lower()
+            with open(dp, "wb") as fh:
+                os.ftruncate(fh.fileno(), 8 * 1024 * 1024 * 1024)
+            disk_cfg.append(f"{name}={dp}")
+
+        virtfs_dir = tmp / "virtfs"
+        virtfs_dir.mkdir()
+        cfg = (
+            f"KERNEL={ctx['dummy']}\n"
+            f"ROOT_FS={ctx['dummy']}\n"
+            f"ROOT_DEV={root_dev}\n"
+            f"SKIP_LOG=yes\n"
+            f"VIRTFS_PATH={virtfs_dir}\n"
+            + "\n".join(disk_cfg)
+            + "\n"
+        )
+        (ctx["fake_home"] / ".config" / "kvm-xfstests").write_text(cfg, encoding="utf-8")
+        ctx["qemu_capture"] = capture_path
+        return ctx
+
+    def _run_kvm(self, ctx: dict[str, object], *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                str(RUN_FSTESTS / "kvm-xfstests"),
+                "--kernel", str(ctx["dummy"]),
+                "--skip-kernel-arch-probe",
+                "-I", str(ctx["dummy"]),
+                *args,
+            ],
+            env=ctx["env"],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_short_run_unchanged_and_no_test_args_on_vdh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._setup_kvm_env(Path(tmp))
+            res = self._run_kvm(ctx, "-c", "ext4/4k", "-X", "generic/002", "generic/001")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            rec = json.loads(ctx["qemu_capture"].read_text(encoding="utf-8"))
+            tokens = rec["append"].split()
+            self.assertIn("fstestapi=1.5", tokens)
+            self.assertIn("fstestset=generic/001", tokens)
+            self.assertIn("fstestexc=generic/002", tokens)
+            self.assertTrue(any(tok.startswith("orig_cmdline=") for tok in tokens))
+            self.assertNotIn("fstestargs=file", tokens)
+            self.assertNotIn("fstestset=-g,needs-newer-appliance", tokens)
+            self.assertEqual(rec["vdh_members"], [])
+            self.assertIsNone(rec["test_args"])
+
+    def test_exact_1792_vs_1793_byte_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctx = self._setup_kvm_env(t, root_dev="/dev/vda")
+            cfg_path = ctx["fake_home"] / ".config" / "kvm-xfstests"
+            orig_cfg = cfg_path.read_text(encoding="utf-8")
+
+            res0 = self._run_kvm(ctx, "-c", "ext4/4k", "-X", "generic/002", "generic/001")
+            self.assertEqual(res0.returncode, 0, res0.stdout + res0.stderr)
+            base_len = len(json.loads(ctx["qemu_capture"].read_text(encoding="utf-8"))["append"].encode("utf-8"))
+            self.assertLess(base_len, 1792)
+
+            # Exactly 1792 bytes: must stay completely unchanged.
+            pad_1792 = "/dev/vda" + ("x" * (1792 - base_len))
+            cfg_path.write_text(orig_cfg.replace("ROOT_DEV=/dev/vda\n", f"ROOT_DEV={pad_1792}\n"), encoding="utf-8")
+            res_ok = self._run_kvm(ctx, "-c", "ext4/4k", "-X", "generic/002", "generic/001")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            rec_ok = json.loads(ctx["qemu_capture"].read_text(encoding="utf-8"))
+            self.assertEqual(len(rec_ok["append"].encode("utf-8")), 1792)
+            self.assertIn("fstestapi=1.5", rec_ok["append"].split())
+            self.assertNotIn("fstestargs=file", rec_ok["append"].split())
+            self.assertEqual(rec_ok["vdh_members"], [])
+
+            # 1793 bytes: must offload to test-args on /dev/vdh and bump fstestapi=1.6.
+            pad_1793 = "/dev/vda" + ("x" * (1793 - base_len))
+            cfg_path.write_text(orig_cfg.replace("ROOT_DEV=/dev/vda\n", f"ROOT_DEV={pad_1793}\n"), encoding="utf-8")
+            res_over = self._run_kvm(ctx, "-c", "ext4/4k", "-X", "generic/002", "generic/001")
+            self.assertEqual(res_over.returncode, 0, res_over.stdout + res_over.stderr)
+            rec_over = json.loads(ctx["qemu_capture"].read_text(encoding="utf-8"))
+            tokens = rec_over["append"].split()
+            self.assertLessEqual(len(rec_over["append"].encode("utf-8")), 1792)
+            self.assertIn("fstestapi=1.6", tokens)
+            self.assertNotIn("fstestapi=1.5", tokens)
+            self.assertIn("fstestcfg=ext4/4k", tokens)
+            self.assertIn("fstestset=-g,needs-newer-appliance", tokens)
+            self.assertIn("fstestargs=file", tokens)
+            self.assertFalse(any(tok.startswith("fstestexc=") for tok in tokens))
+            self.assertFalse(any(tok.startswith("orig_cmdline=") for tok in tokens))
+            self.assertEqual(rec_over["vdh_members"], ["test-args"])
+            self.assertIn("fstestset=generic/001\n", rec_over["test_args"])
+            self.assertIn("fstestexc=generic/002\n", rec_over["test_args"])
+
+    def test_long_test_list_round_trips_through_vdh_and_boot_utils(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctx = self._setup_kvm_env(t)
+            tests = [f"generic/{i:03d}" for i in range(1, 301)]
+            tl = t / "tests.txt"
+            tl.write_text("\n".join(tests) + "\n", encoding="utf-8")
+
+            # Verify --no-action shows the rewritten --append with marker and API 1.6.
+            res_dry = self._run_kvm(
+                ctx, "--no-action", "-c", "ext4/4k",
+                "-X", "generic/901", "-X", "generic/902",
+                "--test-list", str(tl),
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stdout + res_dry.stderr)
+            self.assertIn("fstestapi=1.6", res_dry.stdout)
+            self.assertIn("fstestset=-g,needs-newer-appliance", res_dry.stdout)
+            self.assertIn("fstestargs=file", res_dry.stdout)
+            self.assertNotIn("generic/300", res_dry.stdout)
+
+            # Verify full invocation writes test-args into /dev/vdh and round-trips via boot_utils.
+            res = self._run_kvm(
+                ctx, "-c", "ext4/4k",
+                "-X", "generic/901", "-X", "generic/902",
+                "--test-list", str(tl),
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            rec = json.loads(ctx["qemu_capture"].read_text(encoding="utf-8"))
+            self.assertLessEqual(len(rec["append"].encode("utf-8")), 1792)
+            self.assertEqual(rec["vdh_members"], ["test-args"])
+            self.assertIsNotNone(rec["test_args"])
+
+            cmdline_file = t / "cmdline"
+            cmdline_file.write_text(rec["append"] + "\n", encoding="utf-8")
+            args_file = t / "test-args"
+            args_file.write_text(rec["test_args"], encoding="utf-8")
+            env_file = t / "test-env"
+            bash = (
+                "set -e\n"
+                f'BOOT_PROC_CMDLINE="{cmdline_file}"\n'
+                f'source "{BOOT_UTILS}"\n'
+                'FSTESTCFG=$(parse fstestcfg | sed -e "s/,/ /g")\n'
+                'FSTESTSET=$(parse fstestset | sed -e "s/,/ /g")\n'
+                'FSTESTEXC=$(parse fstestexc | sed -e "s/,/ /g")\n'
+                'FSTESTAPI=$(parse fstestapi | sed -e "s/\\./ /g")\n'
+                'ORIG_CMDLINE=$(parse orig_cmdline)\n'
+                'FSTESTARGS=$(parse fstestargs)\n'
+                f'load_test_args_file "{args_file}"\n'
+                f'write_test_env "{env_file}"\n'
+            )
+            rb = subprocess.run(["bash", "-c", bash], capture_output=True, text=True)
+            self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+            env_vars = {}
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                k, v = line.split("=", 1)
+                env_vars[k] = v.strip('"')
+            self.assertEqual(env_vars["FSTESTCFG"], "ext4/4k")
+            self.assertEqual(env_vars["FSTESTAPI"], "1 6")
+            self.assertEqual(env_vars["FSTESTSET"], " ".join(tests))
+            self.assertEqual(env_vars["FSTESTEXC"], "generic/901 generic/902")
+            decoded_orig = base64.b64decode(env_vars["ORIG_CMDLINE"]).decode("utf-8")
+            self.assertIn(f"--test-list {tl}", decoded_orig)
+
+    def test_still_over_limit_after_offload_fails_before_qemu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._setup_kvm_env(Path(tmp))
+            huge_extra = "foo=" + ("a" * 1800)
+            res = self._run_kvm(ctx, "-c", "ext4/4k", "-o", huge_extra, "generic/001")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Kernel command line too long", res.stderr)
+            self.assertFalse(ctx["qemu_capture"].exists(), "QEMU must not be invoked when cmdline still exceeds limit")
 
 
 if __name__ == "__main__":

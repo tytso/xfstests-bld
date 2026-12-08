@@ -118,7 +118,13 @@ Tests can be specified using an xfstests group via "-g <group>", via
 one or more specific xfstests subtests (e.g., "generic/068"), or from a
 file via `--test-list <file>` (repeatable; `<dir>/<name>` test names
 separated by newlines, spaces, or commas with `#` comments, no groups or
-wildcards, duplicates dropped, up to 64 KiB total).  The
+wildcards, duplicates dropped, up to 64 KiB total).  When the resulting
+kernel command line exceeds 1792 bytes, `kvm-xfstests` passes the test
+set, exclude list, and original command line in a `test-args` file on
+the `/dev/vdh` upload disk and requests `fstestapi=1.6`; long lists
+therefore require a root image built with continuation-file support
+(API 1.6 or newer), while shorter runs stay compatible with older root
+images.  The
 most common test groups you will use are "auto" which runs all of the
 tests that are suitable for use in an automated test run, and "quick"
 which runs a subset of the tests designed for a fast smoke test.

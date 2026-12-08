@@ -15,7 +15,7 @@ Key variables:
 
 ## Test Scripts
 
-The self-tests consist of build/runtime scripts (`build-kernel`, `appliance`, `ltm-kcs`, `ltm-auto-resume`, `ltm-stop`), standalone offline suites under `appliance-scripts/`, `bash-completion/`, `cfg-list/`, `compare-runs/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-retry/`, `ltm-serial/`, `ltm-sharding/`, `ltm-shutdown/`, `shared-bucket/`, `test-times/`, `xfs-mkfs-config/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
+The self-tests consist of build/runtime scripts (`build-kernel`, `appliance`, `ltm-kcs`, `ltm-auto-resume`, `ltm-stop`), standalone offline suites under `appliance-scripts/`, `bash-completion/`, `cfg-list/`, `compare-runs/`, `curl-relay/`, `group-check/`, `ltm-info/`, `ltm-retry/`, `ltm-serial/`, `ltm-sharding/`, `ltm-shutdown/`, `shared-bucket/`, `test-list/`, `test-times/`, `xfs-mkfs-config/`, and `xunit/`, and a unified offline runner `run-all-offline-tests`:
 
 ### 0. run-all-offline-tests
 Runs all offline self-test suites in `xfstests-bld` without requiring GCE, GCP credentials, built kernels, or external network access.
@@ -116,4 +116,9 @@ Offline self-test suite for `cpp -undef -P` preprocessing of filesystem configur
 Offline self-test suite for `gce-xfstests stop-ltm` and `gce-xfstests stop-kcs`.
 - **Prerequisites**: Python 3 (stdlib only), `bash`, `curl`, `jq`, and `openssl`. No GCP credentials, VMs, or external network access required.
 - **Behavior**: Exercises `POST /shutdown` drain and `--abort` requests, `--wait` instance-deletion polling, not-running instances, missing `.ltm_instance`/`.kcs_instance` files, unreachable servers (error without fallback), one-shot session re-login, HTTP 404/405 fallback to legacy `gcloud` stop commands, `--no-action` and CLI option validation, and direct `curl`, `gce-gcs-curl` + `gce-gcs-relay`, and `gce-ssh-curl` + `fake_ssh.py` transports.
+
+### 18. test-list/test_test_list.py
+Offline self-test suite for long custom test sets and `--test-list` across `boot_utils`, `gce-load-kernel`, `parse_cli`, `gce-xfstests`, `gce-ltm-funcs`, `gen_results_summary.py`, and `kvm-xfstests`.
+- **Prerequisites**: Python 3 (stdlib only), `bash`, and `jq` (plus `junitparser` via `test-appliance/files/usr/lib/python3/dist-packages/`). No GCP credentials, VMs, or network access required.
+- **Behavior**: Exercises comma/space `FSTESTEXC` splitting, `boot_utils` continuation-file reads/writes (up to 64 KiB), `gce-load-kernel` 1792-byte kexec and `.deb` threshold offloading, `gce-xfstests` `--metadata-from-file` and size caps, `--test-list` validation/deduplication/completion, `gce-xfstests ltm` `options.test_list` serialization (including `-d @file` for large payloads), `gen_results_summary.py` text-trailer shortening, and `kvm-xfstests` `/dev/vdh` upload-disk transport (`fstestapi=1.6`) with exact 1792/1793-byte boundary checks.
 
