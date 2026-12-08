@@ -29,7 +29,7 @@ MNTOPTS=$(parse mount_opts)
 DISK_SPEC=$(parse disk_spec)
 PTS_SIZE=$(parse pts_size)
 CMD=$(parse cmd)
-FSTESTEXC=$(parse fstestexc | sed -e 's/\./ /g')
+FSTESTEXC=$(parse fstestexc | sed -e 's/,/ /g')
 FSTEST_ARCHIVE=$(parse fstestarc | sed -e 's/\./ /g')
 NFSSRV=$(parse nfssrv)
 

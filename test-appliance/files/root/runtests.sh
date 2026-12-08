@@ -153,7 +153,7 @@ fi
 cd "$XFSTESTS_DIR"
 
 if test -n "$FSTESTEXC" ; then
-	echo $FSTESTEXC | tr , \\n > /tmp/exclude-tests
+	printf '%s\n' "$FSTESTEXC" | tr ', \t' '\n\n\n' | sed '/^$/d' > /tmp/exclude-tests
 else
 	rm -f /tmp/exclude-tests
 fi
