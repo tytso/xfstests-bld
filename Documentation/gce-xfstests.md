@@ -390,6 +390,16 @@ As with kvm-xfstests, you can also use `gce-xfstests smoke` and
 system regression test.  The command `gce-xfstests help` will provide
 a quick summary of how tests can be run.
 
+To run a custom list of tests from a file, pass `--test-list <file>`
+(which may be repeated and combined with `-g`, `-x`, `-X`, or tests
+named on the command line).  Files contain `<dir>/<name>` test names
+separated by newlines, spaces, or commas; `#` starts a comment, groups
+and wildcards are not accepted, duplicate entries are dropped, and the
+combined test set is capped at 64 KiB.  Long test lists that exceed the
+kernel command line threshold (1792 bytes) are passed to the test kernel
+via a continuation file on the VM's root disk and therefore require a
+test appliance image that supports it.
+
 Group names passed via `-g` and `-x` (including comma-separated lists
 such as `-g quick,rw` and directory-scoped names such as `-g xfs/quick`)
 are validated before a VM is launched.  On direct `gce-xfstests` runs,

@@ -31,7 +31,7 @@ _xfstests_bld_completions() {
 	--kbuild-opts --mkfs-config --new-count --nfssrv --note \
 	--no-collapse --no-group-check --no-insert --no-zero \
 	--no-punch --primary_fstype --skip-kernel-arch-probe \
-	--soak-duration"
+	--soak-duration --test-list"
     vm_long_opts="--arch --arm64 --blktests --i386 --machtype --modules \
 	--no-action --stress-mem --stress-opts --testrunid \
 	--update-files --update-xfstests --update-xfstests-tar"
@@ -291,7 +291,7 @@ _xfstests_bld_completions() {
                     COMPREPLY=( $(compgen -W "none writethrough writeback directsync unsafe" -- ${cur}) )
                     return 0
                     ;;
-                --kernel|--initrd|--modules|--config|-I)
+                --kernel|--initrd|--modules|--config|--test-list|-I)
                     COMPREPLY=( $(compgen -f -- ${cur}) )
                     return 0
                     ;;

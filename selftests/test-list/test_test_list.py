@@ -788,5 +788,182 @@ class GceMetadataAndLimitsTests(unittest.TestCase):
             self.assertIn("Kernel command line too long", res.stderr)
 
 
+class TestListOptionTests(unittest.TestCase):
+    """Verify --test-list parsing, validation, deduplication, and completion."""
+
+    def _gce_no_action(self, ctx: dict[str, object], *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                str(RUN_FSTESTS / "gce-xfstests"),
+                "--no-action",
+                "--skip-kernel-arch-probe",
+                "--kernel", "gs://test-bucket/bzImage",
+                "--machtype", "e2-standard-2",
+                *args,
+            ],
+            env=ctx["env"],
+            capture_output=True,
+            text=True,
+        )
+
+    def _kvm_no_action(self, ctx: dict[str, object], *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                str(RUN_FSTESTS / "kvm-xfstests"),
+                "--no-action",
+                "--kernel", str(ctx["dummy"]),
+                "--skip-kernel-arch-probe",
+                "-I", str(ctx["dummy"]),
+                *args,
+            ],
+            env=ctx["env"],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_comments_commas_duplicates_and_combining(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctx = build_client_env(t)
+            f1 = t / "list1.txt"
+            f1.write_text(
+                "# header comment\n"
+                "\n"
+                "generic/001, generic/002 # inline comment\r\n"
+                "ext4/001  generic/001\n",
+                encoding="utf-8",
+            )
+            f2 = t / "list2.txt"
+            f2.write_text("ext4/001,xfs/003,\n", encoding="utf-8")
+
+            res_gce = self._gce_no_action(
+                ctx,
+                "-c", "ext4/4k",
+                "-g", "quick",
+                "-x", "deprecated",
+                "--test-list", str(f1),
+                "--test-list", str(f2),
+                "generic/010",
+            )
+            self.assertEqual(res_gce.returncode, 0, res_gce.stdout + res_gce.stderr)
+            self.assertIn(
+                "fstestset=-g,quick,-x,deprecated,generic/010,generic/001,generic/002,ext4/001,xfs/003",
+                res_gce.stdout,
+            )
+
+            res_kvm = self._kvm_no_action(
+                ctx,
+                "-c", "ext4/4k",
+                "--test-list", str(f1),
+            )
+            self.assertEqual(res_kvm.returncode, 0, res_kvm.stdout + res_kvm.stderr)
+            self.assertIn("fstestset=generic/001,generic/002,ext4/001", res_kvm.stdout)
+
+    def test_blktests_after_test_list_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctx = build_client_env(t)
+            bf = t / "blk.txt"
+            bf.write_text("block/001 nvmeof-mp/002\n", encoding="utf-8")
+            res = self._gce_no_action(ctx, "--test-list", str(bf), "--blktests")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("fstestset=block/001,nvmeof-mp/002", res.stdout)
+
+    def test_invalid_entries_report_file_and_line(self):
+        bad_cases = [
+            ("generic/001\n-g\n", 2),
+            ("generic/001\n\nquick\n", 3),
+            ("generic/*\n", 1),
+            ("xfs/???\n", 1),
+            ("bogus/001\n", 1),
+            ("ext4foo/001\n", 1),
+            ("generic/..\n", 1),
+            ("generic/001/extra\n", 1),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctx = build_client_env(t)
+            for idx, (content, lineno) in enumerate(bad_cases):
+                with self.subTest(content=content.strip()):
+                    p = t / f"bad-{idx}.txt"
+                    p.write_text(content, encoding="utf-8")
+                    res = self._gce_no_action(ctx, "-c", "ext4/4k", "--test-list", str(p))
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(f"{p}:{lineno}", res.stderr)
+
+    def test_missing_empty_directory_and_oversize_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctx = build_client_env(t)
+
+            res_missing = self._gce_no_action(ctx, "-c", "ext4/4k", "--test-list", str(t / "nope.txt"))
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn("not found", res_missing.stderr)
+
+            empty = t / "empty.txt"
+            empty.write_text("# only comments\n   \n", encoding="utf-8")
+            res_empty = self._gce_no_action(ctx, "-c", "ext4/4k", "--test-list", str(empty))
+            self.assertNotEqual(res_empty.returncode, 0)
+            self.assertIn("contains no tests", res_empty.stderr)
+
+            res_dir = self._gce_no_action(ctx, "-c", "ext4/4k", "--test-list", str(t))
+            self.assertNotEqual(res_dir.returncode, 0)
+            self.assertIn("directory", res_dir.stderr)
+
+            huge = t / "huge.txt"
+            huge.write_text(
+                "\n".join(f"generic/{i:04d}" for i in range(1, 5101)) + "\n",
+                encoding="utf-8",
+            )
+            res_huge = self._gce_no_action(ctx, "-c", "ext4/4k", "--test-list", str(huge))
+            self.assertNotEqual(res_huge.returncode, 0)
+            self.assertIn("Test list too long", res_huge.stderr)
+
+    def test_long_test_list_triggers_gce_metadata_from_file_with_short_orig_cmdline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctx = build_client_env(t)
+            big = t / "big.txt"
+            tests = [f"generic/{i:04d}" for i in range(1, 801)]
+            big.write_text("\n".join(tests) + "\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [
+                    str(RUN_FSTESTS / "gce-xfstests"),
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "--machtype", "e2-standard-2",
+                    "-c", "ext4/4k",
+                    "--test-list", str(big),
+                ],
+                env=ctx["env"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            rec = json.loads(ctx["capture"].read_text(encoding="utf-8"))
+            self.assertIn("--metadata-from-file", rec["argv"])
+            self.assertEqual(rec["files"]["fstestset"]["content"], ",".join(tests))
+            decoded = base64.b64decode(rec["files"]["orig_cmdline"]["content"]).decode("utf-8")
+            self.assertIn(f"--test-list {big}", decoded)
+            self.assertNotIn("generic/0800", decoded)
+
+    def test_bash_completion_for_test_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "my-tests.txt").write_text("generic/001\n", encoding="utf-8")
+            bash = (
+                f'cd "{t}"\n'
+                f'source "{RUN_FSTESTS / "bash-completion"}"\n'
+                'COMP_WORDS=(gce-xfstests --test-list my-)\n'
+                'COMP_CWORD=2\n'
+                'COMPREPLY=()\n'
+                '_xfstests_bld_completions 2>/dev/null\n'
+                'printf "%s\\n" "${COMPREPLY[@]}"\n'
+            )
+            res = subprocess.run(["bash", "-c", bash], capture_output=True, text=True, check=True)
+            self.assertEqual(res.stdout.splitlines(), ["my-tests.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()

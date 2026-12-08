@@ -15,6 +15,8 @@ MAX_SHARDS=
 NO_GROUP_CHECK=
 GROUP_ARGS=()
 XGROUP_ARGS=()
+TEST_LIST_FILES=()
+TEST_LIST_ITEMS=()
 
 ourtmp=$(mktemp --tmpdir --directory xfstests-cli.XXXXXXXX)
 done_cleanup=false
@@ -72,6 +74,8 @@ print_help ()
     fi
     echo "	-x group	- Exclude group of tests from running"
     echo "	-X test		- Exclude test from running"
+    echo "	--test-list file"
+    echo "			- Read additional test names from file (may be repeated)"
     echo "	--no-group-check"
     echo "			- Skip checking -g/-x group names against known groups"
     echo "	--kernel file	- Boot the specified kernel"
@@ -187,6 +191,119 @@ validate_test_name()
 		;;
 	esac
     fi
+}
+
+validate_test_list_name()
+{
+    local name="$1"
+    local file="$2"
+    local lineno="$3"
+    local LC_ALL=C
+    local re='^[A-Za-z0-9][A-Za-z0-9_.+-]*/[A-Za-z0-9][A-Za-z0-9_.+-]*$'
+    local dir
+
+    if [[ ! "$name" =~ $re ]] || [[ "$name" == *..* ]] ; then
+	echo 1>&2 "Invalid test name '$name' in $file:$lineno: expected <dir>/<name> without groups or wildcards"
+	exit_code=1
+	exit 1
+    fi
+    dir="${name%%/*}"
+    if test -z "$DO_BLKTESTS" ; then
+	case "$dir" in
+	    btrfs|ceph|cifs|ext4|f2fs|generic|nfs|ocfs2|overlay|perf|shared|udf|xfs|selftest) ;;
+	    *)
+		echo 1>&2 "Invalid xfstests test name '$name' in $file:$lineno"
+		exit_code=1
+		exit 1
+		;;
+	esac
+    else
+	case "$dir" in
+	    block|loop|meta|nbd|nvme|nvmeof-mp|scsi|srp) ;;
+	    *)
+		echo 1>&2 "Invalid blktests test name '$name' in $file:$lineno"
+		exit_code=1
+		exit 1
+		;;
+	esac
+    fi
+}
+
+load_test_list_files()
+{
+    local f line tok lineno file_count list_bytes=0
+    local -a words
+    local -A seen=()
+
+    if (( ${#TEST_LIST_FILES[@]} == 0 )) ; then
+	return 0
+    fi
+
+    for f in "${TEST_LIST_FILES[@]}" ; do
+	if test -z "$f" ; then
+	    echo 1>&2 "Invalid --test-list: file path must not be empty"
+	    exit_code=1
+	    exit 1
+	fi
+	if test -n "$RUN_ON_LTM" ; then
+	    case "$f" in
+		*[[:space:][:cntrl:]]*)
+		    echo 1>&2 "Invalid --test-list path '$f': path must not contain whitespace or control characters with ltm"
+		    exit_code=1
+		    exit 1
+		    ;;
+	    esac
+	fi
+	if test ! -e "$f" ; then
+	    echo 1>&2 "Test list file not found: $f"
+	    exit_code=1
+	    exit 1
+	fi
+	if test -d "$f" ; then
+	    echo 1>&2 "Test list path is a directory: $f"
+	    exit_code=1
+	    exit 1
+	fi
+	if test ! -r "$f" ; then
+	    echo 1>&2 "Test list file is not readable: $f"
+	    exit_code=1
+	    exit 1
+	fi
+
+	lineno=0
+	file_count=0
+	while IFS= read -r line || test -n "$line" ; do
+	    (( lineno++ ))
+	    line="${line%%#*}"
+	    line="${line//,/ }"
+	    IFS=$' \t\r' read -r -a words <<< "$line"
+	    for tok in "${words[@]}" ; do
+		validate_test_list_name "$tok" "$f" "$lineno"
+		(( file_count++ ))
+		if test -z "${seen[$tok]+x}" ; then
+		    seen["$tok"]=1
+		    if (( list_bytes > 0 )) ; then
+			(( list_bytes += 1 + ${#tok} ))
+		    else
+			(( list_bytes += ${#tok} ))
+		    fi
+		    if (( list_bytes > 65536 )) ; then
+			echo 1>&2 "Test list too long (exceeds 65536 bytes) at $f:$lineno"
+			exit_code=1
+			exit 1
+		    fi
+		    TEST_LIST_ITEMS+=("$tok")
+		    FSTESTSET="$FSTESTSET,$tok"
+		fi
+	    done
+	done < "$f"
+
+	if (( file_count == 0 )) ; then
+	    echo 1>&2 "Test list file '$f' contains no tests"
+	    exit_code=1
+	    exit 1
+	fi
+    done
 }
 
 append_group_arg()
@@ -997,6 +1114,7 @@ soak-duration:
 stall-gate:
 stress-mem:
 stress-opts:
+test-list:
 testrunid:
 unwatch:
 update-files
@@ -1611,6 +1729,9 @@ while (( $# >= 1 )); do
 	--no-group-check)
 	    NO_GROUP_CHECK=yes
 	    ;;
+	--test-list) shift
+	    TEST_LIST_FILES+=("$1")
+	    ;;
 	--stall-gate) shift
 	    supported_flavors gce
 	    validate_stall_gate "$1" "--stall-gate"
@@ -1768,6 +1889,8 @@ if test -n "$DO_SMOKE" ; then
 	FSTESTCFG="$PRIMARY_FSTYPE/default"
     fi
 fi
+
+load_test_list_files
 
 if test -z "$FSTESTCFG" ; then
     FSTESTCFG=all

@@ -114,8 +114,11 @@ in `.list` files that should not trigger when the target kernel version is
 unknown (such as LTM runs with `--kernel none`), guard with
 `#if defined(LINUX_VERSION_CODE) && LINUX_VERSION_CODE < KERNEL_VERSION(...)`.
 
-Tests can be specified using an xfstests group via "-g <group>", or
-via one or more specific xfstests subtests (e.g., "generic/068").  The
+Tests can be specified using an xfstests group via "-g <group>", via
+one or more specific xfstests subtests (e.g., "generic/068"), or from a
+file via `--test-list <file>` (repeatable; `<dir>/<name>` test names
+separated by newlines, spaces, or commas with `#` comments, no groups or
+wildcards, duplicates dropped, up to 64 KiB total).  The
 most common test groups you will use are "auto" which runs all of the
 tests that are suitable for use in an automated test run, and "quick"
 which runs a subset of the tests designed for a fast smoke test.
