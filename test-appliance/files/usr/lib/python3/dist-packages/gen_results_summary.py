@@ -381,10 +381,29 @@ def print_summary(out_f, testsuite, verbose, test_dir_warnings=None):
 
     return Stats
 
-def print_property_line(out_f, props, key):
+MAX_PROPERTY_LINE_LEN = 400
+PREVIEW_TOKEN_COUNT = 5
+
+def shorten_property_list(value, max_len=MAX_PROPERTY_LINE_LEN,
+                          preview_items=PREVIEW_TOKEN_COUNT):
+    """Shorten a long space-separated list property for human-readable reports."""
+    if len(value) <= max_len:
+        return value
+    tokens = value.split()
+    if len(tokens) > preview_items:
+        preview = ' '.join(tokens[:preview_items])
+        if len(preview) > max_len:
+            preview = preview[:max_len]
+        remaining = len(tokens) - preview_items
+        return '%s ... (%d more, %d total)' % (preview, remaining, len(tokens))
+    return '%s ... (%d chars total)' % (value[:max_len], len(value))
+
+def print_property_line(out_f, props, key, shorten=False):
     """Print a line containing the given property."""
     value = get_property(props, key)
     if value is not None and value != "":
+        if shorten:
+            value = shorten_property_list(value)
         out_f.write('%-10s %s\n' % (key + ':', value))
 
 def print_properties(out_f, props, key):
@@ -409,8 +428,8 @@ def print_trailer(out_f, props):
     print_property_line(out_f, props, 'FSTESTPRJ')
     print_properties(out_f, props, 'FSTESTVER')
     print_property_line(out_f, props, 'FSTESTCFG')
-    print_property_line(out_f, props, 'FSTESTSET')
-    print_property_line(out_f, props, 'FSTESTEXC')
+    print_property_line(out_f, props, 'FSTESTSET', shorten=True)
+    print_property_line(out_f, props, 'FSTESTEXC', shorten=True)
     print_property_line(out_f, props, 'FSTESTOPT')
     print_property_line(out_f, props, 'GCE ID')
 

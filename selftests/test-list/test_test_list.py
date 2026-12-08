@@ -1143,5 +1143,62 @@ class LtmTestListRequestTests(unittest.TestCase):
             self.assertEqual(payload["options"]["test_list"], names)
 
 
+class ResultsSummaryShortenTests(unittest.TestCase):
+    """Verify gen_results_summary shortens long FSTESTSET/FSTESTEXC in text trailers."""
+
+    def test_short_unchanged_and_long_shortened_preserving_xml(self):
+        sys.path.insert(0, str(DIST_PACKAGES))
+        try:
+            import gen_results_summary
+            from junitparser import JUnitXml, Property, TestCase, TestSuite
+        finally:
+            if sys.path and sys.path[0] == str(DIST_PACKAGES):
+                sys.path.pop(0)
+
+        short_val = "generic/001 generic/002 generic/003"
+        self.assertEqual(gen_results_summary.shorten_property_list(short_val), short_val)
+
+        long_tests = [f"generic/{i:03d}" for i in range(1, 201)]
+        long_val = " ".join(long_tests)
+        self.assertGreater(len(long_val), gen_results_summary.MAX_PROPERTY_LINE_LEN)
+        shortened = gen_results_summary.shorten_property_list(long_val)
+        self.assertEqual(
+            shortened,
+            "generic/001 generic/002 generic/003 generic/004 generic/005 ... (195 more, 200 total)",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg_dir = t / "ext4" / "results-4k"
+            cfg_dir.mkdir(parents=True)
+            ts = TestSuite("xfstests")
+            ts.hostname = "test-vm"
+            ts.timestamp = "2026-12-07T00:00:00+0000"
+            ts.add_property("TESTCFG", "ext4/4k")
+            ts.add_property("FSTESTSET", long_val)
+            ts.add_property("FSTESTEXC", long_val)
+            tc = TestCase("generic/001", "xfstests.global", 1.0)
+            ts.add_testcase(tc)
+            ts.write(str(cfg_dir / "results.xml"))
+
+            report_path = t / "report"
+            merged_path = t / "merged.xml"
+            gen_results_summary.gen_results_summary(
+                str(t),
+                output_fn=str(report_path),
+                merge_fn=str(merged_path),
+            )
+            rep = report_path.read_text(encoding="utf-8")
+            self.assertIn(f"FSTESTSET: {shortened}", rep)
+            self.assertIn(f"FSTESTEXC: {shortened}", rep)
+            self.assertNotIn("generic/200", rep)
+
+            # Merged XML retains the full unshortened property.
+            merged = JUnitXml.fromfile(str(merged_path))
+            merged_suite = next(iter(merged))
+            props = {p.name: p.value for p in merged_suite.properties()}
+            self.assertEqual(props["FSTESTSET"], long_val)
+
+
 if __name__ == "__main__":
     unittest.main()
