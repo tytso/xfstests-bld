@@ -3,6 +3,7 @@ package check
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -498,6 +499,72 @@ func TestValidateRequestID(t *testing.T) {
 		if err := ValidateRequestID(invalid); err == nil {
 			t.Errorf("expected ValidateRequestID(%q) to fail, got nil", invalid)
 		}
+	}
+}
+
+func TestValidateTestNameAndList(t *testing.T) {
+	for _, valid := range []string{
+		"generic/001",
+		"ext4/042",
+		"xfs/500",
+		"btrfs/123",
+		"selftest/005",
+		"overlay/001",
+		"shared/002",
+	} {
+		if err := ValidateTestName(valid); err != nil {
+			t.Errorf("ValidateTestName(%q) unexpected error: %v", valid, err)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		"quick",
+		"-g",
+		"generic/*",
+		"xfs/???",
+		"generic/..",
+		"generic/../001",
+		"generic/001/extra",
+		"bogus/001",
+		"ext4foo/001",
+		"block/001",
+		"generic/001;rm",
+		"generic/001\n",
+		"/001",
+		"generic/",
+	} {
+		if err := ValidateTestName(invalid); err == nil {
+			t.Errorf("expected ValidateTestName(%q) to fail, got nil", invalid)
+		}
+	}
+
+	if err := ValidateTestList(nil); err != nil {
+		t.Errorf("ValidateTestList(nil) unexpected error: %v", err)
+	}
+	if err := ValidateTestList([]string{"generic/001", "ext4/002"}); err != nil {
+		t.Errorf("ValidateTestList valid list unexpected error: %v", err)
+	}
+	if err := ValidateTestList([]string{"generic/001", "bogus/002"}); err == nil {
+		t.Errorf("ValidateTestList expected error for bad entry, got nil")
+	}
+
+	// Exact 65536-byte boundary vs 65537 bytes.
+	// 5041 * 13 - 1 = 65532 bytes; adding ",a" is invalid, so pad with a
+	// final entry whose length lands on 65536 vs 65537.
+	base := make([]string, 0, 5042)
+	for i := 0; i < 5040; i++ {
+		base = append(base, fmt.Sprintf("generic/%04d", i))
+	}
+	// 5040 entries of len 12 + 5039 commas = 65519 bytes.
+	// Remaining for "," + last entry = 65536 - 65519 = 17 => len 16 ("ext4/" + 11 chars).
+	exact := append(append([]string(nil), base...), "ext4/12345678901")
+	if err := ValidateTestList(exact); err != nil {
+		t.Errorf("ValidateTestList exact 65536 bytes failed: %v", err)
+	}
+	over := append(append([]string(nil), base...), "ext4/123456789012")
+	if err := ValidateTestList(over); err == nil {
+		t.Errorf("ValidateTestList 65537 bytes expected error, got nil")
 	}
 }
 

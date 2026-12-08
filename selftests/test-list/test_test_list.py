@@ -965,5 +965,183 @@ class TestListOptionTests(unittest.TestCase):
             self.assertEqual(res.stdout.splitlines(), ["my-tests.txt"])
 
 
+class LtmTestListRequestTests(unittest.TestCase):
+    """Verify gce-xfstests ltm serializes options.test_list and enforces LTM path rules."""
+
+    def _setup_ltm_env(self, tmp: Path) -> tuple[Path, Path, Path, dict[str, str]]:
+        fake_run = tmp / "run-fstests"
+        fake_run.mkdir()
+        for entry in ("gce-xfstests", "config.common", "config.gce", "util"):
+            os.symlink(RUN_FSTESTS / entry, fake_run / entry)
+        os.symlink(REPO_ROOT / "test-appliance", tmp / "test-appliance")
+
+        capture_file = tmp / "ltm-req.json"
+        capture_meta = tmp / "ltm-meta.json"
+        fake_curl = tmp / "fake-curl"
+        make_executable(
+            fake_curl,
+            f'#!/usr/bin/env python3\n'
+            f'import json, os, sys\n'
+            f'argv = sys.argv[1:]\n'
+            f'url = argv[-1]\n'
+            f'data = ""\n'
+            f'data_from_file = None\n'
+            f'for i, a in enumerate(argv):\n'
+            f'    if a == "-d" and i + 1 < len(argv):\n'
+            f'        val = argv[i + 1]\n'
+            f'        if val.startswith("@"):\n'
+            f'            data_from_file = val[1:]\n'
+            f'            with open(data_from_file, "r", encoding="utf-8") as fh:\n'
+            f'                data = fh.read()\n'
+            f'        else:\n'
+            f'            data = val\n'
+            f'if url.endswith("/login"):\n'
+            f'    print(json.dumps({{"status": True, "msg": "ok"}}))\n'
+            f'else:\n'
+            f'    with open({str(capture_file)!r}, "w", encoding="utf-8") as fh:\n'
+            f'        fh.write(data)\n'
+            f'    with open({str(capture_meta)!r}, "w", encoding="utf-8") as fh:\n'
+            f'        json.dump({{"data_from_file": data_from_file}}, fh)\n'
+            f'    print(json.dumps({{"status": True, "testID": "20261207000000", "msg": "Launching tests"}}))\n',
+        )
+
+        # Fake LTM instance, cert, and cookie so login is skipped cleanly.
+        cert_file = fake_run / ".gce_xfstests_cert_testproj.pem"
+        cert_file.write_text("DUMMY CERT\n", encoding="utf-8")
+        (fake_run / ".ltm_instance_testproj").write_text(
+            'GCE_LTM_EXT_IP=127.0.0.1\n'
+            f'GCE_LTM_SERVER_CERT="{cert_file}"\n',
+            encoding="utf-8",
+        )
+        (fake_run / ".ltm_cookie_testproj").write_text(
+            "a.testproj.gce-xfstests\tFALSE\t/\tTRUE\t0\tsession\tval\n",
+            encoding="utf-8",
+        )
+
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir()
+        make_executable(fake_bin / "gcloud", "#!/bin/bash\nexit 0\n")
+
+        fake_home = tmp / "home"
+        cfg_dir = fake_home / ".config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "gce-xfstests").write_text(
+            "GS_BUCKET=test-bucket\n"
+            "GCE_PROJECT=testproj\n"
+            "GCE_ZONE=us-central1-c\n"
+            "GCE_KERNEL=gs://test-bucket/bzImage\n"
+            f"GCE_CURL={fake_curl}\n",
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(fake_home),
+            "PATH": f"{fake_bin}:{env.get('PATH', '')}",
+            "GCE_XFSTESTS_DIR": str(fake_run),
+            "SKIP_GS_CONFIG_UPDATE": "yes",
+            "GCE_NO_NETWORK_PROBES": "yes",
+        })
+        env.pop("XFSTESTS_CONFIG", None)
+        return fake_run, capture_file, capture_meta, env
+
+    def test_ltm_request_includes_test_list_and_omits_when_unused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_run, capture_file, capture_meta, env = self._setup_ltm_env(t)
+            tl = t / "failed.txt"
+            tl.write_text("# comment\ngeneric/001, ext4/002\ngeneric/001\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [
+                    str(fake_run / "gce-xfstests"),
+                    "ltm",
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "-c", "ext4/4k",
+                    "--test-list", str(tl),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            payload = json.loads(capture_file.read_text(encoding="utf-8"))
+            self.assertEqual(payload["options"]["test_list"], ["generic/001", "ext4/002"])
+            decoded = base64.b64decode(payload["orig_cmdline"]).decode("utf-8")
+            self.assertIn(f"--test-list {tl}", decoded)
+
+            # Without --test-list, options.test_list must be absent.
+            capture_file.unlink()
+            res2 = subprocess.run(
+                [
+                    str(fake_run / "gce-xfstests"),
+                    "ltm",
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "-c", "ext4/4k",
+                    "generic/001",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            payload2 = json.loads(capture_file.read_text(encoding="utf-8"))
+            self.assertNotIn("test_list", payload2.get("options", {}))
+
+    def test_ltm_rejects_whitespace_in_test_list_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_run, _, _, env = self._setup_ltm_env(t)
+            bad = t / "my failed tests.txt"
+            bad.write_text("generic/001\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [
+                    str(fake_run / "gce-xfstests"),
+                    "ltm",
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "-c", "ext4/4k",
+                    "--test-list", str(bad),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("whitespace", res.stderr)
+
+    def test_ltm_large_test_list_uses_data_file_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_run, capture_file, capture_meta, env = self._setup_ltm_env(t)
+            # 5000 entries -> ~65000 bytes comma-joined, ~75000 bytes JSON array (> 65536).
+            names = [f"generic/{i:04d}" for i in range(1, 5001)]
+            big = t / "big.txt"
+            big.write_text("\n".join(names) + "\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [
+                    str(fake_run / "gce-xfstests"),
+                    "ltm",
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "-c", "ext4/4k",
+                    "--test-list", str(big),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            meta = json.loads(capture_meta.read_text(encoding="utf-8"))
+            self.assertIsNotNone(meta["data_from_file"])
+            self.assertFalse(Path(meta["data_from_file"]).exists(), "payload temp file leaked")
+            payload = json.loads(capture_file.read_text(encoding="utf-8"))
+            self.assertEqual(payload["options"]["test_list"], names)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -455,5 +456,34 @@ func TestBisectorInfoProgressAndHistoryCopy(t *testing.T) {
 	b.recordStepResult(server.Pass)
 	if got := b.Info().Tests[2].Status; got != "error" {
 		t.Fatalf("second recordStepResult overwrote resolved status with %q", got)
+	}
+}
+
+func TestBisectorPreservesTestListAcrossSteps(t *testing.T) {
+	b := newTestBisector(t, "20261207120000", time.Now())
+	defer b.Clean()
+
+	b.testRequest = server.TaskRequest{
+		CmdLine: "bHRtIC1jIGV4dDQvNGsgLS10ZXN0LWxpc3QgZmFpbGVkLnR4dA==",
+		Options: &server.UserOptions{
+			GitRepo:  "https://github.com/tytso/ext4.git",
+			TestList: []string{"generic/001", "ext4/002"},
+		},
+		ExtraOptions: &server.InternalOptions{
+			TestID:    b.testID,
+			Requester: server.LTMBisectStart,
+		},
+	}
+
+	raw, err := json.Marshal(b.testRequest)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var decoded server.TaskRequest
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if len(decoded.Options.TestList) != 2 || decoded.Options.TestList[0] != "generic/001" || decoded.Options.TestList[1] != "ext4/002" {
+		t.Fatalf("KCS TaskRequest round-trip lost TestList: %+v", decoded.Options)
 	}
 }

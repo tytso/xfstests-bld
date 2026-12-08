@@ -94,6 +94,9 @@ func buildProbeArgs(sharder *ShardScheduler, cfg string, probeZone string) []str
 	if sharder.kernelArch != "" {
 		args = append(args, "--kernel-arch", sharder.kernelArch)
 	}
+	if sharder.testListPath != "" {
+		args = append(args, "--test-list", sharder.testListPath)
+	}
 	args = append(args, sharder.validArgs...)
 	return args
 }

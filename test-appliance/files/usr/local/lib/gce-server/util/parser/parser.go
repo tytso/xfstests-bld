@@ -69,6 +69,7 @@ var invalidOpts = []string{
 	"--monitor-timeout",
 	"--stall-gate",
 	"--max-shards",
+	"--test-list",
 }
 
 /*
@@ -111,6 +112,27 @@ func CmdWithOptions(cmdLine string, opts Options) ([]string, map[string][]string
 		return []string{}, make(map[string][]string), err
 	}
 	return newArgs, configs, nil
+}
+
+// HasTestListOption reports whether cmdLine contains a --test-list option
+// (either "--test-list <path>" or "--test-list=<path>").
+func HasTestListOption(cmdLine string) bool {
+	args := strings.Fields(cmdLine)
+	optDict := NewSet(invalidOpts)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--test-list" || strings.HasPrefix(arg, "--test-list=") {
+			return true
+		}
+		if valueTakingOpts[arg] || optDict.Contain(arg) || arg == "-n" || arg == "-r" || arg == "--machtype" {
+			i++
+			continue
+		}
+	}
+	return false
 }
 
 // ValidateCmdLine validates that a decoded command line contains well-formed

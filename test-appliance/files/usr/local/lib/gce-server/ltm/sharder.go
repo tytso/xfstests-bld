@@ -104,6 +104,8 @@ type ShardScheduler struct {
 
 	validArgs           []string
 	configs             []string
+	testList            []string
+	testListPath        string
 	gce                 *gcp.Service
 	gceShardingOverride shardingGCEClient
 	quotaLedgerOverride *quotaLedger
@@ -171,6 +173,11 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 				return nil, fmt.Errorf("invalid max_shards: %w", err)
 			}
 		}
+		if len(c.Options.TestList) > 0 {
+			if err := check.ValidateTestList(c.Options.TestList); err != nil {
+				return nil, fmt.Errorf("invalid test_list: %w", err)
+			}
+		}
 		for _, addr := range []string{c.Options.ReportEmail, c.Options.ReportFailEmail, c.Options.JunitEmail} {
 			if addr != "" {
 				if err := check.ValidateEmailList(addr); err != nil {
@@ -216,6 +223,9 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 
 	origCmd, err := parser.DecodeCmd(c.CmdLine)
 	check.Panic(err, log, "Failed to decode cmdline")
+	if parser.HasTestListOption(origCmd) && (c.Options == nil || len(c.Options.TestList) == 0) {
+		return nil, fmt.Errorf("invalid test_list: --test-list specified in orig_cmdline but test_list option is empty")
+	}
 
 	// assume a zone looks like us-central1-f and a region looks like us-central1
 	// syntax might change in the future so should add support to query for it
@@ -271,6 +281,8 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 		logFile: logFile,
 		aggDir:  fmt.Sprintf("%sresults-%s-%s/", logDir, server.LTMUserName, testID),
 		aggFile: fmt.Sprintf("%sresults.%s-%s", logDir, server.LTMUserName, testID),
+
+		testList: append([]string(nil), c.Options.TestList...),
 	}
 
 	if _, err := gcp.GceConfig().Get("GCE_LTM_KEEP_DEAD_VM"); err == nil {
@@ -309,6 +321,11 @@ func NewShardScheduler(c server.TaskRequest, testID string) (*ShardScheduler, er
 	if c.Options.MaxShards != nil {
 		sharder.maxShards = *c.Options.MaxShards
 		sharder.log.WithField("MaxShards", sharder.maxShards).Info("Using max_shards cap")
+	}
+
+	if err := sharder.writeTestListFile(); err != nil {
+		log.WithError(err).Error("Failed to write test-list file")
+		return nil, err
 	}
 
 	if err := sharder.resolveKernelAndConfigs(); err != nil {
@@ -593,6 +610,22 @@ func (sharder *ShardScheduler) effectiveArch() string {
 		return sharder.arch
 	}
 	return ""
+}
+
+// writeTestListFile persists the request's custom test list to a per-run
+// file under logDir so both resource probes and shard launches can pass
+// --test-list to gce-xfstests.
+func (sharder *ShardScheduler) writeTestListFile() error {
+	if len(sharder.testList) == 0 {
+		return nil
+	}
+	path := sharder.logDir + "test-list"
+	content := strings.Join(sharder.testList, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		return fmt.Errorf("failed to write test-list file: %w", err)
+	}
+	sharder.testListPath = path
+	return nil
 }
 
 // resolveKernelAndConfigs fetches kernel metadata before expanding config
@@ -997,6 +1030,11 @@ func (sharder *ShardScheduler) createInfo() {
 				check.NoError(err, sharder.log, "Failed to copy shard cmdlog")
 			}
 		}
+	}
+
+	if sharder.testListPath != "" && check.FileExists(sharder.testListPath) {
+		err = check.CopyFile(ltmLogDir+"test-list", sharder.testListPath)
+		check.NoError(err, sharder.log, "Failed to copy test-list")
 	}
 
 	sharder.log.Info("Finished creating ltm-info")

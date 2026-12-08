@@ -348,3 +348,46 @@ func TestCmdOfflineValidationAndSanitization(t *testing.T) {
 		}
 	}
 }
+
+func TestTestListOptionStrippingAndDetection(t *testing.T) {
+	restore := SetXfsPath(setupFakeXfsRoot(t))
+	defer restore()
+
+	args1, cfgs1, err := Cmd("ltm -c ext4/4k --test-list failed.txt -g quick")
+	if err != nil {
+		t.Fatalf("Cmd with --test-list failed: %v", err)
+	}
+	if !reflect.DeepEqual(args1, []string{"-g", "quick"}) {
+		t.Errorf("args1 = %v, want [-g quick]", args1)
+	}
+	if !reflect.DeepEqual(cfgs1, map[string][]string{"ext4": {"4k"}}) {
+		t.Errorf("cfgs1 = %v, want ext4:[4k]", cfgs1)
+	}
+
+	args2, _, err := Cmd("ltm -c ext4/4k --test-list=failed.txt --test-list more.txt generic/001")
+	if err != nil {
+		t.Fatalf("Cmd with --test-list= failed: %v", err)
+	}
+	if !reflect.DeepEqual(args2, []string{"generic/001"}) {
+		t.Errorf("args2 = %v, want [generic/001]", args2)
+	}
+
+	for _, yes := range []string{
+		"ltm -c ext4/4k --test-list failed.txt",
+		"ltm -c ext4/4k --test-list=failed.txt",
+		"ltm --test-list a.txt -c ext4/4k",
+	} {
+		if !HasTestListOption(yes) {
+			t.Errorf("HasTestListOption(%q) = false, want true", yes)
+		}
+	}
+	for _, no := range []string{
+		"ltm -c ext4/4k -g quick",
+		"ltm -c ext4/4k --note --test-list generic/001",
+		"ltm -c ext4/4k -- --test-list",
+	} {
+		if HasTestListOption(no) {
+			t.Errorf("HasTestListOption(%q) = true, want false", no)
+		}
+	}
+}

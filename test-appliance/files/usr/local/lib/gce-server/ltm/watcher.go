@@ -321,6 +321,9 @@ func (watcher *GitWatcher) cloneTaskRequest(commit string, testID string) server
 			ms := *optsCopy.MaxShards
 			optsCopy.MaxShards = &ms
 		}
+		if len(optsCopy.TestList) > 0 {
+			optsCopy.TestList = append([]string(nil), optsCopy.TestList...)
+		}
 	}
 	optsCopy.CommitID = commit
 

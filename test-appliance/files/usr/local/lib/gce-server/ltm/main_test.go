@@ -918,3 +918,168 @@ func TestResolveKernelAndConfigs(t *testing.T) {
 		})
 	}
 }
+
+func TestSharderTestListFileProbeShardAndInfo(t *testing.T) {
+	tmp := t.TempDir()
+	logDir := filepath.Join(tmp, "run") + "/"
+	aggDir := filepath.Join(tmp, "agg") + "/"
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(aggDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	logEntry := logrus.NewEntry(logger)
+
+	sharder := &ShardScheduler{
+		testID:    "tl-test",
+		origCmd:   "ltm -c ext4/4k --test-list failed.txt -g quick",
+		gsBucket:  "bkt",
+		gsKernel:  "gs://bkt/bzImage",
+		validArgs: []string{"-g", "quick"},
+		testList:  []string{"generic/001", "ext4/002"},
+		log:       logEntry,
+		logDir:    logDir,
+		aggDir:    aggDir,
+	}
+
+	if err := sharder.writeTestListFile(); err != nil {
+		t.Fatalf("writeTestListFile failed: %v", err)
+	}
+	wantPath := logDir + "test-list"
+	if sharder.testListPath != wantPath {
+		t.Fatalf("testListPath = %q, want %q", sharder.testListPath, wantPath)
+	}
+	data, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatalf("reading test-list failed: %v", err)
+	}
+	if string(data) != "generic/001\next4/002\n" {
+		t.Fatalf("test-list content = %q, want %q", string(data), "generic/001\next4/002\n")
+	}
+
+	// Both probe args and shard args include --test-list <path> before validArgs.
+	probeArgs := buildProbeArgs(sharder, "ext4/4k", "any")
+	foundProbe := false
+	for i := 0; i+1 < len(probeArgs); i++ {
+		if probeArgs[i] == "--test-list" && probeArgs[i+1] == wantPath {
+			foundProbe = true
+		}
+	}
+	if !foundProbe {
+		t.Fatalf("probeArgs missing --test-list %s: %v", wantPath, probeArgs)
+	}
+
+	shard := NewShardWorker(sharder, "aa", "ext4/4k", "us-central1-c", ResourceReq{MachineType: "e2-standard-2"})
+	foundShard := false
+	for i := 0; i+1 < len(shard.args); i++ {
+		if shard.args[i] == "--test-list" && shard.args[i+1] == wantPath {
+			foundShard = true
+		}
+	}
+	if !foundShard {
+		t.Fatalf("shard.args missing --test-list %s: %v", wantPath, shard.args)
+	}
+	sharder.shards = []*ShardWorker{shard}
+
+	// createInfo copies test-list into ltm_logs/.
+	sharder.createInfo()
+	copied, err := os.ReadFile(aggDir + "ltm_logs/test-list")
+	if err != nil {
+		t.Fatalf("expected ltm_logs/test-list copy, got error: %v", err)
+	}
+	if string(copied) != "generic/001\next4/002\n" {
+		t.Fatalf("ltm_logs/test-list = %q", string(copied))
+	}
+}
+
+func TestWatcherAndKCSForwardPreserveTestList(t *testing.T) {
+	restoreXfs := parser.SetXfsPath(setupLTMFakeXfsRoot(t))
+	defer restoreXfs()
+
+	// 1. Watcher cloneTaskRequest preserves and deep-copies TestList.
+	w := &GitWatcher{
+		testRequest: server.TaskRequest{
+			CmdLine: base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k --watch main --test-list failed.txt")),
+			Options: &server.UserOptions{
+				BranchName: "main",
+				GitRepo:    "https://github.com/tytso/ext4.git",
+				TestList:   []string{"generic/001", "ext4/002"},
+			},
+			ExtraOptions: &server.InternalOptions{
+				Requester: server.LTMBuild,
+			},
+		},
+	}
+	cloned := w.cloneTaskRequest("deadbeef", "watch-0001")
+	if !reflect.DeepEqual(cloned.Options.TestList, []string{"generic/001", "ext4/002"}) {
+		t.Fatalf("cloned TestList = %v, want [generic/001 ext4/002]", cloned.Options.TestList)
+	}
+	cloned.Options.TestList[0] = "generic/999"
+	if w.testRequest.Options.TestList[0] != "generic/001" {
+		t.Fatalf("mutating cloned TestList mutated watcher's original slice")
+	}
+
+	// 2. runTests forwards TestList to KCS for --commit and rejects missing test_list.
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	logEntry := logrus.NewEntry(logger)
+
+	calledCh := make(chan server.TaskRequest, 2)
+	origForwardKCS := forwardKCS
+	forwardKCS = func(req server.TaskRequest, testID string) error {
+		calledCh <- req
+		return nil
+	}
+	defer func() { forwardKCS = origForwardKCS }()
+
+	cmd := base64.StdEncoding.EncodeToString([]byte("gce-xfstests ltm -c ext4/4k --commit HEAD --test-list failed.txt"))
+	body, err := json.Marshal(server.TaskRequest{
+		CmdLine: cmd,
+		Options: &server.UserOptions{
+			CommitID:  "HEAD",
+			GitRepo:   "https://github.com/tytso/ext4.git",
+			TestRunID: "test-commit-testlist",
+			TestList:  []string{"generic/001", "ext4/002"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/gce-xfstests", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	runTests(rec, req, logEntry, nil, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("commit with test_list failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	forwarded := <-calledCh
+	if !reflect.DeepEqual(forwarded.Options.TestList, []string{"generic/001", "ext4/002"}) {
+		t.Fatalf("forwarded KCS request TestList = %v, want [generic/001 ext4/002]", forwarded.Options.TestList)
+	}
+
+	// 3. bisectReportRequest preserves TestList.
+	bs := &ShardScheduler{
+		testID: "bisect-run-1234abcd",
+		testRequest: server.TaskRequest{
+			CmdLine: cmd,
+			Options: &server.UserOptions{
+				TestList: []string{"generic/001", "ext4/002"},
+			},
+			ExtraOptions: &server.InternalOptions{
+				TestID:    "bisect-run-1234abcd",
+				Requester: server.KCSBisectStep,
+			},
+		},
+		testResult: server.Pass,
+	}
+	breq, err := bs.bisectReportRequest()
+	if err != nil {
+		t.Fatalf("bisectReportRequest failed: %v", err)
+	}
+	if !reflect.DeepEqual(breq.Options.TestList, []string{"generic/001", "ext4/002"}) {
+		t.Fatalf("bisectReportRequest lost TestList: %v", breq.Options.TestList)
+	}
+}

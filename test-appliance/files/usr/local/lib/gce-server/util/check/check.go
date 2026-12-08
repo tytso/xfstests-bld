@@ -721,3 +721,63 @@ func ValidateRequestID(id string) error {
 	}
 	return nil
 }
+
+// MaxTestListBytes is the maximum comma-joined byte length allowed for a
+// custom test list (matching parse_cli's 64 KiB FSTESTSET limit).
+const MaxTestListBytes = 65536
+
+var (
+	testNameRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.+-]*/[A-Za-z0-9][A-Za-z0-9_.+-]*$`)
+	validXfstestsDirs = map[string]bool{
+		"btrfs":    true,
+		"ceph":     true,
+		"cifs":     true,
+		"ext4":     true,
+		"f2fs":     true,
+		"generic":  true,
+		"nfs":      true,
+		"ocfs2":    true,
+		"overlay":  true,
+		"perf":     true,
+		"shared":   true,
+		"udf":      true,
+		"xfs":      true,
+		"selftest": true,
+	}
+)
+
+// ValidateTestName validates a single xfstests test name of the form
+// <dir>/<name> without groups, wildcards, traversal sequences, or shell
+// metacharacters.
+func ValidateTestName(name string) error {
+	if name == "" {
+		return fmt.Errorf("test name must not be empty")
+	}
+	if !testNameRe.MatchString(name) || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid test name %q: expected <dir>/<name> without groups or wildcards", name)
+	}
+	dir, _, _ := strings.Cut(name, "/")
+	if !validXfstestsDirs[dir] {
+		return fmt.Errorf("invalid xfstests test name %q: unknown test directory %q", name, dir)
+	}
+	return nil
+}
+
+// ValidateTestList validates every entry in a custom test list and enforces
+// the MaxTestListBytes limit on its comma-joined representation.
+func ValidateTestList(list []string) error {
+	total := 0
+	for i, name := range list {
+		if err := ValidateTestName(name); err != nil {
+			return fmt.Errorf("entry %d: %w", i+1, err)
+		}
+		if i > 0 {
+			total++
+		}
+		total += len(name)
+		if total > MaxTestListBytes {
+			return fmt.Errorf("test_list too long (exceeds %d bytes)", MaxTestListBytes)
+		}
+	}
+	return nil
+}

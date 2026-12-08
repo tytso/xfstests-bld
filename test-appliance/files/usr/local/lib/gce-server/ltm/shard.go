@@ -242,6 +242,10 @@ func NewShardWorker(sharder *ShardScheduler, shardID string, config string, zone
 		shard.args = append(shard.args, "--no-vm-timeout")
 	}
 
+	if sharder.testListPath != "" {
+		shard.args = append(shard.args, "--test-list", sharder.testListPath)
+	}
+
 	shard.args = append(shard.args, sharder.validArgs...)
 
 	return &shard

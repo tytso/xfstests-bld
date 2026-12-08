@@ -198,8 +198,9 @@ type UserOptions struct {
 	Arch             string `json:"arch"`
 	MonitorTimeout   string `json:"monitor_timeout"`
 	StallGate        string `json:"stall_gate,omitempty"`
-	NoPerTestTimeout bool   `json:"no_per_test_timeout,omitempty"`
-	TestRunID        string `json:"test_run_id"`
+	NoPerTestTimeout bool     `json:"no_per_test_timeout,omitempty"`
+	TestRunID        string   `json:"test_run_id"`
+	TestList         []string `json:"test_list,omitempty"`
 }
 
 // InternalOptions contains configs used by LTM and KCS internally.
@@ -688,6 +689,13 @@ func ParseTaskRequest(w http.ResponseWriter, r *http.Request, internal bool) (Ta
 		}
 	}
 
+	if len(c.Options.TestList) > 0 {
+		if err := check.ValidateTestList(c.Options.TestList); err != nil {
+			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid test_list: %v", err))
+			return c, err
+		}
+	}
+
 	if c.CmdLine != "" {
 		origCmd, err := parser.DecodeCmd(c.CmdLine)
 		if err != nil {
@@ -696,6 +704,11 @@ func ParseTaskRequest(w http.ResponseWriter, r *http.Request, internal bool) (Ta
 		}
 		if err := parser.ValidateCmdLine(origCmd); err != nil {
 			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid orig_cmdline: %v", err))
+			return c, err
+		}
+		if parser.HasTestListOption(origCmd) && len(c.Options.TestList) == 0 {
+			err := fmt.Errorf("--test-list specified in orig_cmdline but test_list option is empty")
+			_ = SendErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid test_list: %v", err))
 			return c, err
 		}
 	}

@@ -242,7 +242,12 @@ function send_to_ltm() {
 		return 1
 	    fi
 	fi
-	payload=$(jq -cn \
+	local payload_file=""
+	local data_arg
+	payload=$(
+	    if declare -p TEST_LIST_ITEMS >/dev/null 2>&1 && test "${#TEST_LIST_ITEMS[@]}" -gt 0; then
+		printf '%s\n' "${TEST_LIST_ITEMS[@]}"
+	    fi | jq -c -R -s \
 	    --arg orig_cmdline "$cmd_to_send" \
 	    --arg no_region_shard "${NO_REGION_SHARD:-}" \
 	    --arg max_shards "${MAX_SHARDS:-}" \
@@ -269,7 +274,8 @@ function send_to_ltm() {
 	    --arg stall_gate "${STALL_GATE:-}" \
 	    --arg no_per_test_timeout "${NO_PER_TEST_TIMEOUT:-}" \
 	    --arg test_run_id "${TESTRUNID:-}" \
-	    '({}
+	    '(split("\n") | map(select(length > 0))) as $test_list
+	     | ({}
 	      + (if $no_region_shard != "" then {no_region_shard: true} else {} end)
 	      + (if $max_shards != "" then {max_shards: ($max_shards | tonumber)} else {} end)
 	      + (if $bucket_subdir != "" then {bucket_subdir: $bucket_subdir} else {} end)
@@ -292,6 +298,7 @@ function send_to_ltm() {
 	      + (if $stall_gate != "" then {stall_gate: $stall_gate} else {} end)
 	      + (if $no_per_test_timeout != "" then {no_per_test_timeout: true} else {} end)
 	      + (if $test_run_id != "" then {test_run_id: $test_run_id} else {} end)
+	      + (if ($test_list | length) > 0 then {test_list: $test_list} else {} end)
 	     ) as $opts
 	     | if ($opts | length) > 0 then
 		 {orig_cmdline: $orig_cmdline, options: $opts}
@@ -299,18 +306,28 @@ function send_to_ltm() {
 		 {orig_cmdline: $orig_cmdline}
 	       end')
 
+	if (( ${#payload} > 65536 )) ; then
+	    payload_file=$(mktemp /tmp/gce-ltm-payload.XXXXXXXX)
+	    printf '%s' "$payload" > "$payload_file"
+	    data_arg="@$payload_file"
+	else
+	    data_arg="$payload"
+	fi
+
 	rc=0
-	ltm_post_json --retry-mode once -b "$cookie_file" -d "$payload" \
+	ltm_post_json --retry-mode once -b "$cookie_file" -d "$data_arg" \
 	    "https://$LTM_HOSTNAME/gce-xfstests" || rc=$?
 	if test "$rc" -eq 2 -a "${LTM_SESSION_EXPIRED:-0}" -eq 1 -a "$did_login" -eq 0; then
 	    if ! ltm_login; then
+		test -n "$payload_file" && rm -f "$payload_file"
 		return 1
 	    fi
 	    did_login=1
 	    rc=0
-	    ltm_post_json --retry-mode once -b "$cookie_file" -d "$payload" \
+	    ltm_post_json --retry-mode once -b "$cookie_file" -d "$data_arg" \
 		"https://$LTM_HOSTNAME/gce-xfstests" || rc=$?
 	fi
+	test -n "$payload_file" && rm -f "$payload_file"
 	if test "$rc" -ne 0; then
 	    ltm_report_failure request "$rc" "${SUBMIT_FORMAT:-}"
 	    return 1

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -315,6 +316,87 @@ func TestParseTaskRequestMaxShardsValidationAndRoundTrip(t *testing.T) {
 		if _, err := ParseTaskRequest(rec, req, false); err == nil || rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 Bad Request for %s, got code=%d err=%v", raw, rec.Code, err)
 		}
+	}
+}
+
+func TestParseTaskRequestTestListValidationAndRoundTrip(t *testing.T) {
+	// Valid test_list with --test-list in orig_cmdline succeeds and round-trips.
+	cmd := base64.StdEncoding.EncodeToString([]byte("ltm -c ext4/4k --test-list failed.txt"))
+	wantList := []string{"generic/001", "ext4/002"}
+	rec, parsed, err := postTaskRequestForTest(t, TaskRequest{
+		CmdLine: cmd,
+		Options: &UserOptions{TestList: wantList},
+	}, false)
+	if err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("expected valid test_list to succeed, got code=%d err=%v", rec.Code, err)
+	}
+	if len(parsed.Options.TestList) != 2 || parsed.Options.TestList[0] != "generic/001" || parsed.Options.TestList[1] != "ext4/002" {
+		t.Fatalf("parsed TestList = %v, want %v", parsed.Options.TestList, wantList)
+	}
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var roundTripped TaskRequest
+	if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if len(roundTripped.Options.TestList) != 2 || roundTripped.Options.TestList[1] != "ext4/002" {
+		t.Fatalf("round-trip lost TestList: %+v", roundTripped.Options)
+	}
+
+	// Omitted test_list does not serialize.
+	rec0, parsed0, err := postTaskRequestForTest(t, TaskRequest{Options: &UserOptions{}}, false)
+	if err != nil || rec0.Code != http.StatusOK {
+		t.Fatalf("expected empty request to succeed, got code=%d err=%v", rec0.Code, err)
+	}
+	raw0, _ := json.Marshal(parsed0)
+	if strings.Contains(string(raw0), "test_list") {
+		t.Fatalf("expected empty test_list to be omitted, got %s", string(raw0))
+	}
+
+	// --test-list in orig_cmdline with missing or empty test_list returns 400.
+	recMissing, _, err := postTaskRequestForTest(t, TaskRequest{
+		CmdLine: cmd,
+		Options: &UserOptions{},
+	}, false)
+	if err == nil || recMissing.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for --test-list without options.test_list, got code=%d err=%v", recMissing.Code, err)
+	}
+
+	// Invalid entry in test_list returns 400.
+	recBad, _, err := postTaskRequestForTest(t, TaskRequest{
+		CmdLine: cmd,
+		Options: &UserOptions{TestList: []string{"generic/001", "generic/*"}},
+	}, false)
+	if err == nil || recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wildcard in test_list, got code=%d err=%v", recBad.Code, err)
+	}
+
+	// Oversize test_list (> 64 KiB) returns 400.
+	huge := make([]string, 5100)
+	for i := range huge {
+		huge[i] = fmt.Sprintf("generic/%04d", i+1)
+	}
+	recHuge, _, err := postTaskRequestForTest(t, TaskRequest{
+		CmdLine: cmd,
+		Options: &UserOptions{TestList: huge},
+	}, false)
+	if err == nil || recHuge.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversize test_list, got code=%d err=%v", recHuge.Code, err)
+	}
+
+	// TaskRequestDigest distinguishes different test_list values.
+	d1, err := TaskRequestDigest(TaskRequest{CmdLine: cmd, Options: &UserOptions{TestList: []string{"generic/001"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := TaskRequestDigest(TaskRequest{CmdLine: cmd, Options: &UserOptions{TestList: []string{"generic/002"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1 == d2 {
+		t.Fatal("TaskRequestDigest did not distinguish different test_list values")
 	}
 }
 
