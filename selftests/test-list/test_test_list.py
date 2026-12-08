@@ -12,8 +12,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APPLIANCE_ROOT = REPO_ROOT / "test-appliance" / "files" / "root"
+GCE_LIB_ROOT = REPO_ROOT / "test-appliance" / "files" / "usr" / "local" / "lib"
 BOOT_UTILS = APPLIANCE_ROOT / "boot_utils"
 KVM_BOOT = APPLIANCE_ROOT / "kvm-xfstests.boot"
+GCE_LOAD_KERNEL = GCE_LIB_ROOT / "gce-load-kernel"
 RUNTESTS_SH = APPLIANCE_ROOT / "runtests.sh"
 RUNTESTS_UTILS = APPLIANCE_ROOT / "runtests_utils"
 DIST_PACKAGES = REPO_ROOT / "test-appliance" / "files" / "usr" / "lib" / "python3" / "dist-packages"
@@ -337,6 +339,239 @@ class BootUtilsTests(unittest.TestCase):
         for path in (BOOT_UTILS, KVM_BOOT):
             chk = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
             self.assertEqual(chk.returncode, 0, f"{path}: {chk.stderr}")
+
+
+class GceLoadKernelTests(unittest.TestCase):
+    """Verify gce-load-kernel 1792-byte continuation-file threshold on kexec and .deb."""
+
+    def _run_load_kernel(self, attrs: dict[str, str], pre_existing_args: bool = False) -> dict[str, object]:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            stub_bin = t / "bin"
+            stub_bin.mkdir()
+            state_dir = t / "state"
+            state_dir.mkdir()
+            root_dir = t / "root"
+            root_dir.mkdir()
+            attrs_dir = t / "attrs"
+            attrs_dir.mkdir()
+            for k, v in attrs.items():
+                (attrs_dir / k).write_text(v, encoding="utf-8")
+
+            test_args = state_dir / "test-args"
+            if pre_existing_args:
+                test_args.write_text("fstestset=stale/001\n", encoding="utf-8")
+
+            kexec_capture = t / "kexec-args"
+            logger_capture = t / "gce-logger.log"
+            grub_cmd_cfg = t / "50-xfstests-cmd.cfg"
+            grub_cfg = t / "grub.cfg"
+            grub_cfg.write_text(
+                "menuentry 'Debian' {\n}\n"
+                "menuentry 'Debian, with Linux 6.18.0-test' {\n}\n",
+                encoding="utf-8",
+            )
+            reboot_capture = t / "reboot.log"
+
+            # Stub gce-funcs
+            gce_funcs = t / "gce-funcs"
+            gce_funcs.write_text(
+                f'GCE_STATE_DIR="{state_dir}"\n'
+                'ZONE="us-central1-c"\n'
+                'gce_attribute() {\n'
+                f'    if test -f "{attrs_dir}/$1" ; then\n'
+                f'        cat "{attrs_dir}/$1"\n'
+                '        return 0\n'
+                '    fi\n'
+                '    return 1\n'
+                '}\n'
+                'gcs_cp() { touch "$2"; return 0; }\n'
+                'run_hooks() { :; }\n',
+                encoding="utf-8",
+            )
+
+            # Stub gce-logger
+            gce_logger = stub_bin / "gce-logger"
+            make_executable(
+                gce_logger,
+                f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{logger_capture}"\n',
+            )
+            make_executable(
+                stub_bin / "kexec",
+                f'#!/bin/bash\nprintf "%s\\n" "$@" > "{kexec_capture}"\nexit 0\n',
+            )
+            make_executable(
+                stub_bin / "dpkg",
+                '#!/bin/bash\n'
+                'if test "$1" = "-c" ; then\n'
+                '    echo "-rw-r--r-- root/root 0 2026-12-07 00:00 ./boot/vmlinuz-6.18.0-test"\n'
+                'fi\n'
+                'exit 0\n',
+            )
+            make_executable(
+                stub_bin / "reboot",
+                f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{reboot_capture}"\nexit 0\n',
+            )
+            for name in ("gcloud", "systemctl", "sync", "fuser", "logger", "grub-reboot", "sleep"):
+                rc = "1" if name == "fuser" else "0"
+                make_executable(stub_bin / name, f"#!/bin/bash\nexit {rc}\n")
+
+            env = os.environ.copy()
+            env.update({
+                "PATH": f"{stub_bin}:{env.get('PATH', '')}",
+                "GCE_FUNCS": str(gce_funcs),
+                "BOOT_UTILS": str(BOOT_UTILS),
+                "GCE_LOGGER": str(gce_logger),
+                "GCE_LOAD_KERNEL_ROOT": str(root_dir),
+                "GCE_GRUB_CMD_CFG": str(grub_cmd_cfg),
+                "GCE_GRUB_CFG": str(grub_cfg),
+                "GCE_DPKG_LOCK": str(t / "dpkg.lock"),
+            })
+            res = subprocess.run(
+                ["bash", str(GCE_LOAD_KERNEL)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+            kexec_cmdline = ""
+            if kexec_capture.exists():
+                for line in kexec_capture.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("--command-line="):
+                        kexec_cmdline = line[len("--command-line="):]
+            grub_text = grub_cmd_cfg.read_text(encoding="utf-8") if grub_cmd_cfg.exists() else ""
+            args_text = test_args.read_text(encoding="utf-8") if test_args.exists() else None
+            do_kexec_exists = (root_dir / "do_kexec").exists()
+            log_text = logger_capture.read_text(encoding="utf-8") if logger_capture.exists() else ""
+
+            # If both test-args and do_kexec exist, confirm test-args was written first.
+            args_before_do_kexec = None
+            if test_args.exists() and do_kexec_exists:
+                args_before_do_kexec = test_args.stat().st_mtime_ns <= (root_dir / "do_kexec").stat().st_mtime_ns
+
+            return {
+                "res": res,
+                "kexec_cmdline": kexec_cmdline,
+                "grub_text": grub_text,
+                "args_text": args_text,
+                "do_kexec_exists": do_kexec_exists,
+                "args_before_do_kexec": args_before_do_kexec,
+                "log_text": log_text,
+                "rebooted": reboot_capture.exists(),
+            }
+
+    def _base_attrs(self, kexec: str = "gs://bkt/bzImage") -> dict[str, str]:
+        return {
+            "kexec": kexec,
+            "fstestcfg": "ext4/4k",
+            "fstestset": "",
+            "fstestexc": "",
+            "fstestopt": "aex",
+            "fstesttyp": "ext4",
+            "fstestapi": "1.5",
+            "fsteststr": "",
+            "nfssrv": "",
+            "orig_cmdline": "",
+        }
+
+    def _expected_full_cmdline(self, attrs: dict[str, str]) -> str:
+        kopt = attrs.get("kopt", "").replace(":", " ")
+        return (
+            f"root=/dev/sda1 ro console=ttyS0,115200 earlyprintk=ttyS0,115200 "
+            f"elevator=noop console=ttyS0 net.ifnames=0 biosdevname=0 {kopt} "
+            f"fstestcfg={attrs['fstestcfg']} fstestset={attrs['fstestset']} "
+            f"fstestexc={attrs['fstestexc']} fstestopt={attrs['fstestopt']} "
+            f"fstesttyp={attrs['fstesttyp']} fstestapi={attrs['fstestapi']} "
+            f"fsteststr={attrs['fsteststr']} nfssrv={attrs['nfssrv']} "
+            f"orig_cmdline={attrs['orig_cmdline']}"
+        )
+
+    def test_exact_1792_bytes_stays_on_kexec_cmdline(self):
+        attrs = self._base_attrs()
+        empty_len = len(self._expected_full_cmdline(attrs))
+        pad_len = 1792 - empty_len
+        attrs["fstestset"] = "a" * pad_len
+        self.assertEqual(len(self._expected_full_cmdline(attrs)), 1792)
+
+        out = self._run_load_kernel(attrs, pre_existing_args=True)
+        self.assertEqual(out["kexec_cmdline"], self._expected_full_cmdline(attrs))
+        self.assertIsNone(out["args_text"], "stale test-args must be removed when line fits")
+        self.assertNotIn("fstestargs=file", out["kexec_cmdline"])
+
+    def test_1793_bytes_offloads_on_kexec_and_round_trips(self):
+        attrs = self._base_attrs()
+        empty_len = len(self._expected_full_cmdline(attrs))
+        attrs["fstestexc"] = "generic/010,generic/020"
+        attrs["orig_cmdline"] = "b3JpZ2luYWw="
+        rem = 1793 - len(self._expected_full_cmdline(attrs))
+        attrs["fstestset"] = "generic/001," + "b" * (rem - len("generic/001,"))
+        self.assertEqual(len(self._expected_full_cmdline(attrs)), 1793)
+
+        out = self._run_load_kernel(attrs)
+        cmdline = out["kexec_cmdline"]
+        self.assertIn("fstestcfg=ext4/4k", cmdline)
+        self.assertIn("fstestargs=file", cmdline)
+        self.assertIn("fstestset=-g,needs-newer-appliance", cmdline)
+        self.assertNotIn("fstestexc=", cmdline)
+        self.assertNotIn("orig_cmdline=", cmdline)
+        self.assertLessEqual(len(cmdline), 1792)
+        self.assertTrue(out["args_before_do_kexec"])
+        self.assertIsNotNone(out["args_text"])
+
+        # Round-trip through boot_utils reader.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            p_cmd = t / "cmdline"
+            p_args = t / "test-args"
+            p_cmd.write_text(cmdline + "\n", encoding="utf-8")
+            p_args.write_text(out["args_text"], encoding="utf-8")
+            script = (
+                f'set -e\n. "{BOOT_UTILS}"\n'
+                f'BOOT_PROC_CMDLINE="{p_cmd}"\n'
+                'FSTESTSET=$(parse fstestset | sed -e "s/,/ /g")\n'
+                'FSTESTEXC=$(parse fstestexc | sed -e "s/,/ /g")\n'
+                'ORIG_CMDLINE=$(parse orig_cmdline)\n'
+                'FSTESTARGS=$(parse fstestargs)\n'
+                f'load_test_args_file "{p_args}"\n'
+                'printf "%s\\n%s\\n%s\\n" "$FSTESTSET" "$FSTESTEXC" "$ORIG_CMDLINE"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            lines = res.stdout.splitlines()
+            self.assertEqual(lines[0], attrs["fstestset"].replace(",", " "))
+            self.assertEqual(lines[1], "generic/010 generic/020")
+            self.assertEqual(lines[2], "b3JpZ2luYWw=")
+
+    def test_deb_path_threshold_1792_vs_1793(self):
+        # 1792 bytes -> kept in GRUB_CMDLINE_LINUX, no test-args
+        attrs = self._base_attrs(kexec="gs://bkt/kernel.deb")
+        pad_len = 1792 - len(self._expected_full_cmdline(attrs))
+        attrs["fstestset"] = "c" * pad_len
+        out_fit = self._run_load_kernel(attrs)
+        self.assertTrue(out_fit["rebooted"])
+        self.assertIsNone(out_fit["args_text"])
+        self.assertIn(f"fstestset={attrs['fstestset']}", out_fit["grub_text"])
+        self.assertNotIn("fstestargs=file", out_fit["grub_text"])
+
+        # 1793 bytes -> offloaded to test-args, GRUB gets marker + placeholder
+        attrs["fstestset"] = "c" * (pad_len + 1)
+        out_over = self._run_load_kernel(attrs)
+        self.assertTrue(out_over["rebooted"])
+        self.assertIsNotNone(out_over["args_text"])
+        self.assertIn("fstestcfg=ext4/4k", out_over["grub_text"])
+        self.assertIn("fstestargs=file", out_over["grub_text"])
+        self.assertIn("fstestset=-g,needs-newer-appliance", out_over["grub_text"])
+        self.assertNotIn("orig_cmdline=", out_over["grub_text"])
+        self.assertIn(f"fstestset={attrs['fstestset']}", out_over["args_text"])
+
+    def test_still_over_limit_after_offload_logs_warning(self):
+        attrs = self._base_attrs()
+        attrs["kopt"] = "x=" + "z" * 1850
+        attrs["fstestset"] = "generic/001"
+        out = self._run_load_kernel(attrs)
+        self.assertIsNotNone(out["args_text"])
+        self.assertIn("still", out["log_text"])
+        self.assertIn("after offloading test args", out["log_text"])
+        self.assertIn("fstestargs=file", out["kexec_cmdline"])
 
 
 if __name__ == "__main__":
