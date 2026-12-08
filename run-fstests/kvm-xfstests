@@ -356,6 +356,13 @@ if test -n "$VIRTCONSOLE" ; then
     CONARG="console=hvc0 $CONARG"
 fi
 
+APPEND_ARG="$QUIET root=$ROOT_DEV $CONARG nokaslr $ARG $EXTRA_ARG"
+APPEND_LEN=$(LC_ALL=C printf '%s' "$APPEND_ARG" | wc -c)
+if (( APPEND_LEN > 1792 )) ; then
+    echo 1>&2 "Kernel command line too long ($APPEND_LEN bytes; limit 1792 bytes)"
+    exit 1
+fi
+
 $NO_ACTION $IONICE $QEMU -boot order=c $NET \
 	-machine $MACHINE_TYPE,accel=$ACCEL -cpu $CPU_TYPE \
 	-drive file=$ROOT_FS,if=virtio$SNAPSHOT \
@@ -379,7 +386,7 @@ $NO_ACTION $IONICE $QEMU -boot order=c $NET \
 	$NUMA \
 	--kernel $KERNEL \
 	$INITRD \
-	--append "$QUIET root=$ROOT_DEV $CONARG nokaslr $ARG $EXTRA_ARG" |\
+	--append "$APPEND_ARG" |\
 tee $LOGFILE
 
 TDIR=$(mktemp -d /tmp/files.XXXXXXXX)

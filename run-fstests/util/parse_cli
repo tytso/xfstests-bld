@@ -2000,16 +2000,39 @@ if test "$SKIP_LOG" = no ; then
    unset SKIP_LOG
 fi
 
+if test -n "$FSTESTSET" ; then
+    FSTESTSET=${FSTESTSET/#,/}
+    _len=$(LC_ALL=C printf '%s' "$FSTESTSET" | wc -c)
+    if (( _len > 65536 )) ; then
+	echo 1>&2 "Test set too long ($_len bytes; limit 65536 bytes)"
+	exit_code=1
+	exit 1
+    fi
+fi
+if test -n "$FSTESTEXC" ; then
+    _len=$(LC_ALL=C printf '%s' "$FSTESTEXC" | wc -c)
+    if (( _len > 65536 )) ; then
+	echo 1>&2 "Exclude test set too long ($_len bytes; limit 65536 bytes)"
+	exit_code=1
+	exit 1
+    fi
+fi
+_len=$(LC_ALL=C printf '%s' "$ORIG_CMDLINE_B64" | wc -c)
+if (( _len > 122880 )) ; then
+    echo 1>&2 "Command line too long ($_len base64 bytes; limit 122880 bytes)"
+    exit_code=1
+    exit 1
+fi
+unset _len
+
 if test -n "$ARG" ; then
     :
 elif test -n "$DO_BLKTESTS" ; then
     ARG="fstestopt=$FSTESTOPT"
     if test -n "$FSTESTSET" ; then
-     FSTESTSET=${FSTESTSET/#,/}
      ARG="$ARG fstestset=$FSTESTSET"
     fi
 elif test -n "$FSTESTSET"; then
-     FSTESTSET=${FSTESTSET/#,/}
      ARG="fstestcfg=$FSTESTCFG fstestset=$FSTESTSET fstestopt=$FSTESTOPT"
 fi
 if test -n "$FSTESTEXC" ; then

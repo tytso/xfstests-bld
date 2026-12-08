@@ -2,6 +2,7 @@
 """Offline self-test suite for custom test sets, continuation files, and FSTESTEXC."""
 
 import base64
+import json
 import os
 import stat
 import subprocess
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+RUN_FSTESTS = REPO_ROOT / "run-fstests"
 APPLIANCE_ROOT = REPO_ROOT / "test-appliance" / "files" / "root"
 GCE_LIB_ROOT = REPO_ROOT / "test-appliance" / "files" / "usr" / "local" / "lib"
 BOOT_UTILS = APPLIANCE_ROOT / "boot_utils"
@@ -572,6 +574,218 @@ class GceLoadKernelTests(unittest.TestCase):
         self.assertIn("still", out["log_text"])
         self.assertIn("after offloading test args", out["log_text"])
         self.assertIn("fstestargs=file", out["kexec_cmdline"])
+
+
+def build_client_env(tmp: Path) -> dict[str, object]:
+    """Create a hermetic environment with a recording gcloud stub and dummy KVM files."""
+    fake_bin = tmp / "bin"
+    fake_bin.mkdir()
+    capture_path = tmp / "gcloud-capture.json"
+    make_executable(
+        fake_bin / "gcloud",
+        f'#!/usr/bin/env python3\n'
+        f'import json, os, sys\n'
+        f'argv = sys.argv[1:]\n'
+        f'rec = {{"argv": argv, "files": {{}}}}\n'
+        f'for i, a in enumerate(argv):\n'
+        f'    if a == "--metadata-from-file" and i + 1 < len(argv):\n'
+        f'        for entry in argv[i + 1].split(","):\n'
+        f'            k, p = entry.split("=", 1)\n'
+        f'            with open(p, "r", encoding="utf-8") as fh:\n'
+        f'                rec["files"][k] = {{"path": p, "content": fh.read()}}\n'
+        f'with open({str(capture_path)!r}, "w", encoding="utf-8") as out:\n'
+        f'    json.dump(rec, out)\n'
+        f'sys.exit(0)\n',
+    )
+
+    dummy_file = tmp / "dummy-file"
+    dummy_file.write_text("dummy\n", encoding="utf-8")
+
+    machtype_file = tmp / "machtype"
+    machtype_file.write_text("e2-standard-2\tus-central1-c\t2\t8.00\n", encoding="utf-8")
+
+    fake_home = tmp / "home"
+    cfg_dir = fake_home / ".config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "gce-xfstests").write_text(
+        "GS_BUCKET=test-bucket\n"
+        "GCE_PROJECT=testproj\n"
+        "GCE_ZONE=us-central1-c\n"
+        "GCE_KERNEL=gs://test-bucket/bzImage\n"
+        f"GCE_MACHTYPE_FILE={machtype_file}\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "kvm-xfstests").write_text(
+        f"KERNEL={dummy_file}\n"
+        f"ROOT_FS={dummy_file}\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env.update({
+        "HOME": str(fake_home),
+        "PATH": f"{fake_bin}:{env.get('PATH', '')}",
+        "GCE_XFSTESTS_DIR": str(RUN_FSTESTS),
+        "KVM_XFSTESTS_DIR": str(RUN_FSTESTS),
+        "SKIP_GS_CONFIG_UPDATE": "yes",
+        "GCE_NO_NETWORK_PROBES": "yes",
+    })
+    env.pop("XFSTESTS_CONFIG", None)
+    return {
+        "env": env,
+        "dummy": dummy_file,
+        "capture": capture_path,
+        "fake_bin": fake_bin,
+        "fake_home": fake_home,
+    }
+
+
+class GceMetadataAndLimitsTests(unittest.TestCase):
+    """Verify --metadata-from-file, duplicate orig_cmdline removal, and size limits."""
+
+    def _parse_metadata_flag(self, argv: list[str]) -> list[tuple[str, str]]:
+        idx = argv.index("--metadata")
+        raw = argv[idx + 1]
+        self.assertTrue(raw.startswith("^ ^"), f"unexpected --metadata format: {raw[:40]!r}")
+        pairs = []
+        for tok in raw[3:].split():
+            k, v = tok.split("=", 1)
+            pairs.append((k, v))
+        return pairs
+
+    def test_short_gce_run_keeps_inline_metadata_and_single_orig_cmdline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = build_client_env(Path(tmp))
+            res = subprocess.run(
+                [
+                    str(RUN_FSTESTS / "gce-xfstests"),
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "--machtype", "e2-standard-2",
+                    "-c", "ext4/4k",
+                    "-X", "generic/002",
+                    "generic/001",
+                ],
+                env=ctx["env"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            rec = json.loads(ctx["capture"].read_text(encoding="utf-8"))
+            argv = rec["argv"]
+            self.assertNotIn("--metadata-from-file", argv)
+            pairs = self._parse_metadata_flag(argv)
+            keys = [k for k, _ in pairs]
+            self.assertEqual(keys.count("orig_cmdline"), 1, f"duplicate orig_cmdline: {keys}")
+            kv = dict(pairs)
+            self.assertEqual(kv["fstestset"], "generic/001")
+            self.assertEqual(kv["fstestexc"], "generic/002")
+            self.assertEqual(kv["fstestcfg"], "ext4/4k")
+
+    def test_long_gce_run_uses_metadata_from_file_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = build_client_env(Path(tmp))
+            tests = [f"generic/{i:03d}" for i in range(1, 351)]
+            res = subprocess.run(
+                [
+                    str(RUN_FSTESTS / "gce-xfstests"),
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "--machtype", "e2-standard-2",
+                    "-c", "ext4/4k",
+                    "-X", "generic/901",
+                    "-X", "generic/902",
+                    *tests,
+                ],
+                env=ctx["env"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            rec = json.loads(ctx["capture"].read_text(encoding="utf-8"))
+            argv = rec["argv"]
+            self.assertIn("--metadata-from-file", argv)
+            pairs = self._parse_metadata_flag(argv)
+            inline_keys = {k for k, _ in pairs}
+            self.assertIn("fstestcfg", inline_keys)
+            for moved in ("fstestset", "fstestexc", "orig_cmdline"):
+                self.assertNotIn(moved, inline_keys, f"{moved} must not appear in both flags")
+                self.assertIn(moved, rec["files"])
+
+            self.assertEqual(rec["files"]["fstestset"]["content"], ",".join(tests))
+            self.assertEqual(rec["files"]["fstestexc"]["content"], "generic/901,generic/902")
+            decoded = base64.b64decode(rec["files"]["orig_cmdline"]["content"]).decode("utf-8")
+            self.assertIn("generic/350", decoded)
+
+            # Temporary files and directory must be cleaned up after exit.
+            for moved in ("fstestset", "fstestexc", "orig_cmdline"):
+                p = Path(rec["files"][moved]["path"])
+                self.assertFalse(p.exists(), f"temp file leaked: {p}")
+                self.assertFalse(p.parent.exists(), f"temp dir leaked: {p.parent}")
+
+    def test_parse_cli_rejects_oversize_test_and_exclude_sets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = build_client_env(Path(tmp))
+            # 5100 * 13 = 66300 > 65536 bytes
+            too_many = [f"generic/{i:04d}" for i in range(1, 5101)]
+            res_set = subprocess.run(
+                [
+                    str(RUN_FSTESTS / "gce-xfstests"),
+                    "--no-action",
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "--machtype", "e2-standard-2",
+                    "-c", "ext4/4k",
+                    *too_many,
+                ],
+                env=ctx["env"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_set.returncode, 0)
+            self.assertIn("Test set too long", res_set.stderr)
+
+            exc_args = []
+            for tname in too_many:
+                exc_args.extend(["-X", tname])
+            res_exc = subprocess.run(
+                [
+                    str(RUN_FSTESTS / "gce-xfstests"),
+                    "--no-action",
+                    "--skip-kernel-arch-probe",
+                    "--kernel", "gs://test-bucket/bzImage",
+                    "--machtype", "e2-standard-2",
+                    "-c", "ext4/4k",
+                    *exc_args,
+                    "generic/001",
+                ],
+                env=ctx["env"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_exc.returncode, 0)
+            self.assertIn("Exclude test set too long", res_exc.stderr)
+
+    def test_kvm_rejects_overlong_cmdline_before_vdh_support(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = build_client_env(Path(tmp))
+            tests = [f"generic/{i:03d}" for i in range(1, 101)]
+            res = subprocess.run(
+                [
+                    str(RUN_FSTESTS / "kvm-xfstests"),
+                    "--no-action",
+                    "--kernel", str(ctx["dummy"]),
+                    "--skip-kernel-arch-probe",
+                    "-I", str(ctx["dummy"]),
+                    "-c", "ext4/4k",
+                    *tests,
+                ],
+                env=ctx["env"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Kernel command line too long", res.stderr)
 
 
 if __name__ == "__main__":

@@ -1890,8 +1890,6 @@ then
     ARG="$ARG junit_email=$GCE_JUNIT_EMAIL"
 fi
 
-ARG="$ARG orig_cmdline=$ORIG_CMDLINE_B64"
-
 if test -n "$DO_LOCAL_SSD"
 then
     SSD_ARG="--local-ssd interface=$DO_LOCAL_SSD"
@@ -1912,7 +1910,59 @@ then
     ARG="$ARG no_vm_timeout=$GCE_NO_VM_TIMEOUT"
 fi
 
+METADATA_FROM_FILE=""
+META_TMPDIR=""
+_cleanup_meta_tmpdir() {
+    if test -n "$META_TMPDIR" ; then
+	rm -rf "$META_TMPDIR"
+	META_TMPDIR=""
+    fi
+}
+
+_arg_len=$(LC_ALL=C printf '%s' "$ARG" | wc -c)
+if (( _arg_len > 8192 )) ; then
+    META_TMPDIR=$(mktemp -d /tmp/gce-xfstests-meta.XXXXXXXX)
+    if test -z "$META_TMPDIR" ; then
+	echo 1>&2 "Couldn't create temp directory for metadata files"
+	exit 1
+    fi
+    trap '_cleanup_meta_tmpdir' EXIT
+    trap '_cleanup_meta_tmpdir; exit 1' 1 2 3 15
+    _new_arg=""
+    _meta_files=""
+    IFS=$' \t\r\n' read -r -a _meta_tokens <<< "$ARG"
+    for _tok in "${_meta_tokens[@]}" ; do
+	case "$_tok" in
+	    fstestset=*|fstestexc=*|orig_cmdline=*)
+		_mkey="${_tok%%=*}"
+		_mval="${_tok#*=}"
+		_mpath="$META_TMPDIR/$_mkey"
+		if test ! -e "$_mpath" ; then
+		    if test -n "$_meta_files" ; then
+			_meta_files="$_meta_files,$_mkey=$_mpath"
+		    else
+			_meta_files="$_mkey=$_mpath"
+		    fi
+		fi
+		printf '%s' "$_mval" > "$_mpath"
+		;;
+	    *)
+		if test -n "$_new_arg" ; then
+		    _new_arg="$_new_arg $_tok"
+		else
+		    _new_arg="$_tok"
+		fi
+		;;
+	esac
+    done
+    ARG="$_new_arg"
+    METADATA_FROM_FILE="$_meta_files"
+    unset _meta_tokens _tok _mkey _mval _mpath _new_arg _meta_files
+fi
+unset _arg_len
+
 function launch_vm () {
+    local -a meta_from_file_opt=()
     echo "Launching $INSTANCE using $GCE_MACHTYPE..."
 
 if test -n "$GCE_SPOT"
@@ -1921,6 +1971,9 @@ then
 else
     SPOT=
 fi
+    if test -n "$METADATA_FROM_FILE" ; then
+	meta_from_file_opt=(--metadata-from-file "$METADATA_FROM_FILE")
+    fi
     run_gcloud compute \
 	       instances create "$INSTANCE" --zone "$GCE_ZONE" \
 	       --machine-type "$GCE_MACHTYPE" --network "$GCE_NETWORK" \
@@ -1928,6 +1981,7 @@ fi
 	       $SERVICE_ACCOUNT_OPT_VM \
 	       --scopes "$SCOPES" \
 	       --metadata "^ ^$ARG" \
+	       "${meta_from_file_opt[@]}" \
 	       --tags http-server,https-server \
 	       --image-project "${GCE_IMAGE_PROJECT:-xfstests-cloud}" \
 	       "$IMAGE_FLAG" "$ROOT_FS"
