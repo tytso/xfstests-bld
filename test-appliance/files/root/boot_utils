@@ -1,0 +1,124 @@
+# Shared helpers for parsing kernel command line arguments and the
+# test-args continuation file.  Sourced by /root/kvm-xfstests.boot
+# and /usr/local/lib/gce-load-kernel.
+
+# Leave a 256-byte reserve below Linux's 2048-byte COMMAND_LINE_SIZE
+# (x86 and arm64) for GRUB prefixes and bootloader overhead.
+BOOT_CMDLINE_MAX_LEN=1792
+BOOT_TEST_ARGS_MARKER="fstestargs=file"
+BOOT_TEST_ARGS_PLACEHOLDER="fstestset=-g,needs-newer-appliance"
+BOOT_PROC_CMDLINE="${BOOT_PROC_CMDLINE:-/proc/cmdline}"
+
+# Parse the last occurrence of key=value from a whitespace-separated file.
+# Prints the value (which may be empty) and returns 0 if key= was found,
+# or returns 1 if absent or the file cannot be read.
+parse_from_file() {
+    local key="$1"
+    local file="$2"
+    local line tok val=""
+    local found=0
+    local -a words
+
+    test -r "$file" || return 1
+    while IFS= read -r line || test -n "$line" ; do
+	IFS=$' \t\r\n' read -r -a words <<< "$line"
+	for tok in "${words[@]}" ; do
+	    case "$tok" in
+		"$key"=*)
+		    val="${tok#*=}"
+		    found=1
+		    ;;
+	    esac
+	done
+    done < "$file"
+    if test "$found" -eq 1 ; then
+	printf '%s\n' "$val"
+	return 0
+    fi
+    return 1
+}
+
+# Parse key=value from $BOOT_PROC_CMDLINE.  Always exits 0 (printing an
+# empty line if absent) so callers under `set -e` do not abort.
+parse() {
+    local val
+    if val=$(parse_from_file "$1" "$BOOT_PROC_CMDLINE") ; then
+	printf '%s\n' "$val"
+    else
+	echo ""
+    fi
+}
+
+# Atomically write the three long test arguments to a continuation file.
+# All three keys are always written, even when empty, so the reader takes
+# them from the file alone.
+write_test_args_file() {
+    local path="$1"
+    local set_val="$2"
+    local exc_val="$3"
+    local orig_val="$4"
+    local dir tmp
+
+    dir=$(dirname "$path")
+    mkdir -p "$dir" || return 1
+    tmp="${path}.tmp.$$"
+    if ! {
+	printf 'fstestset=%s\n' "$set_val"
+	printf 'fstestexc=%s\n' "$exc_val"
+	printf 'orig_cmdline=%s\n' "$orig_val"
+    } > "$tmp" ; then
+	rm -f "$tmp"
+	return 1
+    fi
+    sync "$tmp" 2>/dev/null || sync
+    if ! mv -f "$tmp" "$path" ; then
+	rm -f "$tmp"
+	return 1
+    fi
+    sync "$dir" 2>/dev/null || true
+    return 0
+}
+
+# If fstestargs=file was present on the kernel command line, load
+# FSTESTSET, FSTESTEXC, and ORIG_CMDLINE from the continuation file.
+# Returns 0 on success; returns 1 without modifying variables when the
+# marker is absent or the file cannot be read.
+load_test_args_file() {
+    local file="$1"
+    local raw_set="" raw_exc="" raw_orig=""
+
+    if test "$FSTESTARGS" != "file" ; then
+	return 1
+    fi
+    if test ! -r "$file" ; then
+	return 1
+    fi
+    raw_set=$(parse_from_file fstestset "$file") || raw_set=""
+    raw_exc=$(parse_from_file fstestexc "$file") || raw_exc=""
+    raw_orig=$(parse_from_file orig_cmdline "$file") || raw_orig=""
+
+    FSTESTSET="${raw_set//,/ }"
+    FSTESTEXC="${raw_exc//,/ }"
+    ORIG_CMDLINE="$raw_orig"
+    return 0
+}
+
+write_test_env() {
+    local out="${1:-/run/test-env}"
+    cat > "$out" <<EOF
+FSTESTCFG="$FSTESTCFG"
+FSTESTSET="$FSTESTSET"
+FSTESTOPT="$FSTESTOPT"
+FSTESTTYP="$FSTESTTYP"
+FSTESTAPI="$FSTESTAPI"
+FSTESTSTR="$FSTESTSTR"
+ORIG_CMDLINE="$ORIG_CMDLINE"
+timezone="$timezone"
+MNTOPTS="$MNTOPTS"
+DISK_SPEC="$DISK_SPEC"
+PTS_SIZE="$PTS_SIZE"
+CMD="$CMD"
+FSTESTEXC="$FSTESTEXC"
+NFSSRV="$NFSSRV"
+EOF
+}

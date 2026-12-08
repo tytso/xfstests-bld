@@ -5,17 +5,10 @@
 
 # This script will also boot the test appliance in GCE into LTM or KCS mode.
 
-parse() {
-if grep -q " $1=" /proc/cmdline; then
-   cat /proc/cmdline | sed -e "s/.* $1=//" | sed -e 's/ .*//'
-else
-   echo ""
-fi
-}
-
 ldconfig
 
 . /root/test-config
+. /root/boot_utils
 
 FSTESTCFG=$(parse fstestcfg | sed -e 's/,/ /g')
 FSTESTSET=$(parse fstestset | sed -e 's/,/ /g')
@@ -32,23 +25,9 @@ CMD=$(parse cmd)
 FSTESTEXC=$(parse fstestexc | sed -e 's/,/ /g')
 FSTEST_ARCHIVE=$(parse fstestarc | sed -e 's/\./ /g')
 NFSSRV=$(parse nfssrv)
+FSTESTARGS=$(parse fstestargs)
 
-cat > /run/test-env <<EOF
-FSTESTCFG="$FSTESTCFG"
-FSTESTSET="$FSTESTSET"
-FSTESTOPT="$FSTESTOPT"
-FSTESTTYP="$FSTESTTYP"
-FSTESTAPI="$FSTESTAPI"
-FSTESTSTR="$FSTESTSTR"
-ORIG_CMDLINE="$ORIG_CMDLINE"
-timezone="$timezone"
-MNTOPTS="$MNTOPTS"
-DISK_SPEC="$DISK_SPEC"
-PTS_SIZE="$PTS_SIZE"
-CMD="$CMD"
-FSTESTEXC="$FSTESTEXC"
-NFSSRV="$NFSSRV"
-EOF
+write_test_env /run/test-env
 
 if test -e /usr/local/lib/gce-load-kernel
 then
@@ -70,6 +49,11 @@ then
     then
 	script -a -f -c /usr/local/lib/gce-load-kernel \
 	       /var/log/gce-load-kernel.log
+    elif test "$FSTESTARGS" = "file"
+    then
+	if load_test_args_file "$GCE_STATE_DIR/test-args" ; then
+	    write_test_env /run/test-env
+	fi
     fi
     . /run/test-env
     # for interactive mounting using the fstab entries
@@ -107,6 +91,12 @@ else
 	    tar -C / -xJf /tmp/upload/modules.tar.xz
 	    rm -f /tmp/upload/modules.tar.xz
 	    depmod -a
+	fi
+	if test "$FSTESTARGS" = "file" ; then
+	    if load_test_args_file /tmp/upload/test-args ; then
+		write_test_env /run/test-env
+	    fi
+	    rm -f /tmp/upload/test-args
 	fi
 	mkdir -p /tmp/retdir
 	tar -C /tmp/retdir -cf /dev/vdh .

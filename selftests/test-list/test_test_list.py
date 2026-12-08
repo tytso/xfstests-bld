@@ -12,6 +12,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APPLIANCE_ROOT = REPO_ROOT / "test-appliance" / "files" / "root"
+BOOT_UTILS = APPLIANCE_ROOT / "boot_utils"
+KVM_BOOT = APPLIANCE_ROOT / "kvm-xfstests.boot"
 RUNTESTS_SH = APPLIANCE_ROOT / "runtests.sh"
 RUNTESTS_UTILS = APPLIANCE_ROOT / "runtests_utils"
 DIST_PACKAGES = REPO_ROOT / "test-appliance" / "files" / "usr" / "lib" / "python3" / "dist-packages"
@@ -165,6 +167,176 @@ class FstestExcSplittingTests(unittest.TestCase):
         res, exc = self._run_with_fstestexc("generic/001,generic/002  ext4/003,")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(exc.splitlines(), ["generic/001", "generic/002", "ext4/003"])
+
+
+class BootUtilsTests(unittest.TestCase):
+    """Verify boot_utils parsing and test-args continuation file handling."""
+
+    def _run_boot_utils(self, script: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        full = f'set -e\n. "{BOOT_UTILS}"\n{script}\n'
+        return subprocess.run(["bash", "-c", full], env=env, capture_output=True, text=True)
+
+    def test_parse_from_cmdline_under_set_e(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmdline = Path(tmp) / "cmdline"
+            cmdline.write_text(
+                "root=/dev/sda1 fstestcfg=ext4/4k fstestset=generic/001,generic/002 "
+                "fstestexc= fstestset=ext4/001 orig_cmdline=Zm9v\n",
+                encoding="utf-8",
+            )
+            res = self._run_boot_utils(
+                f'BOOT_PROC_CMDLINE="{cmdline}"\n'
+                'echo "CFG=$(parse fstestcfg)"\n'
+                'echo "SET=$(parse fstestset)"\n'
+                'echo "EXC=$(parse fstestexc)"\n'
+                'echo "MISS=$(parse nonexistent)"\n'
+                'echo "ORIG=$(parse orig_cmdline)"\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            kv = dict(line.split("=", 1) for line in res.stdout.splitlines())
+            self.assertEqual(kv["CFG"], "ext4/4k")
+            self.assertEqual(kv["SET"], "ext4/001")
+            self.assertEqual(kv["EXC"], "")
+            self.assertEqual(kv["MISS"], "")
+            self.assertEqual(kv["ORIG"], "Zm9v")
+
+    def test_parse_does_not_glob_expand(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "match-file").write_text("x", encoding="utf-8")
+            cmdline = t / "cmdline"
+            cmdline.write_text("fstestset=generic/*\n", encoding="utf-8")
+            res = self._run_boot_utils(
+                f'cd "{t}"\n'
+                f'BOOT_PROC_CMDLINE="{cmdline}"\n'
+                'printf "SET=%s\\n" "$(parse fstestset)"\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "SET=generic/*")
+
+    def test_marker_and_file_overrides_and_rewrites_test_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cmdline = t / "cmdline"
+            args_file = t / "sub" / "test-args"
+            env_file = t / "test-env"
+            cmdline.write_text(
+                "root=/dev/sda1 fstestcfg=ext4/4k fstestargs=file "
+                "fstestset=-g,needs-newer-appliance fstestexc=stale/001 "
+                "orig_cmdline=c3RhbGU=\n",
+                encoding="utf-8",
+            )
+            res = self._run_boot_utils(
+                f'BOOT_PROC_CMDLINE="{cmdline}"\n'
+                f'write_test_args_file "{args_file}" "generic/001,generic/002" "" "bmV3"\n'
+                'FSTESTCFG=$(parse fstestcfg | sed -e "s/,/ /g")\n'
+                'FSTESTSET=$(parse fstestset | sed -e "s/,/ /g")\n'
+                'FSTESTEXC=$(parse fstestexc | sed -e "s/,/ /g")\n'
+                'ORIG_CMDLINE=$(parse orig_cmdline)\n'
+                'FSTESTARGS=$(parse fstestargs)\n'
+                f'write_test_env "{env_file}"\n'
+                f'load_test_args_file "{args_file}"\n'
+                f'write_test_env "{env_file}"\n'
+                'printf "SET=%s\\nEXC=%s\\nORIG=%s\\n" "$FSTESTSET" "$FSTESTEXC" "$ORIG_CMDLINE"\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            kv = dict(line.split("=", 1) for line in res.stdout.splitlines())
+            self.assertEqual(kv["SET"], "generic/001 generic/002")
+            self.assertEqual(kv["EXC"], "")
+            self.assertEqual(kv["ORIG"], "bmV3")
+            env_text = env_file.read_text(encoding="utf-8")
+            self.assertIn('FSTESTSET="generic/001 generic/002"', env_text)
+            self.assertIn('FSTESTEXC=""', env_text)
+            self.assertIn('ORIG_CMDLINE="bmV3"', env_text)
+
+    def test_marker_without_file_keeps_placeholder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cmdline = t / "cmdline"
+            cmdline.write_text(
+                "root=/dev/sda1 fstestcfg=ext4/4k fstestargs=file "
+                "fstestset=-g,needs-newer-appliance\n",
+                encoding="utf-8",
+            )
+            res = self._run_boot_utils(
+                f'BOOT_PROC_CMDLINE="{cmdline}"\n'
+                'FSTESTSET=$(parse fstestset | sed -e "s/,/ /g")\n'
+                'FSTESTARGS=$(parse fstestargs)\n'
+                f'if load_test_args_file "{t / "missing"}" ; then echo LOADED=1; else echo LOADED=0; fi\n'
+                'printf "SET=%s\\n" "$FSTESTSET"\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            kv = dict(line.split("=", 1) for line in res.stdout.splitlines())
+            self.assertEqual(kv["LOADED"], "0")
+            self.assertEqual(kv["SET"], "-g needs-newer-appliance")
+
+    def test_file_without_marker_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cmdline = t / "cmdline"
+            args_file = t / "test-args"
+            cmdline.write_text(
+                "root=/dev/sda1 fstestcfg=ext4/4k fstestset=generic/001 orig_cmdline=b2xk\n",
+                encoding="utf-8",
+            )
+            res = self._run_boot_utils(
+                f'BOOT_PROC_CMDLINE="{cmdline}"\n'
+                f'write_test_args_file "{args_file}" "ext4/999" "ext4/888" "bmV3"\n'
+                'FSTESTSET=$(parse fstestset | sed -e "s/,/ /g")\n'
+                'ORIG_CMDLINE=$(parse orig_cmdline)\n'
+                'FSTESTARGS=$(parse fstestargs)\n'
+                f'if load_test_args_file "{args_file}" ; then echo LOADED=1; else echo LOADED=0; fi\n'
+                'printf "SET=%s\\nORIG=%s\\n" "$FSTESTSET" "$ORIG_CMDLINE"\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            kv = dict(line.split("=", 1) for line in res.stdout.splitlines())
+            self.assertEqual(kv["LOADED"], "0")
+            self.assertEqual(kv["SET"], "generic/001")
+            self.assertEqual(kv["ORIG"], "b2xk")
+
+    def test_64kib_value_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            args_file = t / "test-args"
+            # Build a ~64 KiB comma-separated test list (5041 * 13 - 1 = 65532 bytes).
+            names = [f"generic/{i:04d}" for i in range(1, 5042)]
+            joined = ",".join(names)
+            self.assertGreater(len(joined), 65000)
+            self.assertLessEqual(len(joined), 65536)
+            orig = base64.b64encode((" ".join(names)).encode("ascii")).decode("ascii")
+            set_input = t / "set.in"
+            orig_input = t / "orig.in"
+            set_input.write_text(joined, encoding="utf-8")
+            orig_input.write_text(orig, encoding="utf-8")
+            out_set = t / "set.out"
+            out_orig = t / "orig.out"
+            res = self._run_boot_utils(
+                f'set_val=$(cat "{set_input}")\n'
+                f'orig_val=$(cat "{orig_input}")\n'
+                f'write_test_args_file "{args_file}" "$set_val" "generic/001,generic/002" "$orig_val"\n'
+                'FSTESTARGS=file\n'
+                f'load_test_args_file "{args_file}"\n'
+                f'printf "%s" "$FSTESTSET" > "{out_set}"\n'
+                f'printf "%s" "$ORIG_CMDLINE" > "{out_orig}"\n'
+                'printf "EXC=%s\\n" "$FSTESTEXC"\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(out_set.read_text(encoding="utf-8"), " ".join(names))
+            self.assertEqual(out_orig.read_text(encoding="utf-8"), orig)
+            self.assertEqual(res.stdout.strip(), "EXC=generic/001 generic/002")
+
+    def test_kvm_boot_sources_boot_utils_and_checks_marker(self):
+        src = KVM_BOOT.read_text(encoding="utf-8")
+        self.assertIn(". /root/boot_utils", src)
+        self.assertIn('load_test_args_file "$GCE_STATE_DIR/test-args"', src)
+        self.assertIn("load_test_args_file /tmp/upload/test-args", src)
+        # bash -n syntax check on both scripts.
+        for path in (BOOT_UTILS, KVM_BOOT):
+            chk = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, f"{path}: {chk.stderr}")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 API_MAJOR=1
-API_MINOR=5
+API_MINOR=6
 if test -f "${GCE_FUNCS:-/usr/local/lib/gce-funcs}" ; then
     . "${GCE_FUNCS:-/usr/local/lib/gce-funcs}"
 fi
