@@ -180,12 +180,15 @@ var (
 )
 
 func defaultLookupRunningKCSAddr(ctx context.Context, log *logrus.Entry) (string, bool, error) {
-	active, err := tryAccessKCS(ctx, log, false)
+	active, ip, err := tryAccessKCS(ctx, log, false)
 	if err != nil {
 		return "", false, err
 	}
 	if !active {
 		return "", false, nil
+	}
+	if ip != "" {
+		return ip, true, nil
 	}
 	launchLock.Lock()
 	err = gcp.Update()
@@ -197,7 +200,7 @@ func defaultLookupRunningKCSAddr(ctx context.Context, log *logrus.Entry) (string
 	if config == nil {
 		return "", true, fmt.Errorf("failed to get KCS config")
 	}
-	ip, err := config.Get("GCE_KCS_INT_IP")
+	ip, err = config.Get("GCE_KCS_INT_IP")
 	if err != nil {
 		return "", true, fmt.Errorf("failed to get ip for KCS: %w", err)
 	}
@@ -296,19 +299,24 @@ func TryInternalQuery(ctx context.Context, log *logrus.Entry) (StatusResponse, b
 func InternalQuery(log *logrus.Entry) StatusResponse {
 	log.Info("Sending status query to KCS")
 
-	active := accessKCS(log, false)
+	active, ip, err := tryAccessKCS(context.Background(), log, false)
+	if err != nil {
+		log.WithError(err).Panic("Failed to access KCS")
+	}
 	if !active {
 		log.Info("KCS is not running, skipping query")
 		return StatusResponse{}
 	}
-	UpdateConfig(log)
+	if ip == "" {
+		UpdateConfig(log)
 
-	config := gcp.KCSConfig()
-	if config == nil {
-		log.Panicf("Failed to get config")
+		config := gcp.KCSConfig()
+		if config == nil {
+			log.Panicf("Failed to get config")
+		}
+		ip, err = config.Get("GCE_KCS_INT_IP")
+		check.Panic(err, log, "Failed to get ip")
 	}
-	ip, err := config.Get("GCE_KCS_INT_IP")
-	check.Panic(err, log, "Failed to get ip")
 
 	url := fmt.Sprintf("https://%s/internal-status", ip)
 

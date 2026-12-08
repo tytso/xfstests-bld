@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/googleapi"
 )
 
 func TestLifecycleTransitions(t *testing.T) {
@@ -488,5 +490,126 @@ func TestTryInternalQueryAndSendInternalShutdown(t *testing.T) {
 		if err := SendInternalShutdown(context.Background(), false, log); !errors.Is(err, ErrShutdownUnsupported) {
 			t.Fatalf("SendInternalShutdown(%d) = %v, want ErrShutdownUnsupported", code, err)
 		}
+	}
+}
+
+type fakeKCSGCEClient struct {
+	info *compute.Instance
+	err  error
+}
+
+func (f *fakeKCSGCEClient) GetInstanceInfo(projID, zone, instance string) (*compute.Instance, error) {
+	return f.info, f.err
+}
+
+func (f *fakeKCSGCEClient) Close() {}
+
+func TestTryAccessKCSProbeDoesNotLogOrLaunch(t *testing.T) {
+	origClient := newKCSGCEClient
+	origProjZone := kcsProjectZoneFunc
+	origLaunch := launchKCSFunc
+	t.Cleanup(func() {
+		newKCSGCEClient = origClient
+		kcsProjectZoneFunc = origProjZone
+		launchKCSFunc = origLaunch
+	})
+
+	kcsProjectZoneFunc = func() (string, string, error) {
+		return "test-proj", "us-central1-c", nil
+	}
+
+	var launchCalls atomic.Int32
+	launchKCSFunc = func(*logrus.Entry) {
+		launchCalls.Add(1)
+	}
+
+	var buf bytes.Buffer
+	logger := logrus.New()
+	logger.SetOutput(&buf)
+	logger.SetLevel(logrus.InfoLevel)
+	log := logrus.NewEntry(logger)
+
+	// 1. KCS missing with launch=false -> no "Launching KCS server", no launch call.
+	newKCSGCEClient = func() (kcsInstanceLookupClient, error) {
+		return &fakeKCSGCEClient{err: &googleapi.Error{Code: http.StatusNotFound}}, nil
+	}
+	ip, running, err := defaultLookupRunningKCSAddr(context.Background(), log)
+	if err != nil || running || ip != "" {
+		t.Fatalf("defaultLookupRunningKCSAddr(missing) = (%q, %v, %v), want (\"\", false, nil)", ip, running, err)
+	}
+	if launchCalls.Load() != 0 {
+		t.Fatalf("launchKCSFunc called %d times when missing with launch=false", launchCalls.Load())
+	}
+	if strings.Contains(buf.String(), "Launching KCS") {
+		t.Fatalf("probe logged misleading launch message: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "KCS is not running") {
+		t.Fatalf("expected 'KCS is not running' in log, got: %s", buf.String())
+	}
+
+	// 2. KCS RUNNING with no .kcs_instance file (gcp.KCSConfig() == nil) and launch=false
+	// must NOT call launchKCSFunc and must return the live internal IP directly.
+	buf.Reset()
+	newKCSGCEClient = func() (kcsInstanceLookupClient, error) {
+		return &fakeKCSGCEClient{
+			info: &compute.Instance{
+				Status: "RUNNING",
+				NetworkInterfaces: []*compute.NetworkInterface{
+					{NetworkIP: "10.128.0.42"},
+				},
+			},
+		}, nil
+	}
+	ip, running, err = defaultLookupRunningKCSAddr(context.Background(), log)
+	if err != nil || !running || ip != "10.128.0.42" {
+		t.Fatalf("defaultLookupRunningKCSAddr(running) = (%q, %v, %v), want (\"10.128.0.42\", true, nil)", ip, running, err)
+	}
+	if launchCalls.Load() != 0 {
+		t.Fatalf("launchKCSFunc called %d times when running with launch=false", launchCalls.Load())
+	}
+	if strings.Contains(buf.String(), "Launching KCS") {
+		t.Fatalf("probe logged misleading launch message: %s", buf.String())
+	}
+
+	// 3. KCS RUNNING but shutting down (shutdown_reason metadata) with launch=false -> not active.
+	buf.Reset()
+	reason := "KCS shutdown requested"
+	newKCSGCEClient = func() (kcsInstanceLookupClient, error) {
+		return &fakeKCSGCEClient{
+			info: &compute.Instance{
+				Status: "RUNNING",
+				Metadata: &compute.Metadata{
+					Items: []*compute.MetadataItems{
+						{Key: "shutdown_reason", Value: &reason},
+					},
+				},
+				NetworkInterfaces: []*compute.NetworkInterface{
+					{NetworkIP: "10.128.0.42"},
+				},
+			},
+		}, nil
+	}
+	ip, running, err = defaultLookupRunningKCSAddr(context.Background(), log)
+	if err != nil || running || ip != "" {
+		t.Fatalf("defaultLookupRunningKCSAddr(shutting down) = (%q, %v, %v), want (\"\", false, nil)", ip, running, err)
+	}
+	if launchCalls.Load() != 0 {
+		t.Fatalf("launchKCSFunc called %d times when shutting down with launch=false", launchCalls.Load())
+	}
+
+	// 4. KCS missing with launch=true -> DOES invoke launchKCSFunc and logs launching.
+	buf.Reset()
+	newKCSGCEClient = func() (kcsInstanceLookupClient, error) {
+		return &fakeKCSGCEClient{err: &googleapi.Error{Code: http.StatusNotFound}}, nil
+	}
+	active, _, err := tryAccessKCS(context.Background(), log, true)
+	if err != nil || !active {
+		t.Fatalf("tryAccessKCS(missing, launch=true) = (%v, _, %v), want (true, nil)", active, err)
+	}
+	if launchCalls.Load() != 1 {
+		t.Fatalf("launchKCSFunc called %d times, want 1", launchCalls.Load())
+	}
+	if !strings.Contains(buf.String(), "KCS is not running, launching it") {
+		t.Fatalf("expected 'KCS is not running, launching it' in log, got: %s", buf.String())
 	}
 }

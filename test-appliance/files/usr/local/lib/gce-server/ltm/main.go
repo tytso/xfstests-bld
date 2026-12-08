@@ -394,7 +394,7 @@ func main() {
 		})))).Methods("POST")
 	s.Handler().Handle("/shutdown", s.LoginHandler(s.FailureHandler(
 		server.ShutdownHandler(s.Log(), false, func(req server.ShutdownRequest) (int, server.ShutdownResponse) {
-			return handleLTMShutdown(s.Log(), req)
+			return handleLTMShutdown(s.Log().WithField("endpoint", "/shutdown"), req)
 		})))).Methods("POST")
 
 	stopShutdownMgr := make(chan struct{})

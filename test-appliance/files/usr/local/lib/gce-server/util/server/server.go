@@ -38,6 +38,7 @@ import (
 	"github.com/gorilla/securecookie"
 	"github.com/gorilla/sessions"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/api/compute/v1"
 )
 
 const (
@@ -1058,6 +1059,29 @@ func sendRequest(newReq func() (*http.Request, error), timeout time.Duration, lo
 	return nil, fmt.Errorf("failed after %d attempt(s): %w", attempts, lastErr)
 }
 
+type kcsInstanceLookupClient interface {
+	GetInstanceInfo(projID, zone, instance string) (*compute.Instance, error)
+	Close()
+}
+
+var (
+	newKCSGCEClient = func() (kcsInstanceLookupClient, error) {
+		return gcp.NewService("")
+	}
+	kcsProjectZoneFunc = func() (string, string, error) {
+		zone, err := gcp.GceConfig().Get("GCE_ZONE")
+		if err != nil {
+			return "", "", fmt.Errorf("failed to get zone config: %w", err)
+		}
+		projID, err := gcp.GceConfig().Get("GCE_PROJECT")
+		if err != nil {
+			return "", "", fmt.Errorf("failed to get project config: %w", err)
+		}
+		return projID, zone, nil
+	}
+	launchKCSFunc = runLaunchKCS
+)
+
 /*
 accessKCS attempts to get access to the KCS and return whether VM is up.
 
@@ -1066,7 +1090,7 @@ KCS is assumed to be always launched by LTM instead of user.
 It checks KCS's metadata to ensure it's not in the process of shutting down.
 */
 func accessKCS(log *logrus.Entry, launch bool) bool {
-	active, err := tryAccessKCS(context.Background(), log, launch)
+	active, _, err := tryAccessKCS(context.Background(), log, launch)
 	if err != nil {
 		log.WithError(err).Panic("Failed to access KCS")
 	}
@@ -1074,7 +1098,7 @@ func accessKCS(log *logrus.Entry, launch bool) bool {
 }
 
 func accessKCSContext(ctx context.Context, log *logrus.Entry, launch bool) error {
-	active, err := tryAccessKCS(ctx, log, launch)
+	active, _, err := tryAccessKCS(ctx, log, launch)
 	if err != nil {
 		return err
 	}
@@ -1084,51 +1108,62 @@ func accessKCSContext(ctx context.Context, log *logrus.Entry, launch bool) error
 	return nil
 }
 
-func tryAccessKCS(ctx context.Context, log *logrus.Entry, launch bool) (bool, error) {
+func instanceInternalIP(info *compute.Instance) string {
+	if info == nil {
+		return ""
+	}
+	for _, nic := range info.NetworkInterfaces {
+		if nic != nil && nic.NetworkIP != "" {
+			return nic.NetworkIP
+		}
+	}
+	return ""
+}
+
+func tryAccessKCS(ctx context.Context, log *logrus.Entry, launch bool) (bool, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	log.Info("Launching KCS server")
-
-	zone, err := gcp.GceConfig().Get("GCE_ZONE")
-	if err != nil {
-		return false, fmt.Errorf("failed to get zone config: %w", err)
+	if log == nil {
+		log = logrus.NewEntry(logrus.StandardLogger())
 	}
-	projID, err := gcp.GceConfig().Get("GCE_PROJECT")
+	log.WithField("launch", launch).Debug("Checking KCS server status")
+
+	projID, zone, err := kcsProjectZoneFunc()
 	if err != nil {
-		return false, fmt.Errorf("failed to get project config: %w", err)
+		return false, "", err
 	}
 
-	gce, err := gcp.NewService("")
+	gce, err := newKCSGCEClient()
 	if err != nil {
-		return false, fmt.Errorf("failed to connect to GCE service: %w", err)
+		return false, "", fmt.Errorf("failed to connect to GCE service: %w", err)
 	}
 	defer gce.Close()
 
 	for attempts := maxAttempts; attempts > 0; attempts-- {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, "", err
 		}
 		instanceInfo, err := gce.GetInstanceInfo(projID, zone, KCSServer)
 		if err != nil {
 			if gcp.NotFound(err) {
 				if launch {
 					log.Info("KCS is not running, launching it")
-					runLaunchKCS(log)
-					return true, nil
+					launchKCSFunc(log)
+					return true, "", nil
 				}
 				log.Info("KCS is not running")
-				return false, nil
+				return false, "", nil
 			}
-			return false, fmt.Errorf("failed to get KCS instance info: %w", err)
+			return false, "", fmt.Errorf("failed to get KCS instance info: %w", err)
 		}
 
 		active := true
 		if instanceInfo.Status != "RUNNING" {
 			active = false
-		} else {
+		} else if instanceInfo.Metadata != nil {
 			for _, metaData := range instanceInfo.Metadata.Items {
-				if metaData.Key == "shutdown_reason" {
+				if metaData != nil && metaData.Key == "shutdown_reason" {
 					active = false
 					break
 				}
@@ -1136,23 +1171,24 @@ func tryAccessKCS(ctx context.Context, log *logrus.Entry, launch bool) (bool, er
 		}
 		if active {
 			log.Info("KCS is running")
-			if gcp.KCSConfig() == nil {
-				runLaunchKCS(log)
+			if launch && gcp.KCSConfig() == nil {
+				launchKCSFunc(log)
 			}
-			return true, nil
+			return true, instanceInternalIP(instanceInfo), nil
 		} else if !launch {
-			return false, nil
+			log.WithField("status", instanceInfo.Status).Info("KCS is not active")
+			return false, "", nil
 		}
 		log.WithField("attemptsLeft", attempts).Warn("Wait for KCS to shut down before re-launching it")
 		timer := time.NewTimer(launchInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return false, ctx.Err()
+			return false, "", ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return false, fmt.Errorf("failed to launch KCS")
+	return false, "", fmt.Errorf("failed to launch KCS")
 }
 
 // UpdateConfig reloads GCP/LTM/KCS config files while serialized with
